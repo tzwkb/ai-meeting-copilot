@@ -51,6 +51,21 @@ Transcript events require the `request_id` key but allow its value to be explici
 Suggestion delta/final events require a present, non-empty string `request_id`; missing, null, and
 empty values are invalid.
 
+### Latest-request consumption rule
+
+For the active capture epoch, `retrieval_status` with `status="started"` MUST establish its
+non-empty `request_id` as the current request before any suggestion event for that request is
+consumed. A later `started` event MUST replace the current request and logically invalidate the
+previous request immediately; consumers MUST NOT wait for transport or provider cancellation.
+Only `suggestion_delta` and `suggestion_final` events whose `session_id` equals the active capture
+epoch and whose `request_id` exactly equals the current request may reach or update the overlay.
+Events with a stale or unknown request ID, or with a different session ID, MUST be discarded before
+any UI mutation even when cancellation of the older transport operation is delayed.
+
+Task 15's event sink and Task 18's reducer MUST independently enforce this rule. Both tasks MUST
+include stale-response tests proving that a newer `started` event immediately blocks prior-request
+deltas/finals and that unknown-request or wrong-epoch suggestions cannot mutate overlay state.
+
 External knowledge and meeting recollection use separate namespaces. `knowledge_source_ids`
 contains only S1-S5. `meeting_refs` contains only M1-M4 objects with `ref_id`, `session_id`,
 `utterance_id`, `capture_end_monotonic_ns`, and `channel`. `evidence_status` is derived only from S
