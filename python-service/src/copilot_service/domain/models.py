@@ -363,7 +363,7 @@ class CheckpointRestoredEvent(CheckpointState):
 class RetrievalStatusEvent(StrictModel):
     protocol_version: Literal[1]
     type: Literal["retrieval_status"]
-    request_id: str
+    request_id: Annotated[str, Field(min_length=1)]
     status: Literal["started", "complete", "unavailable"]
     knowledge_source_ids: tuple[KnowledgeSourceID, ...]
 

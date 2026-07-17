@@ -155,6 +155,21 @@ def test_server_status_enums_reject_unknown_values(name: str, status: str) -> No
         SERVER_EVENT_ADAPTER.validate_python(payload)
 
 
+@pytest.mark.parametrize("request_id", [None, ""])
+def test_retrieval_status_requires_nonempty_request_id(request_id: object) -> None:
+    payload = _fixture("retrieval-status.json")
+    payload["request_id"] = request_id
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(payload)
+
+
+def test_retrieval_status_rejects_missing_request_id() -> None:
+    payload = _fixture("retrieval-status.json")
+    del payload["request_id"]
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(payload)
+
+
 def test_capture_and_service_clocks_are_not_cross_compared() -> None:
     payload = _fixture("transcript-final.json")
     payload["capture_start_monotonic_ns"] = 9_000_000_000

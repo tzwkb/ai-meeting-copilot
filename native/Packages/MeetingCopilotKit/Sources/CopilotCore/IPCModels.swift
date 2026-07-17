@@ -798,7 +798,14 @@ public enum ServerEvent: Codable, Equatable, Sendable {
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "request_id", "status", "knowledge_source_ids",
             ])
-            decoded = .retrievalStatus(try RetrievalStatusEvent(from: decoder))
+            let value = try RetrievalStatusEvent(from: decoder)
+            guard !value.requestID.isEmpty else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "retrieval request_id must be non-empty")
+                )
+            }
+            decoded = .retrievalStatus(value)
         case "suggestion_delta", "suggestion_final":
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "session_id", "utterance_id", "revision",

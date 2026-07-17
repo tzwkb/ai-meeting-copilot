@@ -57,6 +57,8 @@ For the active capture epoch, `retrieval_status` with `status="started"` MUST es
 non-empty `request_id` as the current request before any suggestion event for that request is
 consumed. A later `started` event MUST replace the current request and logically invalidate the
 previous request immediately; consumers MUST NOT wait for transport or provider cancellation.
+Every retrieval status (`started`, `complete`, or `unavailable`) MUST carry a present, non-empty
+string `request_id`; missing, null, and empty values are invalid.
 Only `suggestion_delta` and `suggestion_final` events whose `session_id` equals the active capture
 epoch and whose `request_id` exactly equals the current request may reach or update the overlay.
 Events with a stale or unknown request ID, or with a different session ID, MUST be discarded before

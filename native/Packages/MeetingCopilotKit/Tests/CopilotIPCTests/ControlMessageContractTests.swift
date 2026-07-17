@@ -140,6 +140,27 @@ final class ControlMessageContractTests: XCTestCase {
         }
     }
 
+    func testRetrievalStatusRequiresPresentNonemptyRequestID() throws {
+        let data = try fixture(named: "retrieval-status")
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["request_id"] = ""
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+
+        object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "request_id")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+
+        object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["request_id"] = NSNull()
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+    }
+
     private func fixture(named name: String) throws -> Data {
         let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json"))
         return try Data(contentsOf: url)
