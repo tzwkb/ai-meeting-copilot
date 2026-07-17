@@ -375,7 +375,7 @@ class RealtimeCoordinator:
             memory_snapshot=snapshot,
         )
         final_event: SuggestionEvent | None = None
-        async for delta in self._quality_generator.stream(request, token):
+        async for delta in self._generator.stream(request, token):
             if not self._is_current(request_id, token):
                 return
             suggestion = self._suggestion(event, delta, context.memory)
@@ -436,7 +436,7 @@ class RealtimeCoordinator:
             limits=self._context_limits,
         )
         quality: SuggestionEvent | None = None
-        async for delta in self._generator.stream(request, token):
+        async for delta in self._quality_generator.stream(request, token):
             if delta.type == "final":
                 quality = self._suggestion(event, delta, context.memory)
         if quality is None or not self._is_current(request_id, token):

@@ -142,9 +142,9 @@ async def test_force_generate_uses_current_stable_partial() -> None:
 
 @pytest.mark.asyncio
 async def test_adaptive_quality_uses_a_distinct_generator() -> None:
-    fast = ImmediateGenerator()
-    quality = ImmediateGenerator()
-    coordinator, _sink, _retriever = coordinator_with(
+    fast = ImmediateGenerator("FAST_DISABLED")
+    quality = ImmediateGenerator("QUALITY_PROVIDER_DEFAULT")
+    coordinator, sink, _retriever = coordinator_with(
         fast,
         quality_generator=quality,
         adaptive_quality_enabled=True,
@@ -158,4 +158,6 @@ async def test_adaptive_quality_uses_a_distinct_generator() -> None:
 
     assert len(fast.requests) == 1
     assert len(quality.requests) == 1
+    assert sink.suggestions[0].text == "FAST_DISABLED"
+    assert sink.suggestions[-1].text == "QUALITY_PROVIDER_DEFAULT"
     await coordinator.aclose()

@@ -64,6 +64,7 @@ class RecordingSink:
 
 class ImmediateGenerator:
     def __init__(self, text: str = "Fast answer.") -> None:
+        self.text = text
         self.requests: list[GenerationRequest] = []
 
     async def stream(
@@ -73,7 +74,7 @@ class ImmediateGenerator:
         yield GenerationDelta(
             type="delta",
             request_id=request.request_id,
-            text="Fast answer.",
+            text=self.text,
             knowledge_source_ids=(),
             meeting_ref_ids=(),
             degraded=False,
@@ -82,7 +83,7 @@ class ImmediateGenerator:
         yield GenerationDelta(
             type="final",
             request_id=request.request_id,
-            text="Fast answer.",
+            text=self.text,
             knowledge_source_ids=(),
             meeting_ref_ids=(),
             degraded=False,
