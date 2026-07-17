@@ -1,13 +1,11 @@
 import argparse
-import json
 import math
 import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from copilot_service.bench.artifacts import artifact_manifest_sha256, scan_sensitive_artifacts
-from copilot_service.bench.json_safety import ensure_finite_json, strict_json_loads
+from copilot_service.bench.json_safety import atomic_write_json, strict_json_loads
 from copilot_service.bench.report import compute_baseline_sha256, validate_decision
 from copilot_service.bench.schema_validation import validate_config_document
 
@@ -159,38 +157,26 @@ def _verify_baseline(
 
 
 def _atomic_write(path: Path, value: object) -> None:
-    ensure_finite_json(value, "runtime profile JSON")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
+    atomic_write_json(
+        path,
+        value,
+        label="runtime profile JSON",
+        fsync_directory=_fsync_directory,
+    )
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(
-                value,
-                output,
-                ensure_ascii=False,
-                sort_keys=True,
-                indent=2,
-                allow_nan=False,
-            )
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-        descriptor = os.open(
-            path.parent,
-            os.O_RDONLY
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0),
-        )
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def finalize_profile(decisions_dir: Path, output: Path) -> None:

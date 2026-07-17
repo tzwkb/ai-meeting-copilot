@@ -767,9 +767,9 @@ Raw `benchmarks/reports/**` always remains ignored. Task 3 implements `scan-sens
 
 `artifacts.py` validates the schema union and role purity. Tests reject a mixed code/model ZIP, a source entry containing distribution fields, a downloadable entry missing ZIP provenance, duplicate files across entries, path traversal, and any unaccounted selected member. A candidate may require multiple artifacts; order and the complete set are part of the manifest hash. No entry contains bytes or workstation paths.
 
-`python -m copilot_service.bench.report promote RUN_DIRECTORY --decision-out PATH` must invoke the scanner, then copy only `environment.json`, `metrics.json`, `gate.json`, and `selected-artifact.json` into `benchmarks/baselines/BASELINE_ID/`, where `BASELINE_ID = SHA256(gate.json || environment.json || selected-artifact.json || fixture_manifest_sha256)[:12]`. The decision references both baseline ID and selected-artifact hash. Promoted files contain sample IDs and hashes but no text, audio path, user path, or secret.
+`python -m copilot_service.bench.report promote RUN_DIRECTORY --decision-out PATH --artifact-archive ID=PATH --artifact-root ID=PATH ...` is the explicit manual/recovery interface. It requires an exact runtime mapping for every selected artifact, invokes the scanner, then copies only `environment.json`, `metrics.json`, `gate.json`, and `selected-artifact.json` into `benchmarks/baselines/BASELINE_ID/`, where `BASELINE_ID = SHA256(gate.json || environment.json || selected-artifact.json || fixture_manifest_sha256)[:12]`. The decision references both baseline ID and selected-artifact hash. Promoted files contain sample IDs and hashes but no text, audio path, user path, or secret.
 
-The CLI is one tested `argparse` contract: `bench.runner validate-fixtures --root ROOT`; `bench.runner run-stage STAGE --config FILE --output-root DIR --print-run-dir`; `bench.report promote RUN_DIRECTORY --decision-out FILE`; and `bench.profile finalize --decisions DIR --output FILE`. `runner.py` owns a static lazy registry: `asr → copilot_service.bench.asr:run`, `retrieval-dense → copilot_service.bench.retrieval:run_dense`, `retrieval → copilot_service.bench.retrieval:run_hybrid`, and `vector-store → copilot_service.bench.vector_store:run`. It imports only the selected stage and returns `stage_unavailable` if its later task has not installed that callable. With `--print-run-dir`, stdout contains exactly the created run directory so the caller promotes that exact run—there is no `promote-latest` command. `test_cli.py` injects stub callables for every registry key, executes all four CLI shapes against temporary data, and rejects missing or unknown arguments.
+The CLI is one tested `argparse` contract: `bench.runner validate-fixtures --root ROOT`; `bench.runner run-stage STAGE --config FILE --output-root DIR [--print-run-dir] [--decision-out FILE]`; `bench.report promote RUN_DIRECTORY --decision-out FILE --artifact-archive ID=PATH --artifact-root ID=PATH ...`; and `bench.profile finalize --decisions DIR --output FILE`. `runner.py` owns a static lazy registry: `asr → copilot_service.bench.asr:run`, `retrieval-dense → copilot_service.bench.retrieval:run_dense`, `retrieval → copilot_service.bench.retrieval:run_hybrid`, and `vector-store → copilot_service.bench.vector_store:run`. It imports only the selected stage and returns `stage_unavailable` if its later task has not installed that callable. A dynamic selected stage returns `StageRunResult(run_directory: Path, artifact_inputs: Mapping[str, TrustedArtifactInput])`; with `--decision-out`, the runner promotes the winner in the same process from that in-memory mapping. No persistent absolute-path sidecar is written, and artifact paths never enter reports, stdout, stderr, or logs. `--print-run-dir` remains available for non-promoting diagnostics, and there is no `promote-latest` command. `test_cli.py` injects stub callables for every registry key, executes all CLI shapes against temporary data, and rejects missing or unknown arguments.
 
 Each stage atomically writes one file under `config/decisions/` that validates against `decision.schema.json` and references a committed baseline ID. `profile.py` may create `config/runtime-profile.json` only when ASR, retrieval, and VectorStore decisions all have `status=selected`, their baseline hashes verify, and protocol versions match. The final profile contains:
 
@@ -1099,6 +1099,8 @@ Core ML model data is not covered by Mach-O headers. `CoreMLCompatibilityProbe` 
 
 `bench.asr prepare-candidates` does not repack or merge bytes; it creates one complete ordered manifest-of-manifests per configuration: whisper Metal = `runtime_code(libwhisper)` + `model_data(Q5_0)`; whisper Core ML = the same two + `model_data(CoreML encoder)`; each Sherpa variant = locked `runtime_code(sherpa-onnx wheel set)` + its `model_data` weights. The benchmark verifies every member before loading and promotes the winner's entire ordered artifact set, never one arbitrary directory. Only each complete role-pure staged directory is atomically renamed. Install and verify through the locked groups; the bootstrap script prints the exact `brew install cmake ninja` prerequisite only when either executable is absent.
 
+`bench.asr.run` returns the winning run directory and its complete winner artifact mapping as `StageRunResult`; the mapping is assembled from the ignored candidate manager and remains in memory until the runner promotes it.
+
 - [ ] **Step 5: Run the ASR benchmark and write the decision**
 
 Run:
@@ -1113,8 +1115,7 @@ bash scripts/validation/audit-macho.sh artifacts/asr --require-arch arm64 --max-
 cd python-service
 uv run python -m copilot_service.bench.asr prepare-candidates --artifact-root ../artifacts/asr --output ../artifacts/asr/candidates
 uv run python -m copilot_service.bench.runner validate-fixtures --root ../benchmarks/fixtures
-AMC_ASR_RUN_DIR="$(uv run python -m copilot_service.bench.runner run-stage asr --config ../benchmarks/config/asr.yaml --output-root ../benchmarks/reports --print-run-dir)"
-uv run python -m copilot_service.bench.report promote "$AMC_ASR_RUN_DIR" --decision-out ../config/decisions/asr.json
+uv run python -m copilot_service.bench.runner run-stage asr --config ../benchmarks/config/asr.yaml --output-root ../benchmarks/reports --decision-out ../config/decisions/asr.json
 ```
 
 On a compatible arm64 machine actually running macOS 14.2.x, run `swift run --package-path native/Packages/MeetingCopilotKit CoreMLCompatibilityProbe --model artifacts/asr/whisper-coreml/encoder --attestation artifacts/asr/whisper-coreml/compatibility-14.2.json`, then the Core ML provider fixture. The runner rejects any other OS version for this attestation. Expected: the report compares four runtime configurations after five warmups and three randomized measured runs. It reports Chinese CER, English WER, mixed-language CER/WER, term recall, first-usable-partial and final p50/p95/p99, early cuts, partial stability, RSS slope, and queue depth. Promotion writes exactly one content-free baseline and `config/decisions/asr.json`, or records `blocked_local_asr`; Core ML can pass only when that exact artifact also has the 14.2 compile/load/inference attestation, and no path silently selects cloud ASR.
@@ -1572,11 +1573,10 @@ Run:
 
 ```bash
 cd python-service
-AMC_RETRIEVAL_RUN_DIR="$(uv run python -m copilot_service.bench.runner run-stage retrieval --config ../benchmarks/config/retrieval.yaml --output-root ../benchmarks/reports --print-run-dir)"
-uv run python -m copilot_service.bench.report promote "$AMC_RETRIEVAL_RUN_DIR" --decision-out ../config/decisions/retrieval.json
+uv run python -m copilot_service.bench.runner run-stage retrieval --config ../benchmarks/config/retrieval.yaml --output-root ../benchmarks/reports --decision-out ../config/decisions/retrieval.json
 ```
 
-Expected: Chinese, English, and mixed Recall@5, citation accuracy, no-evidence accuracy, latency, RSS, model size, and packaging dependencies are reported separately; a selected result writes `config/decisions/retrieval.json`.
+The retrieval stage returns its selected model/runtime roots as the in-memory `StageRunResult` mapping. Expected: Chinese, English, and mixed Recall@5, citation accuracy, no-evidence accuracy, latency, RSS, model size, and packaging dependencies are reported separately; a selected result writes `config/decisions/retrieval.json`.
 
 ```bash
 git add python-service/src/copilot_service/knowledge python-service/src/copilot_service/bench/retrieval.py python-service/tests/unit/knowledge python-service/tests/integration/knowledge/test_index_state.py python-service/tests/property/test_sparse_updates.py benchmarks/baselines config/decisions/retrieval.json
@@ -1678,12 +1678,11 @@ Run:
 ```bash
 cd python-service
 uv sync --group vector-candidates
-AMC_VECTOR_RUN_DIR="$(uv run python -m copilot_service.bench.runner run-stage vector-store --config ../benchmarks/config/vector-store.yaml --output-root ../benchmarks/reports --print-run-dir)"
-uv run python -m copilot_service.bench.report promote "$AMC_VECTOR_RUN_DIR" --decision-out ../config/decisions/vector-store.json
+uv run python -m copilot_service.bench.runner run-stage vector-store --config ../benchmarks/config/vector-store.yaml --output-root ../benchmarks/reports --decision-out ../config/decisions/vector-store.json
 uv run python -m copilot_service.bench.profile finalize --decisions ../config/decisions --output ../config/runtime-profile.json
 ```
 
-Expected: the vector decision selects `qdrant_local` only if p95 ≤ 80 ms, visibility errors = 0, query errors = 0, and RSS ≤ 4 GB; otherwise it may select `qdrant_edge` under the same gates. If both fail it records `blocked_vector_store` and profile finalization exits `2`. A successful final profile validates all three promoted baseline hashes.
+The VectorStore stage returns its selected adapter source and wheel roots as the in-memory `StageRunResult` mapping. Expected: the vector decision selects `qdrant_local` only if p95 ≤ 80 ms, visibility errors = 0, query errors = 0, and RSS ≤ 4 GB; otherwise it may select `qdrant_edge` under the same gates. If both fail it records `blocked_vector_store` and profile finalization exits `2`. A successful final profile validates all three promoted baseline hashes.
 
 - [ ] **Step 5: Run race tests and commit**
 

@@ -1,14 +1,16 @@
 import argparse
+import ctypes
+import errno
 import fcntl
 import hashlib
-import json
 import math
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,6 +27,8 @@ from copilot_service.bench.schema_validation import (
     validate_config_document,
 )
 from copilot_service.bench.json_safety import (
+    AtomicWriteError,
+    atomic_write_json,
     ensure_finite_json,
     strict_json_dumps,
     strict_json_loads,
@@ -45,6 +49,7 @@ _BLOCKED_STATUS = {
 _OPAQUE_ENVIRONMENT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 _CLI_ARTIFACT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _ENVIRONMENT_OSES = {"macOS", "Linux", "Windows"}
+_RENAME_EXCL = 0x00000004
 _DECISION_FIELDS = {
     "schema_version",
     "protocol_version",
@@ -336,28 +341,12 @@ def validate_decision(value: object) -> None:
 
 
 def _atomic_write_json(path: Path, value: object) -> None:
-    ensure_finite_json(value, "decision JSON")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(
-                value,
-                output,
-                ensure_ascii=False,
-                sort_keys=True,
-                indent=2,
-                allow_nan=False,
-            )
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-        _fsync_directory(path.parent)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+    atomic_write_json(
+        path,
+        value,
+        label="decision JSON",
+        fsync_directory=_fsync_directory,
+    )
 
 
 def _fsync_directory(path: Path) -> None:
@@ -477,12 +466,31 @@ def _copy_baseline_files(snapshot: Path, staging: Path) -> None:
     _fsync_directory(staging)
 
 
+def _rename_directory_exclusive(source: Path, target: Path) -> None:
+    if sys.platform != "darwin":
+        raise OSError(errno.ENOTSUP, "exclusive directory rename requires macOS")
+    library = ctypes.CDLL(None, use_errno=True)
+    try:
+        renamex = library.renamex_np
+    except AttributeError as error:
+        raise OSError(errno.ENOTSUP, "renamex_np is unavailable") from error
+    renamex.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+    renamex.restype = ctypes.c_int
+    if renamex(os.fsencode(source), os.fsencode(target), _RENAME_EXCL) == 0:
+        return
+    error_number = ctypes.get_errno()
+    if error_number in {errno.EEXIST, errno.ENOTEMPTY}:
+        raise FileExistsError(error_number, "baseline collision", target)
+    raise OSError(error_number, os.strerror(error_number), target)
+
+
 def promote_run(
     run_directory: Path,
     baselines_root: Path,
     decision_out: Path,
     *,
     artifact_inputs: Mapping[str, TrustedArtifactInput],
+    _rename_exclusive: Callable[[Path, Path], None] | None = None,
 ) -> PromotionResult:
     snapshot = _snapshot_run(run_directory)
     try:
@@ -556,15 +564,21 @@ def promote_run(
                     tempfile.mkdtemp(prefix=f".{baseline_id}.", dir=baselines_root)
                 )
                 _copy_baseline_files(snapshot, staging)
-                os.rename(staging, baseline)
+                rename_exclusive = (
+                    _rename_directory_exclusive
+                    if _rename_exclusive is None
+                    else _rename_exclusive
+                )
+                rename_exclusive(staging, baseline)
                 staging = None
                 published = True
                 _fsync_directory(baselines_root)
                 _atomic_write_json(decision_out, decision)
-            except BaseException:
+            except BaseException as error:
                 if staging is not None:
                     shutil.rmtree(staging, ignore_errors=True)
-                if published:
+                rollback_is_safe = not isinstance(error, AtomicWriteError) or error.restored
+                if published and rollback_is_safe:
                     shutil.rmtree(baseline, ignore_errors=True)
                     _fsync_directory(baselines_root)
                 raise

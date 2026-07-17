@@ -80,11 +80,12 @@ def _real_manifest(
     *,
     declared_count: int | None = None,
     role: str = "model_data",
+    compression: int = zipfile.ZIP_STORED,
 ) -> tuple[dict[str, Any], dict[str, TrustedArtifactInput]]:
     archive = tmp_path / "artifact.zip"
     extracted = tmp_path / "extracted"
     extracted.mkdir()
-    with zipfile.ZipFile(archive, "w") as output:
+    with zipfile.ZipFile(archive, "w", compression=compression) as output:
         for path, content in archive_members:
             output.writestr(path, content)
             target = extracted / path
@@ -230,6 +231,95 @@ def test_archive_mutation_during_descriptor_verification_is_rejected(
 
     monkeypatch.setattr(trusted_artifacts, "_archive_members", mutate_after_members)
     with pytest.raises(ValueError, match="changed|archive"):
+        bind_trusted_inventory(manifest, inputs)
+
+
+def test_extracted_member_same_inode_size_and_restored_mtime_mutation_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, inputs = _real_manifest(tmp_path, [("model/weights.bin", b"weights")])
+    member = inputs["real-model"].extracted_root / "model/weights.bin"
+    original = member.stat()
+    original_archive_members = trusted_artifacts._archive_members
+
+    def mutate_after_archive_reconciliation(
+        descriptor: int,
+    ) -> dict[str, tuple[int, str, bytes]]:
+        members = original_archive_members(descriptor)
+        member.write_bytes(b"changed")
+        member.touch()
+        member_stat = member.stat()
+        member.chmod(member_stat.st_mode)
+        __import__("os").utime(
+            member,
+            ns=(member_stat.st_atime_ns, original.st_mtime_ns),
+        )
+        assert member.stat().st_ino == original.st_ino
+        assert member.stat().st_size == original.st_size
+        assert member.stat().st_mtime_ns == original.st_mtime_ns
+        return members
+
+    monkeypatch.setattr(
+        trusted_artifacts, "_archive_members", mutate_after_archive_reconciliation
+    )
+    with pytest.raises(ValueError, match="changed|stable|extracted"):
+        bind_trusted_inventory(manifest, inputs)
+
+
+def test_high_compression_ratio_archive_is_rejected_before_member_read(
+    tmp_path: Path,
+) -> None:
+    content = b"\x00" * (1024 * 1024)
+    manifest, inputs = _real_manifest(
+        tmp_path,
+        [("model/weights.bin", content)],
+        compression=zipfile.ZIP_DEFLATED,
+    )
+    archive = inputs["real-model"].archive_path
+    assert archive is not None
+    archive_bytes = archive.read_bytes()
+    with pytest.raises(ValueError, match="compression|resource|limit"):
+        bind_trusted_inventory(manifest, inputs)
+    assert archive.read_bytes() == archive_bytes
+    assert "trusted_inventory_sha256" not in manifest
+
+
+def test_archive_compression_ratio_limit_accepts_100_and_rejects_above() -> None:
+    at_limit = zipfile.ZipInfo("model/weights.bin")
+    at_limit.file_size = 100
+    at_limit.compress_size = 1
+    assert trusted_artifacts._validated_archive_entries([at_limit]) == [
+        (at_limit, "model/weights.bin")
+    ]
+
+    above_limit = zipfile.ZipInfo("model/weights.bin")
+    above_limit.file_size = 101
+    above_limit.compress_size = 1
+    with pytest.raises(ValueError, match="compression|resource|limit"):
+        trusted_artifacts._validated_archive_entries([above_limit])
+
+
+@pytest.mark.parametrize(
+    ("limit_name", "limit"),
+    [
+        ("_MAX_ARCHIVE_MEMBERS", 0),
+        ("_MAX_ARCHIVE_MEMBER_BYTES", 6),
+        ("_MAX_ARCHIVE_TOTAL_BYTES", 6),
+        ("_MAX_ARCHIVE_PATH_DEPTH", 1),
+        ("_MAX_ROOT_MEMBERS", 0),
+        ("_MAX_ROOT_TOTAL_BYTES", 6),
+        ("_MAX_ROOT_PATH_DEPTH", 1),
+    ],
+)
+def test_fixed_archive_and_root_resource_limits_are_enforced(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    limit_name: str,
+    limit: int,
+) -> None:
+    manifest, inputs = _real_manifest(tmp_path, [("model/weights.bin", b"weights")])
+    monkeypatch.setattr(trusted_artifacts, limit_name, limit, raising=False)
+    with pytest.raises(ValueError, match="resource|limit|depth|member|size"):
         bind_trusted_inventory(manifest, inputs)
 
 

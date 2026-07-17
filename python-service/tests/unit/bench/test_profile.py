@@ -1,12 +1,15 @@
 import asyncio
 import json
 import math
+import os
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from copilot_service.bench import profile as profile_module
 from copilot_service.bench.profile import ProfileFinalizationError, finalize_profile
 from copilot_service.bench.report import compute_baseline_sha256, create_report, promote_run
 from tests.fakes.clock import FakeClock
@@ -197,6 +200,36 @@ def test_nonfinite_profile_configuration_preserves_previous_profile(
     with pytest.raises(ProfileFinalizationError, match="finite|constant|JSON|decision"):
         finalize_profile(decisions, output)
     assert output.read_text() == "previous\n"
+    assert not list(output.parent.glob(".runtime-profile.json.*"))
+
+
+@pytest.mark.parametrize("existing_profile", [False, True])
+def test_profile_parent_fsync_failure_restores_previous_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_profile: bool,
+) -> None:
+    decisions, _ = build_promoted_decisions(tmp_path)
+    output = tmp_path / "config/runtime-profile.json"
+    if existing_profile:
+        output.write_bytes(b"previous\n")
+    original_fsync = profile_module.os.fsync
+    failed = False
+
+    def fail_first_parent_fsync(descriptor: int) -> None:
+        nonlocal failed
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode) and not failed:
+            failed = True
+            raise OSError("injected profile parent fsync failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(profile_module.os, "fsync", fail_first_parent_fsync)
+    with pytest.raises(ProfileFinalizationError, match="finalize|fsync|profile"):
+        finalize_profile(decisions, output)
+    if existing_profile:
+        assert output.read_bytes() == b"previous\n"
+    else:
+        assert not output.exists()
     assert not list(output.parent.glob(".runtime-profile.json.*"))
 
 

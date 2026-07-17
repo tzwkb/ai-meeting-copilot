@@ -14,6 +14,7 @@
 - Downloadable artifacts require archive plus extracted root; bundled source requires extracted root only.
 - Input key set must exactly equal selected logical artifact/component IDs.
 - Trusted inventory must derive from one descriptor-bound observation; concurrent extracted-root changes fail.
+- Production resource limits are fixed, not manifest-configurable: 20,000 archive/root members, 4 GiB per expanded ZIP member, 16 GiB archive/root expanded total, ZIP compression ratio at most 100:1 inclusive, and path depth at most 16.
 - No binary fixture is committed; tests create bytes beneath `tmp_path`.
 - JSON output rejects NaN and infinity and uses `allow_nan=False`.
 - Promotion copies only the four baseline JSON files, never large model bytes or `report.md`.
@@ -50,7 +51,7 @@ Expected: collection fails because `TrustedArtifactInput` and `bind_trusted_inve
 
 - [ ] **Step 3: Implement descriptor verification**
 
-Implement archive `os.open(..., O_NOFOLLOW)`, one-FD ZIP enumeration/stream hashing, safe/unique member validation, magic detection, root dirfd enumeration plus `os.open(..., dir_fd=root_fd, O_NOFOLLOW)`, and post-hash set/inode/size/mtime comparison. Construct canonical observed member objects and compute SHA-256 over sorted compact JSON with `allow_nan=False`.
+Implement archive `os.open(..., O_NOFOLLOW)`, one-FD ZIP enumeration/stream hashing, safe/unique member validation, fixed metadata-before-expansion resource limits, magic detection, root dirfd enumeration plus `os.open(..., dir_fd=root_fd, O_NOFOLLOW)`, and post-hash root re-enumeration. Hold every member descriptor through archive reconciliation, compare device/inode/size/mtime/ctime on the same descriptors, and re-hash through those descriptors. Construct canonical observed member objects and compute SHA-256 over sorted compact JSON with `allow_nan=False`.
 
 - [ ] **Step 4: Verify GREEN**
 
@@ -121,7 +122,7 @@ Expected: source mutation contaminates current baseline and stale lock file bloc
 
 - [ ] **Step 3: Implement snapshot/flock/fsync**
 
-Open run directory and five files by dirfd with `O_NOFOLLOW`; copy exact bytes to a mode-0700 snapshot and fsync them. Validate only snapshot paths. Open reusable lock file, take nonblocking `flock`, publish the four snapshot JSON files through a private directory, fsync files/directories, atomically write/fsync decision, and remove only invocation-owned publication on failure.
+Open run directory and five files by dirfd with `O_NOFOLLOW`; copy exact bytes to a mode-0700 snapshot and fsync them. Validate only snapshot paths. Open reusable lock file, take nonblocking `flock`, publish the four snapshot JSON files through a private directory using injectable macOS `renamex_np(..., RENAME_EXCL)`, and fsync files/directories. Snapshot the previous decision before atomic replacement. If its parent fsync fails, restore the prior bytes or prior absence and fsync the restoration; remove an invocation-owned baseline only after restoration succeeds, and retain it if restoration fails. Apply the same durable rollback writer to the final profile.
 
 - [ ] **Step 4: Verify GREEN**
 
@@ -201,7 +202,7 @@ Expected: all fixture/importer tests pass.
 
 **Interfaces:**
 - Consumes: `TrustedArtifactInput` and promotion API.
-- Produces: repeatable strict CLI `--artifact-archive ID=PATH` and `--artifact-root ID=PATH`.
+- Produces: `StageRunResult(run_directory: Path, artifact_inputs: Mapping[str, TrustedArtifactInput])`, canonical `bench.runner run-stage ... --decision-out FILE`, and repeatable strict manual CLI `--artifact-archive ID=PATH` and `--artifact-root ID=PATH`.
 
 - [ ] **Step 1: Write failing CLI tests**
 
@@ -215,7 +216,7 @@ Expected: argparse does not recognize artifact input options.
 
 - [ ] **Step 3: Implement CLI parsing**
 
-Parse each repeatable option into unique ID maps, combine exact IDs into `TrustedArtifactInput`, and pass only the objects to promotion. Emit content-free errors without path values.
+Parse each repeatable option into unique ID maps, combine exact IDs into `TrustedArtifactInput`, and pass only the objects to promotion. For dynamic winners, require the stage callable to return `StageRunResult` and promote from its in-memory mapping in the same runner process. Never persist an absolute-path sidecar or print/log runtime paths. Emit content-free errors without path values.
 
 - [ ] **Step 4: Run final verification**
 

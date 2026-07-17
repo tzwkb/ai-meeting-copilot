@@ -93,6 +93,65 @@ def test_stage_unavailable_and_unknown_arguments_exit_two(
     assert unknown.value.code == 2
 
 
+def test_run_stage_promotes_with_in_memory_artifact_inputs_without_printing_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    run, inputs = _cli_report_run(tmp_path)
+    config = tmp_path / "benchmark.yaml"
+    config.write_text("runs: 1\n")
+    monkeypatch.setitem(
+        runner.STAGE_REGISTRY,
+        "asr",
+        lambda _config, _output: runner.StageRunResult(run, inputs),
+    )
+    decision = tmp_path / "config/decisions/asr.json"
+    assert (
+        runner.main(
+            [
+                "run-stage",
+                "asr",
+                "--config",
+                str(config),
+                "--output-root",
+                str(tmp_path / "benchmarks/reports"),
+                "--decision-out",
+                str(decision),
+            ]
+        )
+        == 0
+    )
+    assert decision.is_file()
+    captured = capsys.readouterr()
+    for trusted in inputs.values():
+        assert str(trusted.archive_path) not in captured.out + captured.err
+        assert str(trusted.extracted_root) not in captured.out + captured.err
+
+
+def test_canonical_plan_uses_in_process_winner_artifact_promotion() -> None:
+    plan = (
+        Path(__file__).parents[4]
+        / "docs/superpowers/plans/2026-07-17-ai-meeting-copilot-mvp.md"
+    ).read_text()
+    assert "StageRunResult" in plan
+    assert "Mapping[str, TrustedArtifactInput]" in plan
+    assert "persistent absolute-path sidecar" in plan
+    for stage, decision in (
+        ("asr", "asr.json"),
+        ("retrieval", "retrieval.json"),
+        ("vector-store", "vector-store.json"),
+    ):
+        command = (
+            f"run-stage {stage} --config ../benchmarks/config/"
+            f"{'vector-store' if stage == 'vector-store' else stage}.yaml "
+            "--output-root ../benchmarks/reports "
+            f"--decision-out ../config/decisions/{decision}"
+        )
+        assert command in plan
+    assert "bench.report promote \"$AMC_" not in plan
+
+
 def _cli_report_run(tmp_path: Path) -> tuple[Path, dict[str, TrustedArtifactInput]]:
     stage = "asr"
     fixture_hash = "9" * 64

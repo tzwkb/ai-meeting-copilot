@@ -1,6 +1,7 @@
 import hashlib
 import json
 import math
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from copilot_service.bench import report as report_module
 from copilot_service.bench.artifacts import SensitiveArtifactError, artifact_manifest_sha256
 from copilot_service.bench.report import (
     compute_baseline_sha256,
@@ -556,6 +558,171 @@ def test_unlocked_stale_lock_file_does_not_block_promotion(tmp_path: Path) -> No
         artifact_inputs=inputs,
     )
     assert (baselines / result.baseline_id).is_dir()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS publication primitive")
+def test_macos_exclusive_directory_rename_never_replaces_empty_target(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    source.mkdir()
+    target.mkdir()
+    (source / "source-marker").write_text("source\n")
+    with pytest.raises(FileExistsError):
+        report_module._rename_directory_exclusive(source, target)
+    assert (source / "source-marker").read_text() == "source\n"
+    assert target.is_dir()
+    assert list(target.iterdir()) == []
+
+
+def test_promotion_target_created_at_publish_boundary_is_never_overwritten(
+    tmp_path: Path,
+) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
+    )
+    baseline_hash = compute_baseline_sha256(
+        run, environment["fixture_manifest_sha256"]
+    )
+    baseline = tmp_path / "baselines" / baseline_hash[:12]
+
+    def create_racing_target(source: Path, target: Path) -> None:
+        del source
+        assert target == baseline
+        target.mkdir()
+        raise FileExistsError("racing target")
+
+    with pytest.raises(FileExistsError):
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            tmp_path / "decision.json",
+            artifact_inputs=inputs,
+            _rename_exclusive=create_racing_target,
+        )
+    assert baseline.is_dir()
+    assert list(baseline.iterdir()) == []
+    assert not (tmp_path / "decision.json").exists()
+
+
+@pytest.mark.parametrize("existing_decision", [False, True])
+def test_decision_parent_fsync_failure_restores_previous_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_decision: bool,
+) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
+    )
+    decision = tmp_path / "config/decision.json"
+    if existing_decision:
+        decision.parent.mkdir(parents=True)
+        decision.write_bytes(b"previous\n")
+    original_fsync_directory = report_module._fsync_directory
+    failed = False
+
+    def fail_first_decision_parent_fsync(path: Path) -> None:
+        nonlocal failed
+        if path == decision.parent and not failed:
+            failed = True
+            raise OSError("injected decision parent fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(
+        report_module, "_fsync_directory", fail_first_decision_parent_fsync
+    )
+    with pytest.raises(OSError, match="fsync"):
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            decision,
+            artifact_inputs=inputs,
+        )
+    if existing_decision:
+        assert decision.read_bytes() == b"previous\n"
+    else:
+        assert not decision.exists()
+    assert not [
+        path
+        for path in (tmp_path / "baselines").iterdir()
+        if not path.name.endswith(".lock")
+    ]
+
+
+def test_failed_decision_restore_keeps_published_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
+    )
+    decision = tmp_path / "config/decision.json"
+    decision.parent.mkdir(parents=True)
+    decision.write_bytes(b"previous\n")
+    original_fsync_directory = report_module._fsync_directory
+    fsync_failed = False
+
+    def fail_first_decision_parent_fsync(path: Path) -> None:
+        nonlocal fsync_failed
+        if path == decision.parent and not fsync_failed:
+            fsync_failed = True
+            raise OSError("injected decision parent fsync failure")
+        original_fsync_directory(path)
+
+    original_replace = report_module.os.replace
+    decision_replace_count = 0
+
+    def fail_restore_replace(source: object, target: object) -> None:
+        nonlocal decision_replace_count
+        if Path(target) == decision:
+            decision_replace_count += 1
+            if decision_replace_count == 2:
+                raise OSError("injected restore failure")
+        original_replace(source, target)
+
+    monkeypatch.setattr(
+        report_module, "_fsync_directory", fail_first_decision_parent_fsync
+    )
+    monkeypatch.setattr(report_module.os, "replace", fail_restore_replace)
+    with pytest.raises(OSError, match="restore|fsync"):
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            decision,
+            artifact_inputs=inputs,
+        )
+    published = [
+        path
+        for path in (tmp_path / "baselines").iterdir()
+        if not path.name.endswith(".lock")
+    ]
+    assert len(published) == 1
+    staged_decision = json.loads(decision.read_text())
+    assert published[0].name == staged_decision["baseline_id"]
 
 
 def test_concurrent_promotion_never_removes_another_publishers_baseline(

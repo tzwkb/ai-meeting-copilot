@@ -1,12 +1,22 @@
 import argparse
 import importlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from copilot_service.bench.fixtures import fixture_gate_path, validate_fixtures
+from copilot_service.bench.report import _baselines_for_run, promote_run
+from copilot_service.bench.trusted_artifacts import TrustedArtifactInput
 
-StageCallable = Callable[[Path, Path], Path]
+
+@dataclass(frozen=True, slots=True)
+class StageRunResult:
+    run_directory: Path
+    artifact_inputs: Mapping[str, TrustedArtifactInput]
+
+
+StageCallable = Callable[[Path, Path], Path | StageRunResult]
 StageTarget = str | StageCallable
 
 STAGE_REGISTRY: dict[str, StageTarget] = {
@@ -38,14 +48,17 @@ def _resolve_stage(stage: str) -> StageCallable:
     return cast(StageCallable, value)
 
 
-def run_stage(stage: str, config: Path, output_root: Path) -> Path:
+def run_stage(stage: str, config: Path, output_root: Path) -> Path | StageRunResult:
     if not config.is_file():
         raise ValueError(f"benchmark config does not exist: {config}")
     callable_stage = _resolve_stage(stage)
-    run_directory = callable_stage(config, output_root)
+    result = callable_stage(config, output_root)
+    run_directory = (
+        result.run_directory if isinstance(result, StageRunResult) else result
+    )
     if not isinstance(run_directory, Path) or not run_directory.is_dir():
         raise ValueError(f"{stage} did not return a created run directory")
-    return run_directory
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,20 +71,33 @@ def main(argv: list[str] | None = None) -> int:
     stage.add_argument("--config", type=Path, required=True)
     stage.add_argument("--output-root", type=Path, required=True)
     stage.add_argument("--print-run-dir", action="store_true")
+    stage.add_argument("--decision-out", type=Path)
     args = parser.parse_args(argv)
 
     if args.command == "validate-fixtures":
-        result = validate_fixtures(args.root, write_gate=True)
-        if result.status != "valid":
+        fixture_result = validate_fixtures(args.root, write_gate=True)
+        if fixture_result.status != "valid":
             parser.exit(2, f"blocked_fixtures: {fixture_gate_path(args.root)}\n")
         return 0
 
     try:
-        run_directory = run_stage(args.stage, args.config, args.output_root)
+        result = run_stage(args.stage, args.config, args.output_root)
+        run_directory = (
+            result.run_directory if isinstance(result, StageRunResult) else result
+        )
+        if args.decision_out is not None:
+            if not isinstance(result, StageRunResult):
+                raise ValueError("stage did not return runtime artifact inputs")
+            promote_run(
+                run_directory,
+                _baselines_for_run(run_directory),
+                args.decision_out,
+                artifact_inputs=result.artifact_inputs,
+            )
     except StageUnavailableError as error:
         parser.exit(2, f"stage_unavailable: {error}\n")
-    except (OSError, ValueError) as error:
-        parser.exit(2, f"benchmark stage failed: {error}\n")
+    except (OSError, ValueError):
+        parser.exit(2, "benchmark stage failed: invalid stage output\n")
     if args.print_run_dir:
         print(run_directory)
     return 0
