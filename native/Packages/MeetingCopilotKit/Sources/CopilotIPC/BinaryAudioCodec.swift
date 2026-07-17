@@ -19,6 +19,9 @@ public enum BinaryAudioCodec {
         guard header.flags & ~allowedFlags == 0 else {
             throw BinaryAudioCodecError.invalidChannelOrFlags
         }
+        guard header.channel != .me || header.flags & AudioFrameFlag.noTrigger.rawValue != 0 else {
+            throw BinaryAudioCodecError.invalidChannelOrFlags
+        }
         guard header.sampleCount == 320,
               header.payloadBytes == 640,
               header.payloadBytes == header.sampleCount * 2 else {
@@ -49,6 +52,9 @@ public enum BinaryAudioCodec {
         }
         let flags: UInt16 = readBigEndian(bytes, offset: 6)
         guard flags & ~allowedFlags == 0 else {
+            throw BinaryAudioCodecError.invalidChannelOrFlags
+        }
+        guard channel != .me || flags & AudioFrameFlag.noTrigger.rawValue != 0 else {
             throw BinaryAudioCodecError.invalidChannelOrFlags
         }
         let sequence: UInt64 = readBigEndian(bytes, offset: 8)

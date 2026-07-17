@@ -23,7 +23,8 @@ little-endian even though the header is big-endian.
 | 28 | 4 | payload bytes | `640` |
 
 Allowed flags are replay=`0x0001`, no-trigger=`0x0002`, and discontinuity=`0x0004`; every other
-bit is invalid. The sequence is global across remote and me frames. It is not a per-channel media
+bit is invalid. Every `me` frame must set `no_trigger`; codecs reject microphone frames without it.
+Remote frames may set replay and/or `no_trigger`. The sequence is global across remote and me frames. It is not a per-channel media
 clock, and transcript intervals must not be inferred from sequence deltas. Python sends a
 cumulative `audio_ack` only after a frame enters the bounded ASR ingress queue. ACK sequence N
 acknowledges all accepted frames through N in that same `session_id` epoch.
@@ -45,6 +46,10 @@ non-negative.
 new after Swift restarts. An utterance identity is deterministic within the epoch, in the form
 `channel:start_sequence:end_sequence`. A transcript revision is globally keyed by
 `(session_id, utterance_id, revision)`; deduplicating by `utterance_id` alone is invalid.
+
+Transcript events require the `request_id` key but allow its value to be explicit JSON `null`.
+Suggestion delta/final events require a present, non-empty string `request_id`; missing, null, and
+empty values are invalid.
 
 External knowledge and meeting recollection use separate namespaces. `knowledge_source_ids`
 contains only S1-S5. `meeting_refs` contains only M1-M4 objects with `ref_id`, `session_id`,
@@ -108,6 +113,8 @@ Reset reasons are `replay_overflow`, `capture_overrun`, `device_change`, and
 
 Transcript and suggestion common identity fields are `protocol_version`, `type`, `session_id`,
 `utterance_id`, `revision`, `request_id`, and `service_emitted_monotonic_ns`.
+Health `status` is exactly `operational` or `degraded`. Retrieval `status` is exactly `started`,
+`complete`, or `unavailable`; unknown values are rejected in both languages.
 
 On recovery, Python emits `checkpoint_restored` before accepting replay. Replay suppression applies
 only when a persisted cursor's `session_id` matches the replay frame epoch. An

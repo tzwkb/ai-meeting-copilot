@@ -33,6 +33,8 @@ class AudioFrameHeader:
     def encode(self) -> bytes:
         if self.flags & ~ALLOWED_FLAGS:
             raise ValueError("invalid audio flags")
+        if self.channel is AudioChannel.ME and not self.flags & AudioFrameFlag.NO_TRIGGER:
+            raise ValueError("microphone audio requires no_trigger")
         if self.sample_count != 320 or self.payload_bytes != 640:
             raise ValueError("audio frames must contain exactly 20 ms")
         if self.payload_bytes != self.sample_count * 2:
@@ -59,10 +61,13 @@ class AudioFrameHeader:
             raise ValueError("unsupported audio frame")
         if channel not in CHANNEL_FROM_CODE or flags & ~ALLOWED_FLAGS:
             raise ValueError("invalid audio channel or flags")
+        decoded_channel = CHANNEL_FROM_CODE[channel]
+        if decoded_channel is AudioChannel.ME and not flags & AudioFrameFlag.NO_TRIGGER:
+            raise ValueError("microphone audio requires no_trigger")
         if samples != 320 or payload != 640 or payload != samples * 2:
             raise ValueError("invalid 20 ms PCM S16LE payload")
         return cls(
-            CHANNEL_FROM_CODE[channel],
+            decoded_channel,
             flags,
             sequence,
             capture_timestamp,

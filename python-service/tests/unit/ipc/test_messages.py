@@ -71,6 +71,29 @@ def test_events_require_session_scoped_identity(name: str) -> None:
         SERVER_EVENT_ADAPTER.validate_python(payload)
 
 
+@pytest.mark.parametrize("request_id", [None, ""])
+def test_suggestion_requires_nonempty_request_id(request_id: object) -> None:
+    payload = _fixture("suggestion-final.json")
+    payload["request_id"] = request_id
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(payload)
+
+
+def test_suggestion_rejects_missing_request_id() -> None:
+    payload = _fixture("suggestion-final.json")
+    del payload["request_id"]
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(payload)
+
+
+def test_transcript_requires_explicit_nullable_request_id() -> None:
+    payload = _fixture("transcript-final.json")
+    assert TranscriptEvent.model_validate(payload).request_id is None
+    del payload["request_id"]
+    with pytest.raises(ValidationError):
+        TranscriptEvent.model_validate(payload)
+
+
 def test_configure_runtime_rejects_noncanonical_and_secret_fields() -> None:
     payload = _fixture("configure-runtime.json")
     payload["knowledge_root"] += "/../Knowledge"
@@ -119,6 +142,17 @@ def test_grounded_suggestion_requires_knowledge_source() -> None:
     ]
     with pytest.raises(ValidationError):
         SuggestionEvent.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    ("name", "status"),
+    [("health.json", "future_health"), ("retrieval-status.json", "future_retrieval")],
+)
+def test_server_status_enums_reject_unknown_values(name: str, status: str) -> None:
+    payload = _fixture(name)
+    payload["status"] = status
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(payload)
 
 
 def test_capture_and_service_clocks_are_not_cross_compared() -> None:

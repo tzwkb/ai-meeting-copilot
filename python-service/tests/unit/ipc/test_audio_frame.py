@@ -34,6 +34,26 @@ def test_audio_header_rejects_non_twenty_millisecond_payload() -> None:
         header.encode()
 
 
+def test_microphone_audio_requires_no_trigger_on_encode() -> None:
+    header = AudioFrameHeader(AudioChannel.ME, 0, 1, 1_000_000, 320, 640)
+    with pytest.raises(ValueError, match="microphone audio requires no_trigger"):
+        header.encode()
+
+
+def test_microphone_audio_requires_no_trigger_on_decode() -> None:
+    encoded = bytearray(
+        AudioFrameHeader(AudioChannel.REMOTE, 0, 1, 1_000_000, 320, 640).encode()
+    )
+    encoded[5] = 2
+    with pytest.raises(ValueError, match="microphone audio requires no_trigger"):
+        AudioFrameHeader.decode(bytes(encoded))
+
+
+def test_remote_audio_allows_replay_and_no_trigger() -> None:
+    header = AudioFrameHeader(AudioChannel.REMOTE, 0x0003, 1, 1_000_000, 320, 640)
+    assert AudioFrameHeader.decode(header.encode()) == header
+
+
 def test_decode_frame_requires_complete_payload() -> None:
     header = AudioFrameHeader(AudioChannel.REMOTE, 0, 1, 1_000_000, 320, 640)
     with pytest.raises(ValueError, match="message length"):

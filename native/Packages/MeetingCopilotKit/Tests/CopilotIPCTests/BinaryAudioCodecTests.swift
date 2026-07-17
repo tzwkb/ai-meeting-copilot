@@ -31,4 +31,30 @@ final class BinaryAudioCodecTests: XCTestCase {
         let incomplete = try BinaryAudioCodec.encode(header) + Data(repeating: 0, count: 639)
         XCTAssertThrowsError(try BinaryAudioCodec.decodeFrame(incomplete))
     }
+
+    func testMicrophoneAudioRequiresNoTriggerOnEncode() {
+        let header = AudioFrameHeader(
+            channel: .me, flags: 0, sequence: 1,
+            captureMonotonicNanos: 1_000_000, sampleCount: 320, payloadBytes: 640
+        )
+        XCTAssertThrowsError(try BinaryAudioCodec.encode(header))
+    }
+
+    func testMicrophoneAudioRequiresNoTriggerOnDecode() throws {
+        let remote = AudioFrameHeader(
+            channel: .remote, flags: 0, sequence: 1,
+            captureMonotonicNanos: 1_000_000, sampleCount: 320, payloadBytes: 640
+        )
+        var data = try BinaryAudioCodec.encode(remote)
+        data[5] = 2
+        XCTAssertThrowsError(try BinaryAudioCodec.decode(data))
+    }
+
+    func testRemoteAudioAllowsReplayAndNoTrigger() throws {
+        let header = AudioFrameHeader(
+            channel: .remote, flags: 0x0003, sequence: 1,
+            captureMonotonicNanos: 1_000_000, sampleCount: 320, payloadBytes: 640
+        )
+        XCTAssertEqual(try BinaryAudioCodec.decode(BinaryAudioCodec.encode(header)), header)
+    }
 }

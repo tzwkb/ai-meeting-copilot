@@ -67,6 +67,38 @@ final class ControlMessageContractTests: XCTestCase {
         )
     }
 
+    func testSuggestionRequiresPresentNonemptyRequestID() throws {
+        let data = try fixture(named: "suggestion-final")
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "request_id")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+
+        object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["request_id"] = ""
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+
+        object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["request_id"] = NSNull()
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+    }
+
+    func testTranscriptRequiresExplicitNullableRequestID() throws {
+        let data = try fixture(named: "transcript-final")
+        XCTAssertNoThrow(try JSONDecoder().decode(ServerEvent.self, from: data))
+
+        var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "request_id")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+    }
+
     func testConfigureRuntimeRejectsModelRootOutsideApplicationSupport() throws {
         let data = try fixture(named: "configure-runtime")
         var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -90,6 +122,22 @@ final class ControlMessageContractTests: XCTestCase {
         XCTAssertThrowsError(
             try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
         )
+    }
+
+    func testUnknownHealthAndRetrievalStatusesAreRejected() throws {
+        for name in ["health", "retrieval-status"] {
+            let data = try fixture(named: name)
+            var object = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            )
+            object["status"] = "future_status"
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(
+                    ServerEvent.self,
+                    from: JSONSerialization.data(withJSONObject: object)
+                )
+            )
+        }
     }
 
     private func fixture(named name: String) throws -> Data {

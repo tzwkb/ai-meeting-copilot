@@ -66,6 +66,17 @@ public enum KnowledgeRootIdentityKind: String, Codable, Equatable, Sendable {
     case canonicalPath = "canonical_path"
 }
 
+public enum HealthStatus: String, Codable, Equatable, Sendable {
+    case operational
+    case degraded
+}
+
+public enum RetrievalStatus: String, Codable, Equatable, Sendable {
+    case started
+    case complete
+    case unavailable
+}
+
 public struct SequenceCursor: Codable, Equatable, Sendable {
     public let sessionID: UUID
     public let sequence: UInt64
@@ -158,7 +169,7 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
     public let sessionID: UUID
     public let utteranceID: String
     public let revision: UInt64
-    public let requestID: String?
+    public let requestID: String
     public let serviceEmittedMonotonicNanos: UInt64
     public let text: String
     public let evidenceStatus: EvidenceStatus
@@ -181,8 +192,7 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
         try container.encode(sessionID, forKey: .sessionID)
         try container.encode(utteranceID, forKey: .utteranceID)
         try container.encode(revision, forKey: .revision)
-        if let requestID { try container.encode(requestID, forKey: .requestID) }
-        else { try container.encodeNil(forKey: .requestID) }
+        try container.encode(requestID, forKey: .requestID)
         try container.encode(serviceEmittedMonotonicNanos, forKey: .serviceEmittedMonotonicNanos)
         try container.encode(text, forKey: .text)
         try container.encode(evidenceStatus, forKey: .evidenceStatus)
@@ -352,7 +362,7 @@ public struct RecoverableMeetingsEvent: Codable, Equatable, Sendable {
 }
 
 public struct HealthEvent: Codable, Equatable, Sendable {
-    public let protocolVersion: Int; public let type: String; public let status: String
+    public let protocolVersion: Int; public let type: String; public let status: HealthStatus
     public let serviceMonotonicNanos: UInt64
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, status
@@ -389,7 +399,7 @@ public struct AudioResetAckEvent: Codable, Equatable, Sendable {
 
 public struct RetrievalStatusEvent: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String; public let requestID: String
-    public let status: String; public let knowledgeSourceIDs: [KnowledgeSourceID]
+    public let status: RetrievalStatus; public let knowledgeSourceIDs: [KnowledgeSourceID]
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, requestID = "request_id", status
         case knowledgeSourceIDs = "knowledge_source_ids"
@@ -767,6 +777,14 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                 "end_sequence", "capture_start_monotonic_ns", "capture_end_monotonic_ns",
                 "text", "language", "confidence",
             ])
+            let keys = try decoder.container(keyedBy: AnyCodingKey.self)
+            guard keys.contains(AnyCodingKey("request_id")) else {
+                throw DecodingError.keyNotFound(
+                    AnyCodingKey("request_id"),
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "transcript request_id must be explicit, including null")
+                )
+            }
             let value = try TranscriptEvent(from: decoder)
             guard value.captureStartMonotonicNanos <= value.captureEndMonotonicNanos,
                   value.startSequence <= value.endSequence else {
@@ -793,10 +811,10 @@ public enum ServerEvent: Codable, Equatable, Sendable {
             let value = try SuggestionEvent(from: decoder)
             let expected: EvidenceStatus = value.knowledgeSourceIDs.isEmpty
                 ? .noKnowledgeEvidence : .grounded
-            guard value.evidenceStatus == expected else {
+            guard !value.requestID.isEmpty, value.evidenceStatus == expected else {
                 throw DecodingError.dataCorrupted(
                     .init(codingPath: decoder.codingPath,
-                          debugDescription: "evidence_status must derive from S sources")
+                          debugDescription: "invalid request identity or evidence status")
                 )
             }
             decoded = type == "suggestion_delta"

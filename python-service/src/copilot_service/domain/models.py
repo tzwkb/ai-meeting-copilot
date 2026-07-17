@@ -99,7 +99,7 @@ class SuggestionEvent(StrictModel):
     session_id: UUID
     utterance_id: str
     revision: NonNegativeInt
-    request_id: str | None
+    request_id: Annotated[str, Field(min_length=1)]
     service_emitted_monotonic_ns: NonNegativeInt
     text: str
     evidence_status: EvidenceStatus
