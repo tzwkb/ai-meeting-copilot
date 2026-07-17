@@ -55,11 +55,23 @@ class _FileIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class _RootEntry:
+    identity: _FileIdentity
+    is_directory: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _ObservedFile:
     descriptor: int
     identity: _FileIdentity
     sha256: str
     magic: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _ObservedDirectory:
+    descriptor: int
+    identity: _FileIdentity
 
 
 def _safe_member_path(value: object) -> str:
@@ -114,8 +126,8 @@ def _stat_identity(value: os.stat_result) -> _FileIdentity:
     )
 
 
-def _enumerate_root(directory_descriptor: int) -> dict[str, _FileIdentity]:
-    observed: dict[str, _FileIdentity] = {}
+def _enumerate_root(directory_descriptor: int) -> dict[str, _RootEntry]:
+    observed: dict[str, _RootEntry] = {}
     member_count = 0
     total_bytes = 0
 
@@ -135,12 +147,24 @@ def _enumerate_root(directory_descriptor: int) -> dict[str, _FileIdentity]:
             if stat.S_ISLNK(metadata.st_mode):
                 raise ValueError("extracted member cannot be a symlink")
             if stat.S_ISDIR(metadata.st_mode):
+                identity = _stat_identity(metadata)
+                observed[relative] = _RootEntry(
+                    identity=identity, is_directory=True
+                )
                 child = os.open(
                     name,
                     os.O_RDONLY | _DIRECTORY | _NOFOLLOW | _CLOEXEC,
                     dir_fd=current_descriptor,
                 )
                 try:
+                    child_metadata = os.fstat(child)
+                    if (
+                        not stat.S_ISDIR(child_metadata.st_mode)
+                        or _stat_identity(child_metadata) != identity
+                    ):
+                        raise ValueError(
+                            "extracted directory changed during verification"
+                        )
                     walk(child, relative)
                 finally:
                     os.close(child)
@@ -150,7 +174,9 @@ def _enumerate_root(directory_descriptor: int) -> dict[str, _FileIdentity]:
                 total_bytes += metadata.st_size
                 if total_bytes > _MAX_ROOT_TOTAL_BYTES:
                     raise ValueError("extracted root bytes exceed resource limit")
-                observed[relative] = _stat_identity(metadata)
+                observed[relative] = _RootEntry(
+                    identity=_stat_identity(metadata), is_directory=False
+                )
             else:
                 raise ValueError("extracted member must be a regular file")
 
@@ -158,7 +184,9 @@ def _enumerate_root(directory_descriptor: int) -> dict[str, _FileIdentity]:
     return observed
 
 
-def _open_relative(root_descriptor: int, relative: str) -> int:
+def _open_relative(
+    root_descriptor: int, relative: str, *, directory: bool = False
+) -> int:
     parts = PurePosixPath(_safe_member_path(relative)).parts
     current = os.dup(root_descriptor)
     try:
@@ -171,7 +199,9 @@ def _open_relative(root_descriptor: int, relative: str) -> int:
             os.close(current)
             current = child
         result = os.open(
-            parts[-1], os.O_RDONLY | _NOFOLLOW | _CLOEXEC, dir_fd=current
+            parts[-1],
+            os.O_RDONLY | _NOFOLLOW | _CLOEXEC | (_DIRECTORY if directory else 0),
+            dir_fd=current,
         )
     finally:
         os.close(current)
@@ -194,56 +224,86 @@ def _digest_and_magic_fd(descriptor: int) -> tuple[str, bytes]:
 
 def _observe_extracted(
     root_descriptor: int,
-) -> tuple[dict[str, _ObservedFile], dict[str, _FileIdentity], _FileIdentity]:
+) -> tuple[
+    dict[str, _ObservedFile],
+    dict[str, _ObservedDirectory],
+    dict[str, _RootEntry],
+    _FileIdentity,
+]:
     root_identity = _stat_identity(os.fstat(root_descriptor))
     before = _enumerate_root(root_descriptor)
-    observed: dict[str, _ObservedFile] = {}
+    observed_files: dict[str, _ObservedFile] = {}
+    observed_directories: dict[str, _ObservedDirectory] = {}
     try:
-        for path, identity in before.items():
-            descriptor = _open_relative(root_descriptor, path)
-            first = os.fstat(descriptor)
-            if not stat.S_ISREG(first.st_mode) or _stat_identity(first) != identity:
-                os.close(descriptor)
-                raise ValueError("extracted member changed during verification")
-            digest, magic = _digest_and_magic_fd(descriptor)
-            final = os.fstat(descriptor)
-            if _stat_identity(final) != identity:
-                os.close(descriptor)
-                raise ValueError("extracted member changed during verification")
-            observed[path] = _ObservedFile(
-                descriptor=descriptor,
-                identity=identity,
-                sha256=digest,
-                magic=magic,
+        for path, entry in before.items():
+            descriptor = _open_relative(
+                root_descriptor, path, directory=entry.is_directory
             )
-        return observed, before, root_identity
+            try:
+                first = os.fstat(descriptor)
+                expected_type = (
+                    stat.S_ISDIR(first.st_mode)
+                    if entry.is_directory
+                    else stat.S_ISREG(first.st_mode)
+                )
+                if not expected_type or _stat_identity(first) != entry.identity:
+                    raise ValueError("extracted member changed during verification")
+                if entry.is_directory:
+                    observed_directories[path] = _ObservedDirectory(
+                        descriptor=descriptor, identity=entry.identity
+                    )
+                    continue
+                digest, magic = _digest_and_magic_fd(descriptor)
+                final = os.fstat(descriptor)
+                if _stat_identity(final) != entry.identity:
+                    raise ValueError("extracted member changed during verification")
+                observed_files[path] = _ObservedFile(
+                    descriptor=descriptor,
+                    identity=entry.identity,
+                    sha256=digest,
+                    magic=magic,
+                )
+            except BaseException:
+                os.close(descriptor)
+                raise
+        return observed_files, observed_directories, before, root_identity
     except BaseException:
-        for item in observed.values():
-            os.close(item.descriptor)
+        _close_observed(observed_files, observed_directories)
         raise
 
 
 def _verify_extracted_stable(
     root_descriptor: int,
-    observed: Mapping[str, _ObservedFile],
-    initial_members: Mapping[str, _FileIdentity],
+    observed_files: Mapping[str, _ObservedFile],
+    observed_directories: Mapping[str, _ObservedDirectory],
+    initial_members: Mapping[str, _RootEntry],
     root_identity: _FileIdentity,
 ) -> None:
-    for item in observed.values():
+    for item in observed_files.values():
         if _stat_identity(os.fstat(item.descriptor)) != item.identity:
             raise ValueError("extracted member changed during verification")
         digest, magic = _digest_and_magic_fd(item.descriptor)
         if digest != item.sha256 or magic != item.magic:
             raise ValueError("extracted member content changed during verification")
+    for directory in observed_directories.values():
+        metadata = os.fstat(directory.descriptor)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or _stat_identity(metadata) != directory.identity
+        ):
+            raise ValueError("extracted directory changed during verification")
     if _enumerate_root(root_descriptor) != initial_members:
         raise ValueError("extracted member set changed during verification")
     if _stat_identity(os.fstat(root_descriptor)) != root_identity:
         raise ValueError("extracted root changed during verification")
 
 
-def _close_observed(observed: Mapping[str, _ObservedFile]) -> None:
-    for item in observed.values():
-        os.close(item.descriptor)
+def _close_observed(
+    *groups: Mapping[str, _ObservedFile | _ObservedDirectory],
+) -> None:
+    for observed in groups:
+        for item in observed.values():
+            os.close(item.descriptor)
 
 
 def _validated_archive_entries(
@@ -350,10 +410,14 @@ def bind_trusted_inventory(
         trusted_input = inputs[artifact_id]
         root_descriptor = _open_root(trusted_input.extracted_root)
         extracted: dict[str, _ObservedFile] = {}
+        extracted_directories: dict[str, _ObservedDirectory] = {}
         try:
-            extracted, initial_members, root_identity = _observe_extracted(
-                root_descriptor
-            )
+            (
+                extracted,
+                extracted_directories,
+                initial_members,
+                root_identity,
+            ) = _observe_extracted(root_descriptor)
             if role in {"model_data", "runtime_code"}:
                 if trusted_input.archive_path is None:
                     raise ValueError("downloadable artifact requires a trusted archive")
@@ -436,10 +500,14 @@ def bind_trusted_inventory(
                         {**expected_member, "size": actual.identity.size}
                     )
             _verify_extracted_stable(
-                root_descriptor, extracted, initial_members, root_identity
+                root_descriptor,
+                extracted,
+                extracted_directories,
+                initial_members,
+                root_identity,
             )
         finally:
-            _close_observed(extracted)
+            _close_observed(extracted, extracted_directories)
             os.close(root_descriptor)
     canonical = json.dumps(
         inventory,

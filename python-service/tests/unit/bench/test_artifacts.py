@@ -266,6 +266,48 @@ def test_extracted_member_same_inode_size_and_restored_mtime_mutation_is_rejecte
         bind_trusted_inventory(manifest, inputs)
 
 
+def test_initial_undeclared_empty_directories_are_allowed_but_not_in_inventory(
+    tmp_path: Path,
+) -> None:
+    manifest, inputs = _real_manifest(tmp_path, [("model/weights.bin", b"weights")])
+    (inputs["real-model"].extracted_root / "model/cache/empty").mkdir(parents=True)
+    bound = bind_trusted_inventory(manifest, inputs)
+    assert bound["selected_members"] == manifest["selected_members"]
+    assert "cache" not in json.dumps(bound)
+
+
+@pytest.mark.parametrize("mutation", ["create_nested_empty", "replace_directory"])
+def test_extracted_directory_changes_during_reconciliation_are_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+) -> None:
+    manifest, inputs = _real_manifest(tmp_path, [("model/weights.bin", b"weights")])
+    stable = inputs["real-model"].extracted_root / "model/stable"
+    (stable / "empty").mkdir(parents=True)
+    original_archive_members = trusted_artifacts._archive_members
+
+    def mutate_after_archive_reconciliation(
+        descriptor: int,
+    ) -> dict[str, tuple[int, str, bytes]]:
+        members = original_archive_members(descriptor)
+        if mutation == "create_nested_empty":
+            (stable / "empty/new/leaf").mkdir(parents=True)
+        else:
+            original = stable / "empty"
+            displaced = stable / "displaced"
+            original.rename(displaced)
+            original.mkdir()
+            displaced.rmdir()
+        return members
+
+    monkeypatch.setattr(
+        trusted_artifacts, "_archive_members", mutate_after_archive_reconciliation
+    )
+    with pytest.raises(ValueError, match="directory|member|root|changed|stable"):
+        bind_trusted_inventory(manifest, inputs)
+
+
 def test_high_compression_ratio_archive_is_rejected_before_member_read(
     tmp_path: Path,
 ) -> None:

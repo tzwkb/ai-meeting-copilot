@@ -1,19 +1,12 @@
 import argparse
 import importlib
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
 from copilot_service.bench.fixtures import fixture_gate_path, validate_fixtures
 from copilot_service.bench.report import _baselines_for_run, promote_run
-from copilot_service.bench.trusted_artifacts import TrustedArtifactInput
-
-
-@dataclass(frozen=True, slots=True)
-class StageRunResult:
-    run_directory: Path
-    artifact_inputs: Mapping[str, TrustedArtifactInput]
+from copilot_service.bench.stage_result import StageRunResult
 
 
 StageCallable = Callable[[Path, Path], Path | StageRunResult]

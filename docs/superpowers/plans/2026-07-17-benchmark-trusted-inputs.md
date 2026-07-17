@@ -14,6 +14,7 @@
 - Downloadable artifacts require archive plus extracted root; bundled source requires extracted root only.
 - Input key set must exactly equal selected logical artifact/component IDs.
 - Trusted inventory must derive from one descriptor-bound observation; concurrent extracted-root changes fail.
+- Initial undeclared directories are allowed but never enter selected inventory; every file/directory path and identity must remain stable through reconciliation.
 - Production resource limits are fixed, not manifest-configurable: 20,000 archive/root members, 4 GiB per expanded ZIP member, 16 GiB archive/root expanded total, ZIP compression ratio at most 100:1 inclusive, and path depth at most 16.
 - No binary fixture is committed; tests create bytes beneath `tmp_path`.
 - JSON output rejects NaN and infinity and uses `allow_nan=False`.
@@ -51,7 +52,7 @@ Expected: collection fails because `TrustedArtifactInput` and `bind_trusted_inve
 
 - [ ] **Step 3: Implement descriptor verification**
 
-Implement archive `os.open(..., O_NOFOLLOW)`, one-FD ZIP enumeration/stream hashing, safe/unique member validation, fixed metadata-before-expansion resource limits, magic detection, root dirfd enumeration plus `os.open(..., dir_fd=root_fd, O_NOFOLLOW)`, and post-hash root re-enumeration. Hold every member descriptor through archive reconciliation, compare device/inode/size/mtime/ctime on the same descriptors, and re-hash through those descriptors. Construct canonical observed member objects and compute SHA-256 over sorted compact JSON with `allow_nan=False`.
+Implement archive `os.open(..., O_NOFOLLOW)`, one-FD ZIP enumeration/stream hashing, safe/unique member validation, fixed metadata-before-expansion resource limits, magic detection, root dirfd enumeration plus `os.open(..., dir_fd=root_fd, O_NOFOLLOW)`, and post-hash root re-enumeration. Include directories and regular files in the initial/final root path set, retain every directory/file descriptor through archive reconciliation, compare device/inode/size/mtime/ctime on those same descriptors, and re-hash regular files. Allow initial undeclared empty directories while excluding every directory from the selected inventory. Construct canonical observed file objects and compute SHA-256 over sorted compact JSON with `allow_nan=False`.
 
 - [ ] **Step 4: Verify GREEN**
 
@@ -103,6 +104,8 @@ Expected: all focused tests pass.
 ### Task 3: Immutable FD snapshot and kernel-locked promotion
 
 **Files:**
+- Create: `python-service/src/copilot_service/bench/stage_result.py`
+- Modify: `python-service/src/copilot_service/bench/runner.py`
 - Modify: `python-service/src/copilot_service/bench/report.py`
 - Test: `python-service/tests/unit/bench/test_report.py`
 
@@ -202,11 +205,11 @@ Expected: all fixture/importer tests pass.
 
 **Interfaces:**
 - Consumes: `TrustedArtifactInput` and promotion API.
-- Produces: `StageRunResult(run_directory: Path, artifact_inputs: Mapping[str, TrustedArtifactInput])`, canonical `bench.runner run-stage ... --decision-out FILE`, and repeatable strict manual CLI `--artifact-archive ID=PATH` and `--artifact-root ID=PATH`.
+- Produces: stable `copilot_service.bench.stage_result.StageRunResult(run_directory: Path, artifact_inputs: Mapping[str, TrustedArtifactInput])`, canonical `bench.runner run-stage ... --decision-out FILE`, and repeatable strict manual CLI `--artifact-archive ID=PATH` and `--artifact-root ID=PATH`.
 
 - [ ] **Step 1: Write failing CLI tests**
 
-Assert missing, extra, malformed, and duplicate `ID=PATH` values exit 2; valid pairs promote; stderr/stdout never contain supplied absolute paths.
+Assert missing, extra, malformed, and duplicate `ID=PATH` values exit 2; valid pairs promote; stderr/stdout never contain supplied absolute paths. Run a real `python -m copilot_service.bench.runner` subprocess against a temporary importable stage returning the canonical stable result and require successful in-process promotion.
 
 - [ ] **Step 2: Verify RED**
 
@@ -216,7 +219,7 @@ Expected: argparse does not recognize artifact input options.
 
 - [ ] **Step 3: Implement CLI parsing**
 
-Parse each repeatable option into unique ID maps, combine exact IDs into `TrustedArtifactInput`, and pass only the objects to promotion. For dynamic winners, require the stage callable to return `StageRunResult` and promote from its in-memory mapping in the same runner process. Never persist an absolute-path sidecar or print/log runtime paths. Emit content-free errors without path values.
+Parse each repeatable option into unique ID maps, combine exact IDs into `TrustedArtifactInput`, and pass only the objects to promotion. Define `StageRunResult` in the independent `stage_result.py`; both runner and later stage modules import it there so `__main__` execution cannot create a second class identity. For dynamic winners, require that result and promote from its in-memory mapping in the same runner process. Never persist an absolute-path sidecar or print/log runtime paths. Emit content-free errors without path values.
 
 - [ ] **Step 4: Run final verification**
 

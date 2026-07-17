@@ -1,4 +1,8 @@
 import json
+import os
+import shutil
+import subprocess
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -127,6 +131,92 @@ def test_run_stage_promotes_with_in_memory_artifact_inputs_without_printing_path
     for trusted in inputs.values():
         assert str(trusted.archive_path) not in captured.out + captured.err
         assert str(trusted.extracted_root) not in captured.out + captured.err
+
+
+def test_stage_result_uses_one_stable_module_identity() -> None:
+    from copilot_service.bench.stage_result import StageRunResult
+
+    assert runner.StageRunResult is StageRunResult
+
+
+def test_module_runner_promotes_canonical_stage_result_in_same_process(
+    tmp_path: Path,
+) -> None:
+    run, inputs = _cli_report_run(tmp_path)
+    artifact_id, trusted = next(iter(inputs.items()))
+    assert trusted.archive_path is not None
+    repository = Path(__file__).parents[4]
+    copied_project = tmp_path / "subprocess-project"
+    copied_source = copied_project / "python-service/src"
+    source_package = repository / "python-service/src/copilot_service"
+    shutil.copytree(
+        source_package,
+        copied_source / "copilot_service",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    shutil.copytree(
+        repository / "benchmarks/schemas", copied_project / "benchmarks/schemas"
+    )
+    (copied_project / "config").mkdir()
+    for schema in (repository / "config").glob("*.schema.json"):
+        shutil.copy2(schema, copied_project / "config" / schema.name)
+    (copied_source / "copilot_service/bench/asr.py").write_text(
+        """import os
+from pathlib import Path
+
+from copilot_service.bench.stage_result import StageRunResult
+from copilot_service.bench.trusted_artifacts import TrustedArtifactInput
+
+
+def run(_config: Path, _output_root: Path) -> StageRunResult:
+    return StageRunResult(
+        Path(os.environ["TEST_STAGE_RUN"]),
+        {
+            os.environ["TEST_ARTIFACT_ID"]: TrustedArtifactInput(
+                Path(os.environ["TEST_ARTIFACT_ARCHIVE"]),
+                Path(os.environ["TEST_ARTIFACT_ROOT"]),
+            )
+        },
+    )
+"""
+    )
+    config = tmp_path / "benchmark.yaml"
+    config.write_text("runs: 1\n")
+    decision = tmp_path / "config/decisions/asr.json"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "PYTHONPATH": str(copied_source),
+            "TEST_STAGE_RUN": str(run),
+            "TEST_ARTIFACT_ID": artifact_id,
+            "TEST_ARTIFACT_ARCHIVE": str(trusted.archive_path),
+            "TEST_ARTIFACT_ROOT": str(trusted.extracted_root),
+        }
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "copilot_service.bench.runner",
+            "run-stage",
+            "asr",
+            "--config",
+            str(config),
+            "--output-root",
+            str(tmp_path / "benchmarks/reports"),
+            "--decision-out",
+            str(decision),
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert decision.is_file()
+    for path in (trusted.archive_path, trusted.extracted_root):
+        assert str(path) not in completed.stdout + completed.stderr
 
 
 def test_canonical_plan_uses_in_process_winner_artifact_promotion() -> None:
