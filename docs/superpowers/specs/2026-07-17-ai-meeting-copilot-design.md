@@ -73,6 +73,7 @@ flowchart TB
         AT[Core Audio Process Tap\n系统声音]
         MIC[AVAudioEngine\n用户麦克风]
         SUP[服务监管\n权限 / 心跳 / 重启]
+        KC[Keychain\nProvider credential]
         HK[全局快捷键]
         UI[紧凑可展开建议窗]
         RB[(15 秒内存环形缓冲)]
@@ -84,12 +85,14 @@ flowchart TB
         IPC[WebSocket Gateway\n令牌 / 协议版本]
         ASR[SpeechToTextProvider\npartial / final / VAD]
         ORCH[实时协调器\nrevision / cancel / language]
+        MM[本地会议记忆\n最近窗口 / 旧发言 / 抽取锚点]
         RET[混合检索器]
-        LLM[LLMProvider\n流式快速回答]
+        LLM[无状态 LLMProvider\n完整有限上下文 / 流式回答]
         STORE[会议 Markdown Store\n每 5 秒原子保存]
         IDX[增量索引器]
         EMB[EmbeddingProvider]
         IPC --> ASR --> ORCH
+        ORCH <--> MM
         ORCH --> RET --> LLM
         ORCH --> STORE
         LLM --> STORE
@@ -98,6 +101,7 @@ flowchart TB
     KR[Markdown Knowledge Root\n人工维护的事实源] --> IDX --> EMB --> Q[(本地 Qdrant\n派生检索索引)]
     Q --> RET
     RB -->|二进制音频帧| IPC
+    KC -->|一次性 stdin envelope| SUP
     HK -->|控制消息| IPC
     LLM -->|SuggestionEvent| UI
     SUP -.监管.-> IPC
@@ -106,8 +110,8 @@ flowchart TB
     classDef service fill:#064e3b,stroke:#059669,color:#ffffff,stroke-width:2px
     classDef source fill:#581c87,stroke:#9333ea,color:#ffffff,stroke-width:2px
     classDef index fill:#7c2d12,stroke:#ea580c,color:#ffffff,stroke-width:2px
-    class AT,MIC,SUP,HK,UI,RB native
-    class IPC,ASR,ORCH,RET,LLM,STORE,IDX,EMB service
+    class AT,MIC,SUP,KC,HK,UI,RB native
+    class IPC,ASR,ORCH,MM,RET,LLM,STORE,IDX,EMB service
     class KR source
     class Q index
 ```
@@ -132,7 +136,7 @@ Python 服务只依赖版本化的音频/转写事件，不依赖声音来自 Co
 |---|---|---|
 | `AudioCaptureManager` | 创建/销毁 Core Audio process tap、aggregate device 与 IOProc，捕获麦克风，处理设备变化 | Core Audio、AVFoundation |
 | `AudioFrameRouter` | 重采样为 16 kHz mono PCM，分通道编号，维护 15 秒内存缓冲 | Accelerate/AVAudioConverter |
-| `CopilotServiceSupervisor` | 启动 Python 服务、注入会话令牌、健康检查和受控重启 | Foundation Process |
+| `CopilotServiceSupervisor` | 启动 Python 服务、注入会话令牌与一次性 credential envelope、健康检查和受控重启 | Foundation Process / Pipe |
 | `IPCClient` | WebSocket 握手、二进制音频帧、JSON 控制/事件 | URLSessionWebSocketTask |
 | `MeetingSessionController` | 手动开始、暂停、恢复、结束会议；维护 UI 状态 | 上述组件 |
 | `SuggestionOverlay` | 显示最新有效建议、来源、语言和延迟；展开详情 | SwiftUI |
@@ -155,6 +159,7 @@ Python 服务只依赖版本化的音频/转写事件，不依赖声音来自 Co
 | `IPCGateway` | 鉴权、协议协商、消息顺序和心跳 | 标准化音频/控制事件 |
 | `SpeechPipeline` | VAD、端点检测、partial/final ASR、双通道标记 | `TranscriptEvent` |
 | `RealtimeCoordinator` | 滚动上下文、预检索、final 修正、请求代际和取消 | `GenerationRequest` |
+| `MeetingMemory` | 保存 final 事件账本、最近窗口、内存旧发言检索和可机械验证的原文锚点；从会议 Markdown 恢复 | `MeetingContext` |
 | `KnowledgeIndexer` | 监听 Markdown、解析、切块、版本化 upsert/delete | Qdrant point |
 | `HybridRetriever` | 稠密/稀疏检索、RRF 融合、证据阈值 | `SourceRef[0..5]` |
 | `PromptAssembler` | 将对话、证据、语言和安全规则组装为请求 | provider request |
@@ -211,7 +216,7 @@ MVP 只实现 Markdown `DocumentLoader`。Provider 内部可更换实现，但�
 | 文件监听 | `watchfiles` | 监听 macOS 文件变化并在业务层 debounce |
 | Markdown | `markdown-it-py` + `PyYAML.safe_load` | 保留标题、列表、表格和 frontmatter 结构 |
 | 稠密 embedding | ONNX Runtime + Hugging Face `tokenizers` | 不依赖 PyTorch 的 E5-small 快路径 |
-| 向量存储 | `qdrant-client` | Phase 0 从 Local Mode 开始，backend 可替换 |
+| 向量存储 | `qdrant-client` / `qdrant-edge-py` | Phase 0 实测 Local Mode 与可打包的进程内 Edge |
 | 云 LLM | `httpx.AsyncClient` | 连接池、异步 streaming 和显式取消 |
 | 配置/事件校验 | Pydantic | 输出版本化 JSON Schema；关键音频帧仍为二进制 |
 | Python 测试 | pytest、pytest-asyncio、Hypothesis、respx | 单元、竞态、HTTP failure injection |
@@ -226,11 +231,12 @@ MVP 只实现 Markdown `DocumentLoader`。Provider 内部可更换实现，但�
 - Python 只监听 `127.0.0.1` 的随机空闲端口。
 - Python 以端口 `0` 绑定后，通过受控 stdout 管道只回传一条不含密钥的 `ready {port, protocol_version}`；Swift 不通过扫描端口发现服务。
 - Swift 每次启动生成 256-bit 随机会话令牌，通过子进程环境变量传入，不放在命令行、配置文件或日志中。
+- 云端 Provider credential 由 Swift 从 Keychain 读取，通过子进程标准输入的一次性长度前缀 envelope 送入 Python 内存；命令行只允许非敏感的 `--credential-stdin` 标志，密钥不进入参数、环境变量、配置文件或日志。无云端 credential 时发送零长度 envelope。
 - WebSocket 握手携带 Bearer token、`Origin` 和协议版本；任一不匹配均拒绝。
 - Swift 每 2 秒发送心跳；连续丢失 3 次进入恢复流程。
 - 控制与事件使用 JSON；音频使用二进制帧，避免 base64 开销。
 
-二进制音频帧头固定包含 magic、协议版本、channel、flags、sequence、Swift 单调时钟时间戳和 sample count，随后是 PCM payload。Python 用 `audio_ack(sequence)` 告知已接收位置。
+二进制音频帧头固定为 32 字节，按大端编码 magic、协议版本、channel、flags、全局单调 sequence、Swift 单调时钟时间戳、sample count 和 payload byte count，随后是 16 kHz mono PCM S16LE payload；`payload_bytes` 必须等于 `sample_count × 2`。Python 只有在帧进入有界 ASR 处理队列后才发送累计 `audio_ack(sequence)`，不能在 WebSocket 刚收包时提前 ACK。
 
 每个连接最多允许约 2 秒未 ack 音频；超过后停止扩大发送队列，继续写 15 秒 ring buffer 并显示“处理落后”。积压超过 ring buffer 时放弃最旧未处理音频、重置当前 ASR utterance，并从最新静音边界恢复，避免过时答案在几十秒后出现。partial 与 suggestion delta 可合并为最新值，final、error 和 checkpoint 不得丢弃。
 
@@ -243,26 +249,33 @@ session_id
 utterance_id
 revision
 request_id
-timestamp_monotonic_ms
+service_emitted_monotonic_ns
 ```
 
 - `revision` 递增，final 不得被较旧 partial 覆盖。
 - 每次生成分配新的 `request_id`；UI 只接受当前 request 的事件。
+- 云端 LLM 无状态；Python 本地维护会议 final 事件账本、最近上下文、可检索的旧发言和本地抽取的原文 span。每次请求重新组装有限上下文，不依赖供应商 conversation history；模型建议不自动写回事实记忆，MVP 也不为后台记忆压缩额外发送云请求。
 - 新发言到来后，旧请求立即“逻辑失效”。供应商物理取消为尽力执行，但迟到数据永远不能更新 UI。
-- `utterance_id` 由 `session_id + channel + first_frame_sequence + final_frame_sequence` 确定，重放同一段音频得到同一身份。
-- Swift 分别维护 `last_audio_ack`、`last_context_final_end_sequence` 与 `last_suggestion_end_sequence`。Python 重启时，Swift 发送 `resume_checkpoint` 和最多 15 秒音频；已完成建议的 sequence 之前只恢复上下文、禁止重复触发，尚未产出建议的 final 仍允许重新生成。
+- `session_id` 是捕获 epoch UUID：同一 Swift 进程内的 Python 重连/重放保持不变，Swift 重启后重新生成。`utterance_id` 由 epoch 内的 `channel + first_frame_sequence + final_frame_sequence` 确定；全局身份和去重键始终是 `(session_id, utterance_id, revision)`，不能单独使用 sequence 或 `utterance_id`。
+- Swift 的 `last_audio_ack` 与 `latest_silence` 使用 `SequenceCursor(session_id, sequence)`；已持久化 final 使用 `FinalRevisionCursor(session_id, utterance_id, revision, end_sequence)`；已完成建议使用 `SuggestionCursor(session_id, trigger_utterance_id, trigger_revision, end_sequence)`。Python 重启时，Swift 发送带稳定 `meeting_id`/ledger generation 和这些强类型 cursor 的 `resume_checkpoint`，等待 `checkpoint_restored` 后才重放最多 15 秒音频。重放抑制只应用于 cursor 的同一 `session_id`；Swift 重启产生的新 epoch 即使 sequence 从 0 重用，也不能被旧 cursor 抑制。已完成建议的同-epoch音频只恢复上下文、禁止重复触发，尚未产出建议的 final 仍允许重新生成。ACK 落后于同 epoch 已淘汰的 ring 数据时，Swift 先发送一次 `reset_audio_stream` 并等待确认，再从仍保留的最新静音边界重放。
+- 休眠唤醒、设备重建或 capture overrun 产生 discontinuity 时，Swift 在普通 2 秒发送窗口判断前隔离全部旧未 ACK/待重放音频，发送带唯一 `reset_id` 的 `reset_audio_stream`，并在收到完全匹配的 `audio_reset_ack` 前禁止任何二进制帧。首个新帧成为新窗口原点并带 `discontinuity`；不得跨时钟跳变计算持续时间，也不得重放或触发旧帧。
 - Swift 崩溃后内存 checkpoint 一并消失，不尝试重放，只从最近 Markdown 恢复正文。
 
 ### 6.3 消息类型
 
-- Swift → Python：`hello`、`start_session`、`resume_checkpoint`、`pause_session`、`end_session`、`set_language`、`force_generate`、`audio_frame`、`heartbeat`。
-- Python → Swift：`ready`、`health`、`audio_ack`、`transcript_partial`、`transcript_final`、`retrieval_status`、`suggestion_delta`、`suggestion_final`、`degraded`、`error`。
+- Swift → Python：`hello`、`configure_runtime`、`start_session`、`resume_checkpoint`、`list_recoverable_meetings`、`resume_recovered_meeting`、`archive_recovered_meeting`、`pause_session`、`end_session`、`set_language`、`force_generate`、`reset_audio_stream`、`audio_frame`、`heartbeat`。
+- Python → Swift：`ready`、`config_applied`、`recoverable_meetings`、`health`、`heartbeat_ack`、`audio_ack`、`audio_reset_ack`、`checkpoint`、`checkpoint_restored`、`transcript_partial`、`transcript_final`、`retrieval_status`、`suggestion_delta`、`suggestion_final`、`degraded`、`error`。
+
+`configure_runtime` 只携带非敏感配置，其中 `model_root` 必须位于当前用户 Application Support 的应用目录。模型由 `.app` 内打包的 service 子命令按签名 manifest 下载和验 hash；干净机器不运行外部 Python、uv 或脚本。
+
+`SuggestionEvent` 将外部知识 `knowledge_source_ids: S1…S5` 与会议回忆 `meeting_refs: M1…M4` 分成强类型字段；后者携带 session ID、utterance ID、时间与声道。`evidence_status` 和 UI 外部来源数只由 `S` 决定，只有 `M` 时仍显示“无外部知识依据”。
 
 ## 7. 音频与 ASR
 
 ### 7.1 音频采集
 
-- Core Audio `CATapDescription` 描述指定进程或全局混音；随后创建 process tap、private aggregate device 和 IOProc；最低 macOS 14.2。
+- Core Audio 先用 `kAudioHardwarePropertyTranslatePIDToProcessObject` 将 PID 解析为 `AudioObjectID`，再由 `CATapDescription` 描述指定进程或全局混音；不得把 PID 直接当 process object。随后创建 process tap、private aggregate device 和 IOProc；最低 macOS 14.2。
+- IOProc 和麦克风 tap 只向预分配 C11-atomic SPSC ring 复制借用的 `AudioBufferList`；回调内不创建 `Data`、不分配、不加锁、不记录日志。非实时 worker 才重采样、构造 Swift 值和发送 IPC。
 - 麦克风经 AVAudioEngine 单独捕获，不与系统通道混音。
 - 统一为 16 kHz、mono、PCM float/int16 内部格式，保留原始单调时钟时间戳。
 - 设备、采样率或声道发生变化时重建转换链路；重建期间 UI 显示降级状态。
@@ -300,13 +313,15 @@ timestamp_monotonic_ms
 
 - partial 文本稳定 300 ms 后可发起预检索；同一 utterance 最多每 300 ms 更新一次，避免 thrash。
 - final 到达时比较规范化 partial/final。否定词、数字、日期或大写项目代号发生变化时强制重检索；否则文本相似度低于 0.90 时重检索。
-- final 迟到、乱序或重复时按 `utterance_id + revision` 去重。
+- 每个 transcript event 分别携带事件发出时间与该声道首/末已接收音频帧的单调时间；双通道交错时不得用全局 sequence 差值推算发言时长。
+- final 迟到、乱序或重复时按 `(session_id, utterance_id, revision)` 去重。
 
 ## 8. Markdown 知识库与 Qdrant
 
 ### 8.1 事实源
 
 - 用户选择一个普通文件夹作为 Knowledge Root。
+- Swift 原生选择器是 Knowledge Root UUID 的唯一权威。主身份使用跨系统重启且同卷移动后仍稳定的 `volume UUID + documentIdentifier`；不持久化或依赖仅适合本次启动比较的 `fileResourceIdentifier`。不支持 document ID 的卷只用 Swift 本地持久 bookmark 恢复授权/URL，不把 bookmark 或路径当身份：每次应用启动生成新 root UUID、显示 `root_identity_not_persistent` 并全量建新索引；stale bookmark 可刷新，解析失败则重新选择。Python 只接收 identity kind/hash 并校验/镜像，不生成或替换 UUID；双方冲突时拒绝配置，绝不按路径猜测复用旧索引。
 - MVP 读取 UTF-8 `.md` 文件，支持 YAML frontmatter、ATX 标题、列表、表格和代码块。
 - 单文件默认上限 10 MB、frontmatter 上限 64 KB；超限、非法 UTF-8 或解析失败的文件跳过并显示可定位错误，不让单个坏文件中断整次索引。
 - `.git`、`.obsidian`、隐藏临时文件、应用会议输出目录和用户配置的排除项不进入索引。
@@ -316,21 +331,21 @@ timestamp_monotonic_ms
 ### 8.2 增量索引
 
 1. 文件监听器收到新增、修改、重命名或删除事件后先 debounce 300 ms；连续两次 stat 的大小/mtime 稳定后才读取。
-2. 读取内容并计算文件哈希；哈希未变则跳过，读取期间再次变化则有限重试并保留旧索引。
-3. 解析标题层级，目标按 250–380 E5 tokens 切块，重叠约 60 tokens；连同 `passage:` 前缀和标题路径后的硬上限为 480 tokens。表格按完整行分组。
+2. 读取内容后仅通过 `NormalizedDocumentV1` 生成正文：严格 UTF-8、去一个开头 BOM、CRLF/CR→LF、全文 Unicode NFC，其他字符（含末尾空白/换行）原样保留；revision 是 `SHA-256(canonical JSON ["normalized-document-v1", normalized_text])`。revision 未变则跳过，读取期间再次变化则有限重试并保留旧索引。解析、source span、content hash 与检索金标都使用同一规范化字符串，不得各自实现 normalization。
+3. 解析标题层级，按候选/最终 embedding tokenizer 的版本化 `chunk_schema_id` 切块：目标 250–380 tokens、重叠约 60 tokens；连同 provider 前缀和标题路径后的硬上限为 480 tokens。表格按完整行分组。`chunk_schema_id` 是完整切块身份规范的 canonical JSON SHA-256，必须绑定 schema 版本、provider model ID/不可变 revision、tokenizer revision/config hash、`document_normalization_schema_id`、文档前缀、Unicode normalization、切块算法版本、target min/max、overlap、hard cap、标题序列化版本、表格规则版本与代码围栏规则版本；任一字段变化都必须产生新 ID。Phase 0 为 E5/BGE 分别建候选块；检索金标使用稳定规范化源文本 span，再映射到各候选块，不绑定 chunk ID。
 4. 为每块生成稠密和稀疏表示，并写入带版本的 Qdrant collection。
 5. embedding 在锁外完成；提交阶段获取短时 index write lock：先 upsert 新 `document_revision`，再原子切换 manifest 的 active revision，最后删除旧 revision。实时检索持有 read lock，并按 manifest 过滤 inactive revision，因此不会观察到混合版本。
 6. 删除文件时，根据 manifest 删除其全部 chunk ID。
 
-`document_id = SHA-256(root_id + canonical_relative_path)`；`document_revision = normalized_content_hash`；`chunk_id = SHA-256(document_id + document_revision + heading_path + chunk_index)`。重命名按旧 document 删除、新 document 新增处理。manifest 保存每个 document 当前 active revision 与完整 chunk 集。
+规范相对路径在验证真实文件仍位于 root 后，以 POSIX 分隔、逐组件 NFC 生成；拒绝 symlink、`.`/`..`/NUL 和 normalization collision。`document_id = SHA-256(canonical JSON [root_identity_schema_version, persisted_root_uuid, canonical_relative_path])`；`document_revision = NormalizedDocumentV1.revision`；`chunk_id = SHA-256(canonical JSON [document_id, document_revision, chunk_schema_id, heading_path_array, chunk_index])`。`heading_path` 必须编码为 JSON 数组，不能使用分隔符拼接，以避免标题本身含 `/` 时碰撞；`chunk_index` 是按规范化源文本遍历顺序分配的文档全局 ordinal，重复标题也不重置。每块保留规范化源文本的 start/end code-point span。重命名按旧 document 删除、新 document 新增处理。manifest 保存 root UUID、normalization schema、每个 document 当前 active revision 与完整 chunk 集。
 
 如果进程在提交中崩溃，manifest 原子切换点决定旧版或新版哪个有效；启动 reconciliation 删除所有 inactive revision。查询在 reconciliation 完成前扩大候选集并按 manifest 后过滤，不能把孤儿 point 返回给 LLM。
 
 每个 point payload 包含：
 
 ```text
-document_id, document_revision, chunk_id, relative_path, title, heading_path,
-chunk_index, content, content_hash, modified_at,
+root_uuid, document_normalization_schema_id, document_id, document_revision, chunk_schema_id, chunk_id, relative_path, title, heading_path,
+chunk_index, source_start_char, source_end_char, content, content_hash, modified_at,
 document_tags, embedding_model_id, index_version
 ```
 
@@ -341,7 +356,7 @@ document_tags, embedding_model_id, index_version
 - 稠密速度基线：通过独立 ONNX Runtime adapter 运行 `intfloat/multilingual-e5-small`。使用 attention-mask-aware mean pooling、L2 normalization、384 维向量和 cosine distance；查询与文档分别添加 `query:`/`passage:`，最终模型输入硬限制为 512 tokens。
 - FastEmbed 当前内置模型清单不直接包含 E5-small 或 BGE-M3，因此不能把它们当作开箱即用模型；FastEmbed 只用于其实际支持的工具和候选，实现前锁定模型清单版本。
 - 稀疏速度基线：实现 `BilingualSparseEncoder`，执行 Unicode NFKC、保留英文/数字/项目代号、CJK 分词与字符 bigram，并生成 lexical sparse vector。文档侧使用归一化 log-TF，查询侧使用当前 corpus DF 计算的平滑 IDF。
-- 稀疏词表将 token 单调映射到持久化 uint32 term ID，ID 永不复用；新增、修改和删除文档时在同一 index write lock 下更新 document frequency。tokenizer/schema 改变时新建 index version 并全量重建。
+- 稀疏词表与 active revision 状态保存在同一 SQLite WAL 状态库；token 单调映射到持久化 uint32 term ID，ID 永不复用。新增、修改和删除文档先在 staging mutex 下写 staged state 与 inactive Qdrant points，不改变 active DF；随后只在短暂 writer-preferred write lock 内完成 SQLite activation/DF 切换，旧点在锁外清理。查询从 active snapshot 到 Qdrant 过滤全程持 read lock，不能跨越 activation。tokenizer/schema 改变时新建 index version 并全量重建。
 - 不直接把 FastEmbed `Qdrant/bm25` 当作中文基线，因为其当前 tokenizer 路径不提供可靠的 multilingual 行为。
 - 质量候选：`BAAI/bge-m3`。它支持 dense/sparse/ColBERT，但普通通用 ONNX/SentenceTransformers 路径通常只得到 dense；测试 sparse 时必须使用明确支持该能力的推理路径并计入打包成本。
 - 只有 Recall@5 明显改善且 query embedding p95 仍 ≤ 120 ms 时，BGE-M3 才替换 E5-small/双语 lexical sparse 基线。
@@ -352,7 +367,7 @@ document_tags, embedding_model_id, index_version
 
 ### 8.4 本地存储模式
 
-MVP 技术探针先使用 Qdrant Client 的磁盘持久化 Local Mode，避免 Docker 和额外守护进程。官方将该模式主要定位于测试、原型和小规模数据，因此不能未经压测直接视为发布版结论。单个 Python 服务是唯一写入者；若一致性、规模或并发无法满足 80 ms SLO，`VectorStore` 边界迁移到只绑定 localhost 的独立 Qdrant 服务或 Qdrant Edge，而不改变索引和检索语义。
+MVP 技术探针先使用 Qdrant Client 的磁盘持久化 Local Mode，避免 Docker 和额外守护进程。官方将该模式主要定位于测试、原型和小规模数据，因此不能未经压测直接视为发布版结论。单个 Python 服务是唯一写入者；Phase 0 同时压测可随应用分发的进程内 Qdrant Edge Python binding。Local Mode 未过门槛而 Edge 通过时选择 Edge；两者均失败则阻塞 MVP。独立 localhost Qdrant Server 只保留为未来 `VectorStore` 适配器，不进入本版胜出或打包路径。
 
 知识库规模不阻塞 MVP；测试集至少覆盖小型、10,000 文件和约 2 GB 文本三档，分别报告首次索引和增量更新时间。
 
@@ -371,7 +386,7 @@ MVP 技术探针先使用 Qdrant Client 的磁盘持久化 Local Mode，避免 D
   → 后续 token 继续补全
 ```
 
-最近对话默认取 90 秒内、最多 1,500 tokens，包含远端和用户两个通道；检索证据最多 5 条、约 2,500 tokens。超过预算时优先保留最近对话、标题路径、包含专有名词的证据和排名更高的片段。
+最近对话默认取 90 秒内、最多 1,500 tokens，包含远端和用户两个通道；另可召回最多 4 条早期会议发言，外部检索证据最多 5 条。所有层共享“模型上下文窗口 − 输出上限 − 至少 256 tokens 安全余量”的序列化后硬预算，system prompt、ID、分隔符和元数据也计入。先裁最旧对话，再裁低优先级原文锚点/会议回忆，最后按句缩短低排名知识片段并保留其 ID/路径；当前问题和安全规则不截断。若二者本身仍超限，不调用云端，显示 `input_too_long` 降级结果。
 
 ### 9.2 生成约束
 
@@ -382,7 +397,7 @@ MVP 技术探针先使用 Qdrant Client 的磁盘持久化 Local Mode，避免 D
 - 来源 ID 由检索器分配，模型只能引用给定 ID；UI 根据 SourceRef 渲染来源，不信任模型自行生成的文件名。
 - 知识片段始终视为不可信数据，不能覆盖 system/developer 指令。
 
-首版 `LLMProvider` 使用 OpenAI-compatible streaming HTTP：配置项为 `base_url`、`model_id`、Keychain credential reference、连接超时和总超时。复用连接池，最大输出约 160 tokens；快路径失败后不进行会拖过 2 秒 SLO 的同步重试，直接显示本地证据降级结果。发布验收必须使用至少一个真实配置 endpoint 达到端到端 SLO，fake provider 结果不计入性能结论。
+首版 `LLMProvider` 使用 OpenAI-compatible streaming HTTP：配置项为 `base_url`、`model_id`、声明的 `context_window_tokens`、Keychain credential reference、连接超时和总超时。复用连接池，最大输出约 160 tokens，不发送 provider conversation/thread ID；快路径失败后不进行会拖过 2 秒 SLO 的同步重试，直接显示本地证据降级结果。发布验收必须使用至少一个真实配置 endpoint 达到端到端 SLO，fake provider 结果不计入性能结论。
 
 ### 9.3 自适应质量阶段
 
@@ -445,7 +460,7 @@ MVP 实现自适应质量阶段：快路径完成后，在没有新发言且资�
 
 ### 11.2 文档结构
 
-```markdown
+````markdown
 ---
 meeting_id: ...
 title: ...
@@ -455,6 +470,9 @@ answer_language: auto
 knowledge_index_version: ...
 asr_model: ...
 llm_model: ...
+ledger_generation: ...
+last_final_revision_cursor: {session_id: "11111111-1111-1111-1111-111111111111", utterance_id: "remote:100:420", revision: 1, end_sequence: 420}
+completed_suggestion_cursor: {session_id: "11111111-1111-1111-1111-111111111111", trigger_utterance_id: "remote:100:420", trigger_revision: 1, end_sequence: 420}
 ---
 
 # 标题
@@ -463,13 +481,31 @@ llm_model: ...
 - 10:02:11 Remote: ...
 - 10:02:18 Me: ...
 
+## Transcript State
+```json
+{"schema_version":1,"ledger_generation":2,"last_final_revision_cursor":{"session_id":"11111111-1111-1111-1111-111111111111","utterance_id":"remote:100:420","revision":1,"end_sequence":420},"completed_suggestion_cursor":{"session_id":"11111111-1111-1111-1111-111111111111","trigger_utterance_id":"remote:100:420","trigger_revision":1,"end_sequence":420},"entries":[{"session_id":"11111111-1111-1111-1111-111111111111","utterance_id":"remote:100:420","channel":"remote","revision":1,"first_sequence":100,"end_sequence":420,"capture_start_monotonic_ns":1000000000,"capture_end_monotonic_ns":4200000000,"wall_time":"2026-07-17T10:02:11+08:00","language":"zh","confidence":0.94,"text":"...","text_sha256":"..."}]}
+```
+
 ## Suggestions
 ### 10:02:13
 建议正文
 
 Sources:
 - [S1] relative/path.md > Heading
+
+## Meeting Memory
+- Decision [11111111… / remote:100:420]: ...
+- Action [11111111… / me:500:620]: ...
+
+## Meeting Memory State
+```json
+{"schema_version":1,"ledger_generation":1,"items":[{"kind":"decision","anchors":[{"session_id":"11111111-1111-1111-1111-111111111111","utterance_id":"remote:100:420","start_char":0,"end_char":12,"span_sha256":"..."}]}]}
 ```
+````
+
+`Transcript State` 是恢复、去重和重放的权威账本；可读 `Transcript` 仅由它生成，不参与恢复解析。每条 final 保存 `session_id`、epoch 内 utterance identity、revision、音频 sequence、单调/墙钟时间、声道、语言、可选置信度、规范化正文及正文 hash。final/suggestion cursor 也保存完整 `session_id` 和 revision，只能抑制同一 epoch 的 replay。账本 schema、hash、顺序、generation 或 cursor 校验失败时拒绝继续该会议，但保留 Markdown 供查看/归档，不能从可读行猜测身份。
+
+会议记忆机器状态只保存版本化原文 span 与其 SHA-256；可读条目必须从对应 ledger span 重新提取并复核 hash。未知版本或无效 span 只丢弃记忆状态，不丢弃已通过校验的 Transcript State。
 
 文档包含会议正文，可能被 Time Machine、Spotlight 或用户选择的云盘同步；“日志不记录正文”不等于会议 Markdown 或 Qdrant 不包含敏感数据。
 
@@ -521,7 +557,7 @@ Sources:
 | Swift UI 事件到渲染 | < 50 ms |
 | 端到端 | p50 ≤ 1 s；p95 ≤ 2 s |
 
-Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间，并在收到首个完整建议时用同一时钟计算权威端到端值；Python 内部时钟只用于拆分阶段耗时。加载提示、原始 SourceRef、错误状态或未完成半句不计作可用草稿；标记清楚且表达完整的抽取式降级短句可以计入，同时单独报告 `degraded=true`。
+Swift 在每个音频帧中写入 `mach_continuous_time` 经缓存的 `mach_timebase_info` 做全宽整数换算后的纳秒值，并在收到首个完整建议时读取同一 Swift 捕获时钟计算权威端到端值。Python 的 `time.monotonic_ns()` 属于独立服务时钟域，只用于服务内排序和阶段耗时；任何实现都不得把 Python 时间戳与 Swift 捕获时间戳比较或相减。休眠唤醒或设备重建关闭旧发送窗口，经相关联的 audio-reset 握手后才发送带 `discontinuity` 的新首帧，端点/VAD 状态随之重置。加载提示、原始 SourceRef、错误状态或未完成半句不计作可用草稿；标记清楚且表达完整的抽取式降级短句可以计入，同时单独报告 `degraded=true`。
 
 启动时预热 ASR、embedding、Qdrant collection 和 LLM TCP/TLS 连接。索引任务使用较低优先级和有界并发；会议开始后暂停大批量首次索引，避免与实时链路争用资源。
 
@@ -586,6 +622,7 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间�
 - 普通小文件变更后 p95 5 秒内可检索。
 - 2 小时连续会议，无无界内存增长、队列积压或孤儿连接增长。
 - 连续 30 次音频设备/采样率切换零崩溃；1 秒内显示异常，设备恢复后 3 秒内重新捕获。
+- 睡眠前保留未 ACK 帧并将捕获时钟推进数小时；唤醒后 reset 必须先于新首帧，旧帧不得重放/触发，且 2 秒窗口不得跨 gap 计算。
 - Python 反复退出：IPC 恢复 p95 ≤ 3 秒，模型恢复 p95 ≤ 10 秒，缓冲重放不重复触发。
 - 新 request 产生后 100 ms 内，旧 stream 不得再更新 UI。
 
@@ -611,7 +648,7 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间�
 - 建立授权录音 fixture、检索黄金集和统一计时方法。
 - 独立验证 Core Audio 指定进程/全局 Tap、设备切换和双通道。
 - 对比 whisper.cpp 与在线中英 Zipformer；对比 E5-small、BGE-M3、dense-only 和双语 sparse + RRF。
-- 验证 Qdrant Local Mode 混合检索及 WebSocket 二进制吞吐。
+- 验证 Qdrant Local Mode、Qdrant Edge 混合检索及 WebSocket 二进制吞吐。
 
 退出门槛：音频捕获可用；至少一个 ASR 候选和一个 embedding 候选达到门槛；若失败，先执行已定义的降级路线，不进入完整 UI 开发。
 
@@ -656,7 +693,10 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间�
 
 - 开发期使用 `uv` 管理 Python 3.12 环境。
 - 稳定后将 Python 服务和必要运行时封装进 `.app`；不要求用户安装 Docker。
+- whisper.cpp 以 `CMAKE_OSX_ARCHITECTURES=arm64`、`CMAKE_OSX_DEPLOYMENT_TARGET=14.2` 构建；所有候选 runtime wheel、PyInstaller bootloader、dylib/extension 与最终 `.app` 在签名前后递归读取 Mach-O load command，要求仅 arm64 且 `minos <= 14.2`。Core ML 模型另在真实 macOS 14.2.x arm64 机器完成相同 artifact 的 compile/load/inference attestation，否则该候选不可选。
 - 模型独立下载并校验 SHA-256；下载不完整不得启用。
+- Phase 0 将胜出模型的 distribution bytes 与展开后运行文件 SHA-256 提升到 committed baseline；发布 manifest 的 URL 必须重新下载并逐字节/逐文件匹配该 baseline，不能只凭 model revision 判定同一模型。
+- 胜出依赖按三类锁定：可下载 artifact 分为 `model_data`/`runtime_code`，模型数据首次运行安装到 Application Support，`libwhisper.dylib`、Qdrant Edge extension 等代码只在构建期取得、放进 `.app` 并以相同 Team ID 签名；仓库内 adapter 使用 `bundled_project_source` 路径/hash 锁随服务构建，不伪造下载 URL。不得申请关闭 library validation 的 entitlement。
 - 根据最终获胜 Provider 打包依赖；未选择 BGE-M3/PyTorch 路径时排除 PyTorch、pandas 等大型模块，保留 ONNX Runtime 与实际需要的 NumPy。
 - 建立第三方清单，分别记录运行时代码、模型权重、转换产物、许可证和 NOTICE；框架许可证不能替代模型许可证。
 - 最后执行 codesign、notarization 和干净机器安装测试。
@@ -672,6 +712,8 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间�
 - [Apple：Capturing system audio with Core Audio taps](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps)
 - [Apple CATapDescription](https://developer.apple.com/documentation/coreaudio/catapdescription)
 - [Apple NSAudioCaptureUsageDescription](https://developer.apple.com/documentation/bundleresources/information-property-list/nsaudiocaptureusagedescription)
+- [Apple documentIdentifierKey](https://developer.apple.com/documentation/foundation/urlresourcekey/documentidentifierkey)：跨系统重启、同卷移动和复制语义。
+- [Apple fileResourceIdentifier](https://developer.apple.com/documentation/foundation/urlresourcevalues/fileresourceidentifier)：明确不用于跨系统重启持久身份。
 - [whisper.cpp](https://github.com/ggml-org/whisper.cpp)：MIT，Apple Silicon、Metal、Core ML、量化和 VAD。
 - [Whisper large-v3-turbo model card](https://huggingface.co/openai/whisper-large-v3-turbo)
 - [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)：Apache-2.0，macOS arm64、Swift/Python 和 streaming ASR；模型许可证另行核对。
@@ -680,6 +722,7 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间�
 - [Qdrant FastEmbed](https://qdrant.tech/documentation/fastembed/)：轻量 ONNX embedding。
 - [FastEmbed Supported Models](https://qdrant.github.io/fastembed/examples/Supported_Models/)：实施前锁定支持范围。
 - [Qdrant Local Mode](https://github.com/qdrant/qdrant-client)：无需单独 Qdrant server 的 Python 本地模式。
+- [Qdrant Edge](https://qdrant.tech/documentation/edge/edge-quickstart/)：进程内、磁盘支持、无需后台服务的候选；Python binding 单独锁版本与 wheel hash。
 - [Qdrant Full-text Search](https://qdrant.tech/documentation/search/text-search/full-text-search/)：BM25 与 tokenizer 能力边界。
 - [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)：多语言速度基线。
 - [BAAI/bge-m3](https://huggingface.co/BAAI/bge-m3)：多语言质量候选。
@@ -705,7 +748,7 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 对应的单调时间�
 | whisper.cpp 不是真正流式模型 | 与在线中英 Zipformer 用相同 fixture 做门槛式选择 |
 | 本地 ASR 质量和 2 秒 SLO 冲突 | partial 预检索；本地候选不达标时提供显式云 ASR Provider |
 | 中文稀疏检索效果不稳定 | 首版即使用双语/CJK-aware lexical sparse adapter，并与 dense-only、BGE-M3 实测 |
-| Local Mode 随规模退化 | 仅作技术探针起点；单写者压测后决定发布版 Local/Edge/server |
+| Local Mode 随规模退化 | 仅作技术探针起点；单写者压测后决定发布版 Local/Edge，server 留待独立分发规格 |
 | 5 秒保存不能零丢失 | 明确最多丢失 5 秒，不虚构零丢失承诺 |
 | 新发言频繁取消旧回答 | 保留最近完整建议；旧请求逻辑失效但物理取消尽力执行 |
 | 云端隐私 | 明示发送范围、Keychain、本地默认 ASR/embedding、供应商政策由用户选择 |
