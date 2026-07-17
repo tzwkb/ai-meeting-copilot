@@ -36,6 +36,9 @@ public struct SelectedApplication: Identifiable, Equatable, Sendable {
 
     public var id: String { "\(bundleIdentifier):\(pid)" }
     public var label: String { displayName }
+    public var settingsAccessibilityLabel: String {
+        "\(displayName), \(bundleIdentifier), PID \(pid)"
+    }
 }
 
 public enum CaptureScope: Equatable, Sendable {

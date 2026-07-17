@@ -91,7 +91,7 @@ struct AppSettingsView: View {
                                 }
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Capture \(application.displayName)")
+                            .accessibilityLabel(application.settingsAccessibilityLabel)
                         }
                     }
                 }

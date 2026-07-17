@@ -110,6 +110,10 @@ final class MeetingSessionControllerTests: XCTestCase {
             displayName: "Zoom"
         ))
         XCTAssertEqual(CaptureScope.selectedApplication(application).label, "Zoom")
+        XCTAssertEqual(
+            application.settingsAccessibilityLabel,
+            "Zoom, us.zoom.xos, PID 410"
+        )
     }
 
     func testStartPassesChosenStructuredApplicationScopeToCapture() async throws {

@@ -38,7 +38,7 @@ let package = Package(
         ),
         .target(
             name: "CopilotPlatform",
-            dependencies: ["CopilotCore", "CopilotFeature"],
+            dependencies: ["CopilotAudio", "CopilotCore", "CopilotFeature"],
             linkerSettings: [
                 .linkedFramework("Carbon"),
                 .linkedFramework("Security"),
@@ -78,7 +78,7 @@ let package = Package(
         ),
         .testTarget(
             name: "CopilotPlatformTests",
-            dependencies: ["CopilotCore", "CopilotPlatform"]
+            dependencies: ["CopilotAudio", "CopilotCore", "CopilotFeature", "CopilotPlatform"]
         ),
         .testTarget(
             name: "CopilotFeatureTests",

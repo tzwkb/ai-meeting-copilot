@@ -255,7 +255,7 @@ private actor MeetingServiceBridge: MeetingSessionServicing {
 private final class MeetingCaptureAdapter: MeetingCaptureControlling {
     private let coordinator: AudioCaptureCoordinator
     private let replayBuffer: AudioReplayBuffer
-    private let applicationValidator: SelectedApplicationValidator
+    private let selectedApplicationAdapter: SelectedApplicationCaptureAdapter
 
     init(
         coordinator: AudioCaptureCoordinator,
@@ -264,11 +264,15 @@ private final class MeetingCaptureAdapter: MeetingCaptureControlling {
     ) {
         self.coordinator = coordinator
         self.replayBuffer = replayBuffer
-        applicationValidator = SelectedApplicationValidator(lookup: applicationLookup)
+        selectedApplicationAdapter = SelectedApplicationCaptureAdapter(
+            applicationLookup: applicationLookup
+        )
     }
 
     func start(scope: CopilotFeature.CaptureScope) async throws {
-        try await coordinator.start(scope: try map(scope))
+        try await selectedApplicationAdapter.perform(scope: scope) { [coordinator] audioScope in
+            try await coordinator.start(scope: audioScope)
+        }
     }
 
     func pause() async {
@@ -276,7 +280,9 @@ private final class MeetingCaptureAdapter: MeetingCaptureControlling {
     }
 
     func resume(scope: CopilotFeature.CaptureScope) async throws {
-        try await coordinator.resume(scope: try map(scope))
+        try await selectedApplicationAdapter.perform(scope: scope) { [coordinator] audioScope in
+            try await coordinator.resume(scope: audioScope)
+        }
     }
 
     func stop() async {
@@ -287,21 +293,6 @@ private final class MeetingCaptureAdapter: MeetingCaptureControlling {
         await replayBuffer.clear()
     }
 
-    private func map(_ scope: CopilotFeature.CaptureScope) throws -> CopilotAudio.CaptureScope {
-        switch scope {
-        case .allSystemAudio:
-            return .allSystem(excluding: [ProcessInfo.processInfo.processIdentifier])
-        case let .selectedApplication(application):
-            do {
-                try applicationValidator.validate(application)
-            } catch SelectedApplicationValidationError.processNotFound {
-                throw MeetingSessionError.capture("capture_process_not_found")
-            } catch SelectedApplicationValidationError.bundleIdentifierMismatch {
-                throw MeetingSessionError.capture("capture_process_identity_changed")
-            }
-            return .processes([application.pid])
-        }
-    }
 }
 
 @MainActor

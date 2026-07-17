@@ -1,5 +1,6 @@
 @testable import CopilotFeature
 @testable import CopilotPlatform
+import CopilotAudio
 import XCTest
 
 @MainActor
@@ -50,6 +51,66 @@ final class RunningApplicationCatalogTests: XCTestCase {
             )
         }
     }
+
+    func testCaptureAdapterNormalizesPIDRaceWithoutAllSystemFallback() async {
+        let application = SelectedApplication(
+            pid: 410,
+            bundleIdentifier: "us.zoom.xos",
+            displayName: "Zoom"
+        )
+        let lookup = SequencedApplicationLookup(values: ["us.zoom.xos", nil])
+        let adapter = SelectedApplicationCaptureAdapter(
+            applicationLookup: lookup,
+            currentPID: 99
+        )
+        var receivedScopes: [CopilotAudio.CaptureScope] = []
+
+        do {
+            try await adapter.perform(scope: .selectedApplication(application)) { scope in
+                receivedScopes.append(scope)
+                throw AudioProcessResolutionError.unresolvedPIDs([410])
+            }
+            XCTFail("selected-process race must fail")
+        } catch {
+            XCTAssertEqual(
+                error as? MeetingSessionError,
+                .capture("capture_process_not_found")
+            )
+        }
+        XCTAssertEqual(receivedScopes, [.processes([410])])
+        XCTAssertFalse(receivedScopes.contains { scope in
+            if case .allSystem = scope { return true }
+            return false
+        })
+    }
+
+    func testCaptureAdapterMakesHALFailureContentFreeWhenIdentityStillMatches() async {
+        let application = SelectedApplication(
+            pid: 410,
+            bundleIdentifier: "us.zoom.xos",
+            displayName: "Zoom"
+        )
+        let lookup = SequencedApplicationLookup(values: ["us.zoom.xos", "us.zoom.xos"])
+        let adapter = SelectedApplicationCaptureAdapter(
+            applicationLookup: lookup,
+            currentPID: 99
+        )
+
+        do {
+            try await adapter.perform(scope: .selectedApplication(application)) { _ in
+                throw CoreAudioHALError(
+                    operation: "translatePIDToProcessObject",
+                    status: -50
+                )
+            }
+            XCTFail("HAL failure must fail")
+        } catch {
+            XCTAssertEqual(
+                error as? MeetingSessionError,
+                .capture("capture_selected_process_failed")
+            )
+        }
+    }
 }
 
 private final class StubApplicationLookup: RunningApplicationLookingUp {
@@ -61,5 +122,18 @@ private final class StubApplicationLookup: RunningApplicationLookingUp {
 
     func bundleIdentifier(forPID pid: Int32) -> String? {
         values[pid]
+    }
+}
+
+private final class SequencedApplicationLookup: RunningApplicationLookingUp {
+    private var values: [String?]
+
+    init(values: [String?]) {
+        self.values = values
+    }
+
+    func bundleIdentifier(forPID _: Int32) -> String? {
+        guard !values.isEmpty else { return nil }
+        return values.removeFirst()
     }
 }
