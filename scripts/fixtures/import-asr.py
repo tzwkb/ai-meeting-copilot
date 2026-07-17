@@ -63,7 +63,13 @@ def _normalize_wav(source: Path, destination: Path) -> None:
 def import_asr(intake: Path, output: Path) -> None:
     intake_manifest = intake / "manifest.json"
     value = json.loads(intake_manifest.read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or set(value) != {"schema_version", "samples"} or value["schema_version"] != 1:
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema_version", "samples"}
+        or not isinstance(value["schema_version"], int)
+        or isinstance(value["schema_version"], bool)
+        or value["schema_version"] != 1
+    ):
         raise ValueError("invalid intake manifest")
     samples = value["samples"]
     if not isinstance(samples, list):

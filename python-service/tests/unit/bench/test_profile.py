@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ import pytest
 from copilot_service.bench.profile import ProfileFinalizationError, finalize_profile
 from copilot_service.bench.report import compute_baseline_sha256, create_report, promote_run
 from tests.fakes.clock import FakeClock
+from tests.unit.bench.artifact_helpers import materialize_trusted_inputs
 
 
 def _selected_artifact(stage: str) -> dict[str, object]:
@@ -120,15 +122,25 @@ def build_promoted_decisions(root: Path) -> tuple[Path, Path]:
             "fixture_manifest_sha256": fixture_hash,
             "selected_configuration": _configuration(stage),
         }
+        selected = _selected_artifact(stage)
+        inputs = materialize_trusted_inputs(
+            root / "benchmarks/trusted" / stage, selected
+        )
         run = create_report(
             reports,
             datetime(2026, 7, 17, 0, 0, second, tzinfo=UTC),
             environment,
             metrics,
             gate,
-            _selected_artifact(stage),
+            selected,
+            artifact_inputs=inputs,
         )
-        promote_run(run, baselines, decisions / f"{stage}.json")
+        promote_run(
+            run,
+            baselines,
+            decisions / f"{stage}.json",
+            artifact_inputs=inputs,
+        )
     return decisions, baselines
 
 
@@ -143,6 +155,49 @@ def test_finalizes_only_exact_three_selected_verified_decisions(tmp_path: Path) 
     assert profile["vector_store"] == _configuration("vector-store")
     assert set(profile["baseline_ids"]) == {"asr", "retrieval", "vector-store"}
     assert set(profile["selected_artifact_sha256"]) == {"asr", "retrieval", "vector-store"}
+    assert set(profile["trusted_inventory_sha256"]) == {"asr", "retrieval", "vector-store"}
+
+
+def test_tampered_trusted_inventory_hash_preserves_previous_profile(tmp_path: Path) -> None:
+    decisions, _ = build_promoted_decisions(tmp_path)
+    output = tmp_path / "config/runtime-profile.json"
+    output.write_text("previous\n")
+    decision_path = decisions / "asr.json"
+    decision = json.loads(decision_path.read_text())
+    decision["trusted_inventory_sha256"] = "0" * 64
+    decision_path.write_text(json.dumps(decision), encoding="utf-8")
+    with pytest.raises(ProfileFinalizationError, match="trusted|artifact|decision"):
+        finalize_profile(decisions, output)
+    assert output.read_text() == "previous\n"
+    assert not list(output.parent.glob(".runtime-profile.json.*"))
+
+
+@pytest.mark.parametrize("nonfinite", [math.nan, math.inf, -math.inf])
+def test_nonfinite_profile_configuration_preserves_previous_profile(
+    tmp_path: Path, nonfinite: float
+) -> None:
+    decisions, baselines = build_promoted_decisions(tmp_path)
+    output = tmp_path / "config/runtime-profile.json"
+    output.write_text("previous\n")
+    decision_path = decisions / "asr.json"
+    decision = json.loads(decision_path.read_text())
+    baseline = baselines / decision["baseline_id"]
+    gate_path = baseline / "gate.json"
+    gate = json.loads(gate_path.read_text())
+    gate["selected_configuration"]["first_usable_partial_p95_ms"] = nonfinite
+    gate_path.write_text(json.dumps(gate, allow_nan=True), encoding="utf-8")
+    environment = json.loads((baseline / "environment.json").read_text())
+    digest = compute_baseline_sha256(baseline, environment["fixture_manifest_sha256"])
+    renamed = baselines / digest[:12]
+    baseline.rename(renamed)
+    decision["baseline_id"] = digest[:12]
+    decision["baseline_sha256"] = digest
+    decision["selected_configuration"]["first_usable_partial_p95_ms"] = nonfinite
+    decision_path.write_text(json.dumps(decision, allow_nan=True), encoding="utf-8")
+    with pytest.raises(ProfileFinalizationError, match="finite|constant|JSON|decision"):
+        finalize_profile(decisions, output)
+    assert output.read_text() == "previous\n"
+    assert not list(output.parent.glob(".runtime-profile.json.*"))
 
 
 def test_decision_and_runtime_profile_schemas_are_closed(tmp_path: Path) -> None:

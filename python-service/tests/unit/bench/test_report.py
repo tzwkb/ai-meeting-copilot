@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -8,7 +9,13 @@ from pathlib import Path
 import pytest
 
 from copilot_service.bench.artifacts import SensitiveArtifactError, artifact_manifest_sha256
-from copilot_service.bench.report import create_report, promote_run, validate_decision
+from copilot_service.bench.report import (
+    compute_baseline_sha256,
+    create_report,
+    promote_run,
+    validate_decision,
+)
+from tests.unit.bench.artifact_helpers import materialize_trusted_inputs
 
 
 def _selected_artifact() -> dict[str, object]:
@@ -100,8 +107,9 @@ def _report_values() -> tuple[dict[str, object], ...]:
 
 def test_report_uses_utc_start_directory_and_never_overwrites(tmp_path: Path) -> None:
     values = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", values[-1])
     started = datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC)
-    run = create_report(tmp_path, started, *values)
+    run = create_report(tmp_path, started, *values, artifact_inputs=inputs)
     assert run == tmp_path / "20260717-010203"
     assert {path.name for path in run.iterdir()} == {
         "environment.json",
@@ -111,11 +119,12 @@ def test_report_uses_utc_start_directory_and_never_overwrites(tmp_path: Path) ->
         "report.md",
     }
     with pytest.raises(FileExistsError):
-        create_report(tmp_path, started, *values)
+        create_report(tmp_path, started, *values, artifact_inputs=inputs)
 
 
-def test_promotion_copies_only_safe_files_and_stages_decision(tmp_path: Path) -> None:
+def test_report_binds_real_trusted_inventory_without_serializing_paths(tmp_path: Path) -> None:
     environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
@@ -123,9 +132,106 @@ def test_promotion_copies_only_safe_files_and_stages_decision(tmp_path: Path) ->
         metrics,
         gate,
         selected,
+        artifact_inputs=inputs,
+    )
+    persisted = json.loads((run / "selected-artifact.json").read_text())
+    assert len(persisted["trusted_inventory_sha256"]) == 64
+    assert str(tmp_path) not in json.dumps(persisted)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "value"),
+    [
+        ("natural_language", "ordinary private meeting body"),
+        ("invalid_time", "2026-99-99T25:61:61Z"),
+        ("noncanonical_time", "2026-07-17T01:02:03+00:00"),
+        ("mismatched_time", "2026-07-17T01:02:04Z"),
+    ],
+)
+def test_report_rejects_free_text_and_invalid_or_mismatched_utc_time(
+    tmp_path: Path, mutation: str, value: str
+) -> None:
+    environment, metrics, gate, selected = _report_values()
+    if mutation == "natural_language":
+        environment["os_build"] = value
+    else:
+        environment["started_at_utc"] = value
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    with pytest.raises(ValueError, match="environment|timestamp|UTC|schema"):
+        create_report(
+            tmp_path / "reports",
+            datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+            environment,
+            metrics,
+            gate,
+            selected,
+            artifact_inputs=inputs,
+        )
+    assert not (tmp_path / "reports").exists()
+
+
+@pytest.mark.parametrize("nonfinite", [math.nan, math.inf, -math.inf])
+def test_nonfinite_asr_configuration_never_creates_report_or_decision(
+    tmp_path: Path, nonfinite: float
+) -> None:
+    environment, metrics, gate, selected = _report_values()
+    gate["selected_configuration"]["first_usable_partial_p95_ms"] = nonfinite
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    with pytest.raises(ValueError, match="finite|JSON|number|schema"):
+        create_report(
+            tmp_path / "reports",
+            datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+            environment,
+            metrics,
+            gate,
+            selected,
+            artifact_inputs=inputs,
+        )
+    assert not (tmp_path / "reports").exists()
+    assert not (tmp_path / "decision.json").exists()
+
+
+def test_promotion_rejects_plain_text_appended_to_deterministic_report(tmp_path: Path) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
+    )
+    with (run / "report.md").open("a", encoding="utf-8") as output:
+        output.write("\nordinary private meeting body\n")
+    with pytest.raises(ValueError, match="report|renderer|content"):
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            tmp_path / "decision.json",
+            artifact_inputs=inputs,
+        )
+    assert not (tmp_path / "baselines").exists()
+    assert not (tmp_path / "decision.json").exists()
+
+
+def test_promotion_copies_only_safe_files_and_stages_decision(tmp_path: Path) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
     )
     decision_path = tmp_path / "config/decisions/asr.json"
-    result = promote_run(run, tmp_path / "baselines", decision_path)
+    result = promote_run(
+        run, tmp_path / "baselines", decision_path, artifact_inputs=inputs
+    )
 
     fixture_hash = environment["fixture_manifest_sha256"]
     combined = (
@@ -144,15 +250,21 @@ def test_promotion_copies_only_safe_files_and_stages_decision(tmp_path: Path) ->
     }
     decision = json.loads(decision_path.read_text())
     assert decision["baseline_id"] == result.baseline_id
-    assert decision["selected_artifact_sha256"] == artifact_manifest_sha256(selected)
+    persisted_selected = json.loads((run / "selected-artifact.json").read_text())
+    assert decision["selected_artifact_sha256"] == artifact_manifest_sha256(
+        persisted_selected
+    )
     assert decision["status"] == "selected"
 
 
 def test_scanner_failure_leaves_existing_decision_and_no_baseline(tmp_path: Path) -> None:
+    values = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", values[-1])
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
-        *_report_values(),
+        *values,
+        artifact_inputs=inputs,
     )
     metrics_path = run / "metrics.json"
     metrics = json.loads(metrics_path.read_text())
@@ -161,26 +273,31 @@ def test_scanner_failure_leaves_existing_decision_and_no_baseline(tmp_path: Path
     decision = tmp_path / "decision.json"
     decision.write_text("previous\n")
     with pytest.raises(SensitiveArtifactError):
-        promote_run(run, tmp_path / "baselines", decision)
+        promote_run(run, tmp_path / "baselines", decision, artifact_inputs=inputs)
     assert decision.read_text() == "previous\n"
     assert not (tmp_path / "baselines").exists()
 
 
 def test_decision_failure_removes_staged_and_final_baseline(tmp_path: Path) -> None:
+    values = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", values[-1])
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
-        *_report_values(),
+        *values,
+        artifact_inputs=inputs,
     )
     decision_directory = tmp_path / "decision-is-a-directory"
     decision_directory.mkdir()
     baselines = tmp_path / "baselines"
     with pytest.raises(OSError):
-        promote_run(run, baselines, decision_directory)
-    assert list(baselines.iterdir()) == []
+        promote_run(run, baselines, decision_directory, artifact_inputs=inputs)
+    assert [path for path in baselines.iterdir() if not path.name.endswith(".lock")] == []
 
 
-def test_rejects_blocked_decision_with_winner_and_report_without_percentiles() -> None:
+def test_rejects_blocked_decision_with_winner_and_report_without_percentiles(
+    tmp_path: Path,
+) -> None:
     decision = {
         "schema_version": 1,
         "protocol_version": 1,
@@ -191,6 +308,7 @@ def test_rejects_blocked_decision_with_winner_and_report_without_percentiles() -
         "baseline_id": "a" * 12,
         "baseline_sha256": "b" * 64,
         "selected_artifact_sha256": "c" * 64,
+        "trusted_inventory_sha256": "d" * 64,
         "selected_configuration": {},
     }
     with pytest.raises(ValueError, match="blocked decision cannot have a winner"):
@@ -202,6 +320,7 @@ def test_rejects_blocked_decision_with_winner_and_report_without_percentiles() -
 
     environment, metrics, gate, selected = _report_values()
     metrics["timings"] = {"partial_ms": {"p50": 1.0, "p95": 2.0}}
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
     with pytest.raises(ValueError, match="p50/p95/p99"):
         create_report(
             Path("unused"),
@@ -210,6 +329,7 @@ def test_rejects_blocked_decision_with_winner_and_report_without_percentiles() -
             metrics,
             gate,
             selected,
+            artifact_inputs=inputs,
         )
 
 
@@ -224,6 +344,7 @@ def test_decision_runtime_schema_rejects_boolean_version_and_unknown_configurati
         "baseline_id": "a" * 12,
         "baseline_sha256": "b" * 64,
         "selected_artifact_sha256": "c" * 64,
+        "trusted_inventory_sha256": "d" * 64,
         "selected_configuration": {
             "provider": "qdrant-client-local",
             "index_schema_version": 1,
@@ -238,17 +359,25 @@ def test_decision_runtime_schema_rejects_boolean_version_and_unknown_configurati
 
 
 def test_promotion_revalidates_forged_run_before_mutating(tmp_path: Path) -> None:
+    values = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", values[-1])
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
-        *_report_values(),
+        *values,
+        artifact_inputs=inputs,
     )
     gate_path = run / "gate.json"
     gate = json.loads(gate_path.read_text())
     gate.update(status="invented_block", winner=None, reasons=["invented"])
     gate_path.write_text(json.dumps(gate))
     with pytest.raises(ValueError, match="status"):
-        promote_run(run, tmp_path / "baselines", tmp_path / "decision.json")
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            tmp_path / "decision.json",
+            artifact_inputs=inputs,
+        )
     assert not (tmp_path / "baselines").exists()
     assert not (tmp_path / "decision.json").exists()
 
@@ -258,6 +387,7 @@ def test_report_rejects_unbound_identities_and_unknown_reason(
     tmp_path: Path, mutation: str
 ) -> None:
     environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
     if mutation == "unknown_winner":
         gate["winner"] = "not-a-candidate"
     elif mutation == "unbacked_sample":
@@ -274,18 +404,27 @@ def test_report_rejects_unbound_identities_and_unknown_reason(
             metrics,
             gate,
             selected,
+            artifact_inputs=inputs,
         )
 
 
 def test_promotion_scans_report_markdown(tmp_path: Path) -> None:
+    values = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", values[-1])
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
-        *_report_values(),
+        *values,
+        artifact_inputs=inputs,
     )
     (run / "report.md").write_text("# Report\n\nTRANSCRIPT CANARY", encoding="utf-8")
     with pytest.raises(SensitiveArtifactError):
-        promote_run(run, tmp_path / "baselines", tmp_path / "decision.json")
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            tmp_path / "decision.json",
+            artifact_inputs=inputs,
+        )
     assert not (tmp_path / "baselines").exists()
 
 
@@ -293,6 +432,7 @@ def test_report_and_promotion_require_complete_selected_member_inventory(
     tmp_path: Path,
 ) -> None:
     environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted-invalid", selected)
     del selected["selected_members"]
     with pytest.raises(ValueError, match="selected member|unknown or missing"):
         create_report(
@@ -302,9 +442,12 @@ def test_report_and_promotion_require_complete_selected_member_inventory(
             metrics,
             gate,
             selected,
+            artifact_inputs=inputs,
         )
 
     environment, metrics, gate, selected = _report_values()
+    environment["started_at_utc"] = "2026-07-17T01:02:04Z"
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 4, tzinfo=UTC),
@@ -312,13 +455,19 @@ def test_report_and_promotion_require_complete_selected_member_inventory(
         metrics,
         gate,
         selected,
+        artifact_inputs=inputs,
     )
     manifest_path = run / "selected-artifact.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["selected_members"] = []
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises((ValueError, SensitiveArtifactError), match="selected member"):
-        promote_run(run, tmp_path / "baselines", tmp_path / "decision.json")
+        promote_run(
+            run,
+            tmp_path / "baselines",
+            tmp_path / "decision.json",
+            artifact_inputs=inputs,
+        )
 
 
 def test_report_schemas_are_closed_and_stage_discriminated() -> None:
@@ -329,13 +478,96 @@ def test_report_schemas_are_closed_and_stage_discriminated() -> None:
         assert len(schema["oneOf"]) >= 3
 
 
-def test_concurrent_promotion_never_removes_another_publishers_baseline(
+def test_promotion_publishes_only_the_scanned_immutable_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
     run = create_report(
         tmp_path / "reports",
         datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
-        *_report_values(),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
+    )
+    original_bytes = {
+        name: (run / name).read_bytes()
+        for name in ("environment.json", "metrics.json", "gate.json", "selected-artifact.json")
+    }
+    original_scan = __import__(
+        "copilot_service.bench.report", fromlist=["scan_sensitive_artifacts"]
+    ).scan_sensitive_artifacts
+    mutated = False
+
+    def mutate_after_scan(paths: list[Path]) -> None:
+        nonlocal mutated
+        original_scan(paths)
+        if not mutated:
+            mutated = True
+            changed = json.loads((run / "metrics.json").read_text())
+            changed["quality_metrics"]["term_recall_percent"] = 0.0
+            (run / "metrics.json").write_text(json.dumps(changed), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "copilot_service.bench.report.scan_sensitive_artifacts", mutate_after_scan
+    )
+    result = promote_run(
+        run,
+        tmp_path / "baselines",
+        tmp_path / "decision.json",
+        artifact_inputs=inputs,
+    )
+    baseline = tmp_path / "baselines" / result.baseline_id
+    assert {
+        name: (baseline / name).read_bytes() for name in original_bytes
+    } == original_bytes
+    assert compute_baseline_sha256(
+        baseline, environment["fixture_manifest_sha256"]
+    ) == result.baseline_sha256
+    assert json.loads((tmp_path / "decision.json").read_text())[
+        "baseline_sha256"
+    ] == result.baseline_sha256
+
+
+def test_unlocked_stale_lock_file_does_not_block_promotion(tmp_path: Path) -> None:
+    environment, metrics, gate, selected = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        selected,
+        artifact_inputs=inputs,
+    )
+    baseline_hash = compute_baseline_sha256(
+        run, environment["fixture_manifest_sha256"]
+    )
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+    (baselines / f".{baseline_hash[:12]}.lock").write_text("stale\n")
+    result = promote_run(
+        run,
+        baselines,
+        tmp_path / "decision.json",
+        artifact_inputs=inputs,
+    )
+    assert (baselines / result.baseline_id).is_dir()
+
+
+def test_concurrent_promotion_never_removes_another_publishers_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = _report_values()
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", values[-1])
+    run = create_report(
+        tmp_path / "reports",
+        datetime(2026, 7, 17, 1, 2, 3, tzinfo=UTC),
+        *values,
+        artifact_inputs=inputs,
     )
     first_copy_started = threading.Event()
     release_first = threading.Event()
@@ -357,9 +589,13 @@ def test_concurrent_promotion_never_removes_another_publishers_baseline(
     baselines = tmp_path / "baselines"
     decisions = [tmp_path / "decision-1.json", tmp_path / "decision-2.json"]
     with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(promote_run, run, baselines, decisions[0])
+        first = executor.submit(
+            promote_run, run, baselines, decisions[0], artifact_inputs=inputs
+        )
         assert first_copy_started.wait(timeout=5)
-        second = executor.submit(promote_run, run, baselines, decisions[1])
+        second = executor.submit(
+            promote_run, run, baselines, decisions[1], artifact_inputs=inputs
+        )
         second_error: BaseException | None = None
         try:
             second_result = second.result(timeout=5)

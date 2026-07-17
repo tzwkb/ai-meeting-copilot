@@ -57,7 +57,12 @@ _KNOWN_TOP_LEVEL_FIELDS = {
         "fixture_manifest_sha256",
         "selected_configuration",
     },
-    "selected-artifact.json": {"schema_version", "artifacts", "selected_members"},
+    "selected-artifact.json": {
+        "schema_version",
+        "artifacts",
+        "selected_members",
+        "trusted_inventory_sha256",
+    },
 }
 _SENSITIVE_KEYS = re.compile(
     r"(^|_)(api_?key|secret|password|credential|transcript_text|audio_path|"
@@ -246,12 +251,23 @@ def _validate_source(entry: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def validate_selected_artifact(value: object) -> None:
-    if not isinstance(value, dict) or set(value) != {
+    base_fields = {
         "schema_version",
         "artifacts",
         "selected_members",
+    }
+    if not isinstance(value, dict):
+        raise ValueError("selected artifact manifest has unknown or missing fields")
+    manifest_fields = frozenset(value)
+    if manifest_fields not in {
+        frozenset(base_fields),
+        frozenset({*base_fields, "trusted_inventory_sha256"}),
     }:
         raise ValueError("selected artifact manifest has unknown or missing fields")
+    if "trusted_inventory_sha256" in value and not _is_sha256(
+        value["trusted_inventory_sha256"]
+    ):
+        raise ValueError("trusted inventory hash must be SHA-256")
     if (
         not isinstance(value["schema_version"], int)
         or isinstance(value["schema_version"], bool)

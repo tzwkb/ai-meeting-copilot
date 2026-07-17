@@ -166,6 +166,42 @@ def test_valid_authorized_fixtures_pass(tmp_path: Path) -> None:
     assert set(result.manifest_sha256) == {"asr", "retrieval"}
 
 
+@pytest.mark.parametrize(
+    ("document", "expected_count"),
+    [
+        ("asr", "invalid_asr_manifest"),
+        ("retrieval", "invalid_retrieval_manifest"),
+        ("consent", "invalid_consent_evidence"),
+    ],
+)
+def test_boolean_fixture_schema_versions_write_content_free_blocked_gate(
+    tmp_path: Path, document: str, expected_count: str
+) -> None:
+    asr, retrieval = _build_valid_root(tmp_path)
+    if document == "asr":
+        asr["schema_version"] = True
+        _write_json(tmp_path / "private/asr/manifest.json", asr)
+    elif document == "retrieval":
+        retrieval["schema_version"] = True
+        _write_json(tmp_path / "private/retrieval/questions.json", retrieval)
+    else:
+        first = asr["samples"][0]
+        record_path = (
+            tmp_path
+            / "private/asr/consent"
+            / f"{first['consent_record_id']}.json"
+        )
+        record = json.loads(record_path.read_text())
+        record["schema_version"] = True
+        _write_json(record_path, record)
+    result = validate_fixtures(tmp_path, write_gate=True)
+    assert result.status == "blocked_fixtures"
+    assert result.missing_counts[expected_count] >= 1
+    gate_text = (tmp_path / "private/fixture-gate.json").read_text()
+    assert "private question" not in gate_text
+    assert "transcript_sha256" not in gate_text
+
+
 def test_missing_private_fixtures_produce_content_free_blocked_gate(tmp_path: Path) -> None:
     result = validate_fixtures(tmp_path, write_gate=True)
     assert result.status == "blocked_fixtures"
@@ -407,6 +443,22 @@ def test_importer_normalizes_audio_format_preserves_transcript_and_requires_evid
     )
     assert blocked.returncode == 2
     assert not blocked_output.exists()
+
+
+def test_importer_rejects_boolean_schema_version_without_output(tmp_path: Path) -> None:
+    script = Path(__file__).parents[4] / "scripts/fixtures/import-asr.py"
+    intake = tmp_path / "intake"
+    _write_json(intake / "manifest.json", {"schema_version": True, "samples": []})
+    output = tmp_path / "private/asr"
+    completed = subprocess.run(
+        [sys.executable, str(script), "--intake", str(intake), "--output", str(output)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 2
+    assert "Traceback" not in completed.stderr
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("mutation", ["empty", "dangling_hash", "id_mismatch", "basis_mismatch", "missing_evidence"])

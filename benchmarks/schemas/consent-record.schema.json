@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.invalid/schemas/consent-record-v1.json",
+  "type": "object",
+  "unevaluatedProperties": false,
+  "required": [
+    "schema_version",
+    "consent_record_id",
+    "rights_basis",
+    "retained_evidence_path",
+    "retained_evidence_sha256",
+    "expires_on",
+    "revoked"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "consent_record_id": {"$ref": "#/$defs/opaque"},
+    "rights_basis": {
+      "enum": ["public_license", "employee_consent", "reconstructed_fixture"]
+    },
+    "retained_evidence_path": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?/)(?!.*\\\\).+$"
+    },
+    "retained_evidence_sha256": {"$ref": "#/$defs/sha256"},
+    "expires_on": {"type": "string", "format": "date"},
+    "revoked": {"type": "boolean", "const": false}
+  },
+  "oneOf": [
+    {
+      "required": ["license_id", "license_url", "source_revision", "licensed_material"],
+      "properties": {
+        "rights_basis": {"const": "public_license"},
+        "license_id": {"$ref": "#/$defs/opaque"},
+        "license_url": {"type": "string", "format": "uri"},
+        "source_revision": {"$ref": "#/$defs/opaque"},
+        "licensed_material": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {"enum": ["audio", "transcript", "benchmark_use"]}
+        }
+      }
+    },
+    {
+      "required": ["employee_record_id", "consented_on", "consent_scope"],
+      "properties": {
+        "rights_basis": {"const": "employee_consent"},
+        "employee_record_id": {"$ref": "#/$defs/opaque"},
+        "consented_on": {"type": "string", "format": "date"},
+        "consent_scope": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "enum": ["benchmark_recording", "transcription", "local_processing", "retention"]
+          }
+        }
+      }
+    },
+    {
+      "required": [
+        "reconstruction_script_sha256",
+        "performer_consent_record_ids",
+        "performed_on"
+      ],
+      "properties": {
+        "rights_basis": {"const": "reconstructed_fixture"},
+        "reconstruction_script_sha256": {"$ref": "#/$defs/sha256"},
+        "performer_consent_record_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/opaque"}
+        },
+        "performed_on": {"type": "string", "format": "date"}
+      }
+    }
+  ],
+  "$defs": {
+    "opaque": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

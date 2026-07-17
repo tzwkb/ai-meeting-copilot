@@ -8,11 +8,13 @@ import pytest
 from copilot_service.bench import profile, report, runner
 from copilot_service.bench.fixtures import fixture_gate_path
 from copilot_service.bench.report import create_report
+from copilot_service.bench.trusted_artifacts import TrustedArtifactInput
 from tests.unit.bench.test_profile import (
     _configuration,
     _selected_artifact,
     build_promoted_decisions,
 )
+from tests.unit.bench.artifact_helpers import materialize_trusted_inputs
 
 
 def test_validate_fixtures_blocked_gate_has_fixed_discoverable_path(
@@ -91,7 +93,7 @@ def test_stage_unavailable_and_unknown_arguments_exit_two(
     assert unknown.value.code == 2
 
 
-def test_report_promote_cli_shape(tmp_path: Path) -> None:
+def _cli_report_run(tmp_path: Path) -> tuple[Path, dict[str, TrustedArtifactInput]]:
     stage = "asr"
     fixture_hash = "9" * 64
     environment = {
@@ -133,19 +135,87 @@ def test_report_promote_cli_shape(tmp_path: Path) -> None:
         "fixture_manifest_sha256": fixture_hash,
         "selected_configuration": _configuration(stage),
     }
+    selected = _selected_artifact(stage)
+    inputs = materialize_trusted_inputs(tmp_path / "trusted", selected)
     run = create_report(
         tmp_path / "benchmarks/reports",
         datetime(2026, 7, 17, 0, 0, 9, tzinfo=UTC),
         environment,
         metrics,
         gate,
-        _selected_artifact(stage),
+        selected,
+        artifact_inputs=inputs,
     )
+    return run, inputs
+
+
+def test_report_promote_cli_shape(tmp_path: Path) -> None:
+    run, inputs = _cli_report_run(tmp_path)
+    artifact_id, trusted = next(iter(inputs.items()))
     decision = tmp_path / "config/decisions/asr.json"
-    assert report.main(["promote", str(run), "--decision-out", str(decision)]) == 0
+    assert (
+        report.main(
+            [
+                "promote",
+                str(run),
+                "--decision-out",
+                str(decision),
+                "--artifact-archive",
+                f"{artifact_id}={trusted.archive_path}",
+                "--artifact-root",
+                f"{artifact_id}={trusted.extracted_root}",
+            ]
+        )
+        == 0
+    )
     assert decision.is_file()
     with pytest.raises(SystemExit):
         report.main(["promote-latest"])
+
+
+@pytest.mark.parametrize("mutation", ["missing", "extra", "malformed", "duplicate"])
+def test_report_promote_cli_rejects_invalid_runtime_artifact_inputs_without_paths(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    mutation: str,
+) -> None:
+    run, inputs = _cli_report_run(tmp_path)
+    artifact_id, trusted = next(iter(inputs.items()))
+    values = [
+        "promote",
+        str(run),
+        "--decision-out",
+        str(tmp_path / "decision.json"),
+    ]
+    if mutation == "missing":
+        values += ["--artifact-archive", f"{artifact_id}={trusted.archive_path}"]
+    elif mutation == "extra":
+        values += [
+            "--artifact-archive",
+            f"{artifact_id}={trusted.archive_path}",
+            "--artifact-root",
+            f"{artifact_id}={trusted.extracted_root}",
+            "--artifact-root",
+            f"extra-id={trusted.extracted_root}",
+        ]
+    elif mutation == "malformed":
+        values += ["--artifact-root", "missing-separator"]
+    else:
+        values += [
+            "--artifact-archive",
+            f"{artifact_id}={trusted.archive_path}",
+            "--artifact-root",
+            f"{artifact_id}={trusted.extracted_root}",
+            "--artifact-root",
+            f"{artifact_id}={trusted.extracted_root}",
+        ]
+    with pytest.raises(SystemExit) as raised:
+        report.main(values)
+    assert raised.value.code == 2
+    captured = capsys.readouterr()
+    assert str(trusted.extracted_root) not in captured.out + captured.err
+    assert str(trusted.archive_path) not in captured.out + captured.err
+    assert not (tmp_path / "decision.json").exists()
 
 
 def test_profile_finalize_cli_shape_and_strict_arguments(tmp_path: Path) -> None:

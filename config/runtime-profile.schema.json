@@ -11,7 +11,8 @@
     "embedding",
     "vector_store",
     "baseline_ids",
-    "selected_artifact_sha256"
+    "selected_artifact_sha256",
+    "trusted_inventory_sha256"
   ],
   "properties": {
     "schema_version": {"const": 1},
@@ -59,7 +60,8 @@
       }
     },
     "baseline_ids": {"$ref": "#/$defs/baselineMap"},
-    "selected_artifact_sha256": {"$ref": "#/$defs/hashMap"}
+    "selected_artifact_sha256": {"$ref": "#/$defs/hashMap"},
+    "trusted_inventory_sha256": {"$ref": "#/$defs/hashMap"}
   },
   "$defs": {
     "baselineMap": {

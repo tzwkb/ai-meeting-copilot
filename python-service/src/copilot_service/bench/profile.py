@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from copilot_service.bench.artifacts import artifact_manifest_sha256, scan_sensitive_artifacts
+from copilot_service.bench.json_safety import ensure_finite_json, strict_json_loads
 from copilot_service.bench.report import compute_baseline_sha256, validate_decision
 from copilot_service.bench.schema_validation import validate_config_document
 
@@ -44,8 +45,8 @@ class ProfileFinalizationError(ValueError):
 
 def _load_json(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        value = strict_json_loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
         raise ProfileFinalizationError(f"cannot read {path}: {error}") from error
     if not isinstance(value, dict):
         raise ProfileFinalizationError(f"expected JSON object: {path}")
@@ -148,6 +149,8 @@ def _verify_baseline(
         raise ProfileFinalizationError(f"{expected_stage} baseline hash mismatch")
     if artifact_manifest_sha256(selected) != decision["selected_artifact_sha256"]:
         raise ProfileFinalizationError(f"{expected_stage} selected artifact hash mismatch")
+    if selected.get("trusted_inventory_sha256") != decision["trusted_inventory_sha256"]:
+        raise ProfileFinalizationError(f"{expected_stage} trusted artifact inventory mismatch")
     if gate.get("status") != "selected" or gate.get("winner") != decision["winner"]:
         raise ProfileFinalizationError(f"{expected_stage} gate/decision mismatch")
     if gate.get("selected_configuration") != decision["selected_configuration"]:
@@ -156,16 +159,35 @@ def _verify_baseline(
 
 
 def _atomic_write(path: Path, value: object) -> None:
+    ensure_finite_json(value, "runtime profile JSON")
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(value, output, ensure_ascii=False, sort_keys=True, indent=2)
+            json.dump(
+                value,
+                output,
+                ensure_ascii=False,
+                sort_keys=True,
+                indent=2,
+                allow_nan=False,
+            )
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
+        descriptor = os.open(
+            path.parent,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -179,6 +201,7 @@ def finalize_profile(decisions_dir: Path, output: Path) -> None:
     project_root = decisions_dir.parent.parent
     decisions: dict[str, dict[str, Any]] = {}
     configurations: dict[str, dict[str, Any]] = {}
+    trusted_inventory_hashes: dict[str, str] = {}
     for stage in _STAGES:
         decision = _load_json(decisions_dir / f"{stage}.json")
         try:
@@ -189,8 +212,9 @@ def finalize_profile(decisions_dir: Path, output: Path) -> None:
             raise ProfileFinalizationError(f"{stage} decision identity mismatch")
         if decision["status"] != "selected":
             raise ProfileFinalizationError(f"{stage} decision is not selected")
-        _verify_baseline(project_root, stage, decision)
+        selected = _verify_baseline(project_root, stage, decision)
         configurations[stage] = _validate_configuration(stage, decision["selected_configuration"])
+        trusted_inventory_hashes[stage] = selected["trusted_inventory_sha256"]
         decisions[stage] = decision
     profile = {
         "schema_version": 1,
@@ -202,6 +226,7 @@ def finalize_profile(decisions_dir: Path, output: Path) -> None:
         "selected_artifact_sha256": {
             stage: decisions[stage]["selected_artifact_sha256"] for stage in _STAGES
         },
+        "trusted_inventory_sha256": trusted_inventory_hashes,
     }
     try:
         validate_config_document("runtime-profile", profile)

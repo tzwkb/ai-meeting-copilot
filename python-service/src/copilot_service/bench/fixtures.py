@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from copilot_service.bench.gold_mapping import canonical_path_collisions, canonical_source_path
+from copilot_service.bench.schema_validation import validate_benchmark_document
 from copilot_service.knowledge.normalization import NormalizedDocumentV1
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -210,6 +211,10 @@ def validate_consent_record(
         record = _load_object(record_path)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
         raise ConsentValidationError("consent record is not valid JSON") from error
+    try:
+        validate_benchmark_document("consent-record", record)
+    except ValueError as error:
+        raise ConsentValidationError("consent record schema is invalid") from error
     record_id = _require_opaque_id(record.get("consent_record_id"), "consent_record_id")
     expected_record_id = _require_opaque_id(expected_id, "expected consent_record_id")
     if record_id != expected_record_id:
@@ -310,6 +315,10 @@ def _validate_asr(path: Path, counts: Counter[str]) -> None:
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         counts["invalid_asr_manifest"] += 1
         return
+    try:
+        validate_benchmark_document("asr-manifest", manifest)
+    except ValueError:
+        counts["invalid_asr_manifest"] += 1
     if set(manifest) != {"schema_version", "samples"} or manifest.get("schema_version") != 1:
         counts["invalid_asr_manifest"] += 1
         return
@@ -446,6 +455,10 @@ def _validate_retrieval(path: Path, counts: Counter[str]) -> None:
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         counts["invalid_retrieval_manifest"] += 1
         return
+    try:
+        validate_benchmark_document("retrieval-questions", manifest)
+    except ValueError:
+        counts["invalid_retrieval_manifest"] += 1
     if set(manifest) != {"schema_version", "questions"} or manifest.get("schema_version") != 1:
         counts["invalid_retrieval_manifest"] += 1
         return

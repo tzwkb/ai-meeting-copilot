@@ -1,11 +1,14 @@
 import argparse
+import fcntl
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +24,15 @@ from copilot_service.bench.schema_validation import (
     validate_benchmark_document,
     validate_config_document,
 )
+from copilot_service.bench.json_safety import (
+    ensure_finite_json,
+    strict_json_dumps,
+    strict_json_loads,
+)
+from copilot_service.bench.trusted_artifacts import (
+    TrustedArtifactInput,
+    bind_trusted_inventory,
+)
 
 _REPORT_FILES = ("environment.json", "metrics.json", "gate.json", "selected-artifact.json")
 _SCAN_FILES = (*_REPORT_FILES, "report.md")
@@ -30,6 +42,9 @@ _BLOCKED_STATUS = {
     "retrieval": "blocked_retrieval",
     "vector-store": "blocked_vector_store",
 }
+_OPAQUE_ENVIRONMENT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
+_CLI_ARTIFACT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_ENVIRONMENT_OSES = {"macOS", "Linux", "Windows"}
 _DECISION_FIELDS = {
     "schema_version",
     "protocol_version",
@@ -40,6 +55,7 @@ _DECISION_FIELDS = {
     "baseline_id",
     "baseline_sha256",
     "selected_artifact_sha256",
+    "trusted_inventory_sha256",
     "selected_configuration",
 }
 
@@ -52,9 +68,41 @@ class PromotionResult:
 
 
 def _write_json(path: Path, value: object) -> None:
-    path.write_text(
-        json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8"
-    )
+    path.write_text(strict_json_dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def _canonical_utc_timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("environment UTC timestamp must be a string")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError as error:
+        raise ValueError("environment UTC timestamp must be canonical RFC3339 UTC Z") from error
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+        raise ValueError("environment UTC timestamp must be canonical RFC3339 UTC Z")
+    return parsed
+
+
+def _validate_environment_identity(environment: dict[str, Any]) -> datetime:
+    if environment["os"] not in _ENVIRONMENT_OSES:
+        raise ValueError("environment OS is not supported")
+    for field in ("os_build", "chip"):
+        value = environment[field]
+        if not isinstance(value, str) or _OPAQUE_ENVIRONMENT_VALUE.fullmatch(value) is None:
+            raise ValueError(f"environment {field} must be a short opaque value")
+    revisions = environment["model_revisions"]
+    if not isinstance(revisions, dict) or not revisions:
+        raise ValueError("environment model revisions must be a non-empty object")
+    for name, revision in revisions.items():
+        if (
+            not isinstance(name, str)
+            or _OPAQUE_ENVIRONMENT_VALUE.fullmatch(name) is None
+            or not isinstance(revision, str)
+            or _OPAQUE_ENVIRONMENT_VALUE.fullmatch(revision) is None
+            or revision.casefold() in {"main", "master", "latest"}
+        ):
+            raise ValueError("environment model revisions must be short opaque immutable values")
+    return _canonical_utc_timestamp(environment["started_at_utc"])
 
 
 def _require_fields(value: dict[str, Any], required: set[str], name: str) -> None:
@@ -72,6 +120,10 @@ def _validate_report_values(
     gate: dict[str, Any],
     selected_artifact: dict[str, Any],
 ) -> None:
+    ensure_finite_json(environment, "environment JSON")
+    ensure_finite_json(metrics, "metrics JSON")
+    ensure_finite_json(gate, "gate JSON")
+    ensure_finite_json(selected_artifact, "selected artifact JSON")
     _require_fields(
         environment,
         {
@@ -126,6 +178,7 @@ def _validate_report_values(
     protocol = environment["protocol_version"]
     if protocol != 1 or metrics["protocol_version"] != protocol or gate["protocol_version"] != protocol:
         raise ValueError("report protocol version mismatch")
+    _validate_environment_identity(environment)
     if environment["fixture_manifest_sha256"] != gate["fixture_manifest_sha256"]:
         raise ValueError("fixture manifest identity mismatch")
     if not isinstance(gate["status"], str) or gate["status"] not in {
@@ -180,6 +233,18 @@ def _validate_report_values(
     validate_benchmark_document("selected-artifact", selected_artifact)
 
 
+def render_report(gate: Mapping[str, Any]) -> bytes:
+    winner = gate["winner"] if gate["winner"] is not None else "none"
+    reasons = "; ".join(str(item) for item in gate["reasons"]) or "none"
+    return (
+        "# Benchmark report\n\n"
+        f"- Stage: {gate['stage']}\n"
+        f"- Status: {gate['status']}\n"
+        f"- Winner: {winner}\n"
+        f"- Reasons: {reasons}\n"
+    ).encode("utf-8")
+
+
 def create_report(
     output_root: Path,
     started_at: datetime,
@@ -187,27 +252,25 @@ def create_report(
     metrics: dict[str, Any],
     gate: dict[str, Any],
     selected_artifact: dict[str, Any],
+    *,
+    artifact_inputs: Mapping[str, TrustedArtifactInput],
 ) -> Path:
     if started_at.tzinfo is None or started_at.utcoffset() is None:
         raise ValueError("report start timestamp must be timezone-aware")
-    _validate_report_values(environment, metrics, gate, selected_artifact)
+    if started_at.microsecond:
+        raise ValueError("report start timestamp must use whole seconds")
+    bound_selected_artifact = bind_trusted_inventory(selected_artifact, artifact_inputs)
+    _validate_report_values(environment, metrics, gate, bound_selected_artifact)
+    if _canonical_utc_timestamp(environment["started_at_utc"]) != started_at.astimezone(UTC):
+        raise ValueError("environment UTC timestamp does not match report start timestamp")
     run_directory = output_root / started_at.astimezone(UTC).strftime("%Y%m%d-%H%M%S")
     run_directory.mkdir(parents=True, exist_ok=False)
     try:
         _write_json(run_directory / "environment.json", environment)
         _write_json(run_directory / "metrics.json", metrics)
         _write_json(run_directory / "gate.json", gate)
-        _write_json(run_directory / "selected-artifact.json", selected_artifact)
-        winner = gate["winner"] if gate["winner"] is not None else "none"
-        reasons = "; ".join(str(item) for item in gate["reasons"]) or "none"
-        (run_directory / "report.md").write_text(
-            "# Benchmark report\n\n"
-            f"- Stage: {gate['stage']}\n"
-            f"- Status: {gate['status']}\n"
-            f"- Winner: {winner}\n"
-            f"- Reasons: {reasons}\n",
-            encoding="utf-8",
-        )
+        _write_json(run_directory / "selected-artifact.json", bound_selected_artifact)
+        (run_directory / "report.md").write_bytes(render_report(gate))
         scan_sensitive_artifacts([run_directory / name for name in _SCAN_FILES])
     except BaseException:
         shutil.rmtree(run_directory)
@@ -218,7 +281,7 @@ def create_report(
 def _fixture_hash_bytes(value: object) -> bytes:
     if isinstance(value, str):
         return value.encode("utf-8")
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return strict_json_dumps(value).encode("utf-8")
 
 
 def compute_baseline_sha256(run_directory: Path, fixture_hash: object) -> str:
@@ -230,6 +293,7 @@ def compute_baseline_sha256(run_directory: Path, fixture_hash: object) -> str:
 
 
 def validate_decision(value: object) -> None:
+    ensure_finite_json(value, "decision JSON")
     if not isinstance(value, dict) or set(value) != _DECISION_FIELDS:
         raise ValueError("decision has unknown or missing fields")
     if (
@@ -259,7 +323,11 @@ def validate_decision(value: object) -> None:
         r"[0-9a-f]{12}", value["baseline_id"]
     ) is None:
         raise ValueError("invalid baseline ID")
-    for field in ("baseline_sha256", "selected_artifact_sha256"):
+    for field in (
+        "baseline_sha256",
+        "selected_artifact_sha256",
+        "trusted_inventory_sha256",
+    ):
         if not isinstance(value[field], str) or re.fullmatch(r"[0-9a-f]{64}", value[field]) is None:
             raise ValueError(f"invalid {field}")
     if not isinstance(value["selected_configuration"], dict):
@@ -268,80 +336,245 @@ def validate_decision(value: object) -> None:
 
 
 def _atomic_write_json(path: Path, value: object) -> None:
+    ensure_finite_json(value, "decision JSON")
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-            json.dump(value, output, ensure_ascii=False, sort_keys=True, indent=2)
+            json.dump(
+                value,
+                output,
+                ensure_ascii=False,
+                sort_keys=True,
+                indent=2,
+                allow_nan=False,
+            )
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
+        _fsync_directory(path.parent)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
 
 
-def promote_run(
-    run_directory: Path, baselines_root: Path, decision_out: Path
-) -> PromotionResult:
-    paths = [run_directory / name for name in _REPORT_FILES]
-    scan_paths = [run_directory / name for name in _SCAN_FILES]
-    if not all(path.is_file() and not path.is_symlink() for path in scan_paths):
-        raise ValueError("run directory is missing required report artifacts")
-    scan_sensitive_artifacts(scan_paths)
-    environment = json.loads((run_directory / "environment.json").read_text(encoding="utf-8"))
-    metrics = json.loads((run_directory / "metrics.json").read_text(encoding="utf-8"))
-    gate = json.loads((run_directory / "gate.json").read_text(encoding="utf-8"))
-    selected = json.loads((run_directory / "selected-artifact.json").read_text(encoding="utf-8"))
-    if not all(isinstance(value, dict) for value in (environment, metrics, gate, selected)):
-        raise ValueError("report artifacts must be objects")
-    _validate_report_values(environment, metrics, gate, selected)
-    selected_hash = artifact_manifest_sha256(selected)
-    baseline_hash = compute_baseline_sha256(run_directory, environment["fixture_manifest_sha256"])
-    baseline_id = baseline_hash[:12]
-    decision = {
-        "schema_version": 1,
-        "protocol_version": gate["protocol_version"],
-        "stage": gate["stage"],
-        "status": gate["status"],
-        "winner": gate["winner"],
-        "reasons": gate["reasons"],
-        "baseline_id": baseline_id,
-        "baseline_sha256": baseline_hash,
-        "selected_artifact_sha256": selected_hash,
-        "selected_configuration": gate["selected_configuration"],
-    }
-    validate_decision(decision)
-    baseline = baselines_root / baseline_id
-    baselines_root.mkdir(parents=True, exist_ok=True)
-    lock_path = baselines_root / f".{baseline_id}.lock"
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
     try:
-        lock_descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as error:
-        raise FileExistsError(f"baseline publication already in progress: {baseline}") from error
-    staging: Path | None = None
-    published = False
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _write_all(descriptor: int, value: bytes) -> None:
+    offset = 0
+    while offset < len(value):
+        offset += os.write(descriptor, value[offset:])
+
+
+def _snapshot_run(run_directory: Path) -> Path:
+    snapshot = Path(tempfile.mkdtemp(prefix="meeting-copilot-promotion-"))
+    run_descriptor: int | None = None
+    source_descriptors: dict[str, int] = {}
     try:
-        if baseline.exists():
-            raise FileExistsError(f"baseline collision: {baseline}")
-        staging = Path(tempfile.mkdtemp(prefix=f".{baseline_id}.", dir=baselines_root))
-        for path in paths:
-            shutil.copyfile(path, staging / path.name)
-        os.rename(staging, baseline)
-        published = True
-        _atomic_write_json(decision_out, decision)
+        run_descriptor = os.open(
+            run_directory,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+        if not stat.S_ISDIR(os.fstat(run_descriptor).st_mode):
+            raise ValueError("run directory must be a non-symlink directory")
+        identities: dict[str, tuple[int, int, int, int]] = {}
+        for name in _SCAN_FILES:
+            descriptor = os.open(
+                name,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=run_descriptor,
+            )
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                os.close(descriptor)
+                raise ValueError("run directory is missing required regular report artifacts")
+            source_descriptors[name] = descriptor
+            identities[name] = (
+                metadata.st_dev,
+                metadata.st_ino,
+                metadata.st_size,
+                metadata.st_mtime_ns,
+            )
+        for name, source in source_descriptors.items():
+            destination = os.open(
+                snapshot / name,
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            try:
+                while True:
+                    block = os.read(source, 1024 * 1024)
+                    if not block:
+                        break
+                    _write_all(destination, block)
+                os.fsync(destination)
+            finally:
+                os.close(destination)
+            final = os.fstat(source)
+            final_identity = (
+                final.st_dev,
+                final.st_ino,
+                final.st_size,
+                final.st_mtime_ns,
+            )
+            current = os.stat(name, dir_fd=run_descriptor, follow_symlinks=False)
+            current_identity = (
+                current.st_dev,
+                current.st_ino,
+                current.st_size,
+                current.st_mtime_ns,
+            )
+            if final_identity != identities[name] or current_identity != identities[name]:
+                raise ValueError("report artifact changed while creating immutable snapshot")
+        _fsync_directory(snapshot)
+        return snapshot
     except BaseException:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
-        if published:
-            shutil.rmtree(baseline, ignore_errors=True)
+        shutil.rmtree(snapshot, ignore_errors=True)
         raise
     finally:
-        os.close(lock_descriptor)
-        lock_path.unlink(missing_ok=True)
-    return PromotionResult(baseline_id, baseline_hash, selected_hash)
+        for descriptor in source_descriptors.values():
+            os.close(descriptor)
+        if run_descriptor is not None:
+            os.close(run_descriptor)
+
+
+def _copy_baseline_files(snapshot: Path, staging: Path) -> None:
+    for name in _REPORT_FILES:
+        destination = staging / name
+        shutil.copyfile(snapshot / name, destination)
+        descriptor = os.open(
+            destination,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+        )
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    _fsync_directory(staging)
+
+
+def promote_run(
+    run_directory: Path,
+    baselines_root: Path,
+    decision_out: Path,
+    *,
+    artifact_inputs: Mapping[str, TrustedArtifactInput],
+) -> PromotionResult:
+    snapshot = _snapshot_run(run_directory)
+    try:
+        scan_paths = [snapshot / name for name in _SCAN_FILES]
+        scan_sensitive_artifacts(scan_paths)
+        environment = strict_json_loads(
+            (snapshot / "environment.json").read_text(encoding="utf-8")
+        )
+        metrics = strict_json_loads(
+            (snapshot / "metrics.json").read_text(encoding="utf-8")
+        )
+        gate = strict_json_loads(
+            (snapshot / "gate.json").read_text(encoding="utf-8")
+        )
+        selected = strict_json_loads(
+            (snapshot / "selected-artifact.json").read_text(encoding="utf-8")
+        )
+        if not all(isinstance(value, dict) for value in (environment, metrics, gate, selected)):
+            raise ValueError("report artifacts must be objects")
+        if bind_trusted_inventory(selected, artifact_inputs) != selected:
+            raise ValueError("selected artifact trusted inventory changed")
+        _validate_report_values(environment, metrics, gate, selected)
+        if (snapshot / "report.md").read_bytes() != render_report(gate):
+            raise ValueError("report content does not match deterministic renderer")
+        selected_hash = artifact_manifest_sha256(selected)
+        baseline_hash = compute_baseline_sha256(
+            snapshot, environment["fixture_manifest_sha256"]
+        )
+        baseline_id = baseline_hash[:12]
+        decision = {
+            "schema_version": 1,
+            "protocol_version": gate["protocol_version"],
+            "stage": gate["stage"],
+            "status": gate["status"],
+            "winner": gate["winner"],
+            "reasons": gate["reasons"],
+            "baseline_id": baseline_id,
+            "baseline_sha256": baseline_hash,
+            "selected_artifact_sha256": selected_hash,
+            "trusted_inventory_sha256": selected["trusted_inventory_sha256"],
+            "selected_configuration": gate["selected_configuration"],
+        }
+        validate_decision(decision)
+        baseline = baselines_root / baseline_id
+        baselines_root.mkdir(parents=True, exist_ok=True)
+        lock_path = baselines_root / f".{baseline_id}.lock"
+        lock_descriptor = os.open(
+            lock_path,
+            os.O_CREAT
+            | os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        if not stat.S_ISREG(os.fstat(lock_descriptor).st_mode):
+            os.close(lock_descriptor)
+            raise ValueError("baseline lock must be a regular non-symlink file")
+        try:
+            try:
+                fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise FileExistsError(
+                    f"baseline publication already in progress: {baseline}"
+                ) from error
+            staging: Path | None = None
+            published = False
+            try:
+                if baseline.exists():
+                    raise FileExistsError(f"baseline collision: {baseline}")
+                staging = Path(
+                    tempfile.mkdtemp(prefix=f".{baseline_id}.", dir=baselines_root)
+                )
+                _copy_baseline_files(snapshot, staging)
+                os.rename(staging, baseline)
+                staging = None
+                published = True
+                _fsync_directory(baselines_root)
+                _atomic_write_json(decision_out, decision)
+            except BaseException:
+                if staging is not None:
+                    shutil.rmtree(staging, ignore_errors=True)
+                if published:
+                    shutil.rmtree(baseline, ignore_errors=True)
+                    _fsync_directory(baselines_root)
+                raise
+            finally:
+                fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_descriptor)
+        return PromotionResult(baseline_id, baseline_hash, selected_hash)
+    finally:
+        shutil.rmtree(snapshot, ignore_errors=True)
 
 
 def _baselines_for_run(run_directory: Path) -> Path:
@@ -351,17 +584,58 @@ def _baselines_for_run(run_directory: Path) -> Path:
     return reports_root.parent / "baselines"
 
 
+def _parse_artifact_paths(values: list[str], label: str) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for value in values:
+        artifact_id, separator, raw_path = value.partition("=")
+        if (
+            not separator
+            or not raw_path
+            or _CLI_ARTIFACT_ID.fullmatch(artifact_id) is None
+        ):
+            raise ValueError(f"malformed {label} artifact input")
+        if artifact_id in result:
+            raise ValueError(f"duplicate {label} artifact ID")
+        result[artifact_id] = Path(raw_path)
+    return result
+
+
+def _parse_artifact_inputs(
+    archive_values: list[str], root_values: list[str]
+) -> dict[str, TrustedArtifactInput]:
+    archives = _parse_artifact_paths(archive_values, "archive")
+    roots = _parse_artifact_paths(root_values, "root")
+    if set(archives) - set(roots):
+        raise ValueError("artifact archive is missing its extracted root")
+    return {
+        artifact_id: TrustedArtifactInput(
+            archive_path=archives.get(artifact_id), extracted_root=root
+        )
+        for artifact_id, root in roots.items()
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m copilot_service.bench.report")
     subcommands = parser.add_subparsers(dest="command", required=True)
     promote = subcommands.add_parser("promote")
     promote.add_argument("run_directory", type=Path)
     promote.add_argument("--decision-out", type=Path, required=True)
+    promote.add_argument("--artifact-archive", action="append", default=[])
+    promote.add_argument("--artifact-root", action="append", default=[])
     args = parser.parse_args(argv)
     try:
-        promote_run(args.run_directory, _baselines_for_run(args.run_directory), args.decision_out)
-    except (OSError, ValueError, SensitiveArtifactError) as error:
-        parser.exit(2, f"promotion failed: {error}\n")
+        artifact_inputs = _parse_artifact_inputs(
+            args.artifact_archive, args.artifact_root
+        )
+        promote_run(
+            args.run_directory,
+            _baselines_for_run(args.run_directory),
+            args.decision_out,
+            artifact_inputs=artifact_inputs,
+        )
+    except (OSError, ValueError, SensitiveArtifactError):
+        parser.exit(2, "promotion failed: invalid benchmark artifact inputs\n")
     return 0
 
 
