@@ -44,15 +44,31 @@ def _source() -> dict[str, Any]:
 
 
 def _manifest() -> dict[str, Any]:
-    return {"schema_version": 1, "artifacts": [_downloadable(), _source()]}
+    return {
+        "schema_version": 1,
+        "artifacts": [_downloadable(), _source()],
+        "selected_members": [
+            {
+                "path": "model/weights.bin",
+                "size": 42,
+                "sha256": "4" * 64,
+                "provenance_type": "model_data",
+                "artifact_id": "model",
+                "distribution_zip_sha256": "3" * 64,
+            },
+            {
+                "path": "python-service/src/adapter.py",
+                "sha256": "5" * 64,
+                "provenance_type": "bundled_project_source",
+                "artifact_id": "vector-adapter",
+            },
+        ],
+    }
 
 
 def test_valid_manifest_accounts_for_every_selected_member() -> None:
     value = _manifest()
-    validate_selected_artifact(
-        value,
-        selected_members={"model/weights.bin", "python-service/src/adapter.py"},
-    )
+    validate_selected_artifact(value)
     assert len(artifact_manifest_sha256(value)) == 64
 
 
@@ -106,13 +122,39 @@ def test_rejects_duplicate_files_across_entries() -> None:
 
 
 def test_rejects_unaccounted_selected_member() -> None:
+    value = _manifest()
+    value["selected_members"].pop()
     with pytest.raises(ValueError, match="unaccounted selected members"):
-        validate_selected_artifact(_manifest(), selected_members={"unlisted.bin"})
+        validate_selected_artifact(value)
+
+
+def test_rejects_selected_member_with_wrong_role() -> None:
+    value = _manifest()
+    value["selected_members"][0]["provenance_type"] = "runtime_code"
+    with pytest.raises(ValueError, match="selected member manifest"):
+        validate_selected_artifact(value)
+
+
+def test_rejects_model_data_native_library_member() -> None:
+    value = _manifest()
+    value["artifacts"][0]["files"][0]["path"] = "model/backend.dylib"
+    value["selected_members"][0]["path"] = "model/backend.dylib"
+    with pytest.raises(ValueError, match="model_data.*native code"):
+        validate_selected_artifact(value)
+
+
+def test_selected_member_inventory_is_hash_bound() -> None:
+    first = _manifest()
+    second = deepcopy(first)
+    second["selected_members"] = list(reversed(second["selected_members"]))
+    assert artifact_manifest_sha256(first) != artifact_manifest_sha256(second)
 
 
 def test_rejects_empty_artifact_set() -> None:
     with pytest.raises(ValueError, match="at least one"):
-        validate_selected_artifact({"schema_version": 1, "artifacts": []})
+        validate_selected_artifact(
+            {"schema_version": 1, "artifacts": [], "selected_members": []}
+        )
 
 
 def test_rejects_mutable_source_revision() -> None:

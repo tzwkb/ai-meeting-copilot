@@ -1,11 +1,15 @@
 import hashlib
 import json
+import os
 import re
+import tempfile
 import wave
 from collections import Counter
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from copilot_service.bench.gold_mapping import canonical_path_collisions, canonical_source_path
 from copilot_service.knowledge.normalization import NormalizedDocumentV1
@@ -45,13 +49,32 @@ _GOLD_KEYS = {
     "end",
     "span_sha256",
 }
-_CONSENT_KEYS = {
+_CONSENT_COMMON_KEYS = {
     "schema_version",
     "consent_record_id",
     "rights_basis",
-    "evidence_sha256",
-    "reviewed_at",
+    "retained_evidence_path",
+    "retained_evidence_sha256",
+    "expires_on",
+    "revoked",
 }
+_CONSENT_BASIS_KEYS = {
+    "public_license": {"license_id", "license_url", "source_revision", "licensed_material"},
+    "employee_consent": {"employee_record_id", "consented_on", "consent_scope"},
+    "reconstructed_fixture": {
+        "reconstruction_script_sha256",
+        "performer_consent_record_ids",
+        "performed_on",
+    },
+}
+_OPAQUE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_EMPLOYEE_SCOPE = {
+    "benchmark_recording",
+    "transcription",
+    "local_processing",
+    "retention",
+}
+_LICENSED_MATERIAL = {"audio", "transcript", "benchmark_use"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +82,12 @@ class FixtureValidationResult:
     status: str
     missing_counts: dict[str, int]
     manifest_sha256: dict[str, str]
+
+
+class ConsentValidationError(ValueError):
+    def __init__(self, message: str, *, code: str = "invalid_consent_evidence") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _sha256_file(path: Path) -> str:
@@ -125,30 +154,154 @@ def _validate_consent(
 ) -> None:
     if not isinstance(consent_record_id, str) or not consent_record_id:
         return
-    relative = f"consent/{consent_record_id}.json"
-    evidence = _safe_child(asr_root, relative)
-    if evidence is None or _contains_symlink(asr_root, relative):
-        counts["missing_consent_evidence"] += 1
-        return
     try:
-        value = _load_object(evidence)
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
-        counts["invalid_consent_evidence"] += 1
-        return
-    if (
-        set(value) != _CONSENT_KEYS
-        or value.get("schema_version") != 1
-        or value.get("consent_record_id") != consent_record_id
-        or value.get("rights_basis") != rights_basis
-        or not _is_hash(value.get("evidence_sha256"))
-        or not isinstance(value.get("reviewed_at"), str)
-        or not value["reviewed_at"]
-    ):
-        counts["invalid_consent_evidence"] += 1
+        validate_consent_record(
+            asr_root,
+            f"consent/{consent_record_id}.json",
+            expected_id=consent_record_id,
+            expected_basis=rights_basis,
+        )
+    except ConsentValidationError as error:
+        counts[error.code] += 1
 
 
 def _is_hash(value: object) -> bool:
     return isinstance(value, str) and _SHA256.fullmatch(value) is not None
+
+
+def _parse_date(value: object, field: str) -> date:
+    if not isinstance(value, str):
+        raise ConsentValidationError(f"{field} must be an ISO date")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise ConsentValidationError(f"{field} must be an ISO date") from error
+
+
+def _require_opaque_id(value: object, field: str) -> str:
+    if not isinstance(value, str) or _OPAQUE_ID.fullmatch(value) is None:
+        raise ConsentValidationError(f"{field} must be an opaque identifier")
+    return value
+
+
+def validate_consent_record(
+    root: Path,
+    record_relative_path: str,
+    *,
+    expected_id: object,
+    expected_basis: object,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    reference_date = as_of or datetime.now(UTC).date()
+    try:
+        canonical_record_path = canonical_source_path(record_relative_path)
+    except (TypeError, ValueError) as error:
+        raise ConsentValidationError("consent record path is unsafe") from error
+    record_path = _safe_child(root, canonical_record_path)
+    if (
+        record_path is None
+        or not record_path.is_file()
+        or _contains_symlink(root, canonical_record_path)
+    ):
+        raise ConsentValidationError(
+            "consent record is missing or unsafe", code="missing_consent_evidence"
+        )
+    try:
+        record = _load_object(record_path)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+        raise ConsentValidationError("consent record is not valid JSON") from error
+    record_id = _require_opaque_id(record.get("consent_record_id"), "consent_record_id")
+    expected_record_id = _require_opaque_id(expected_id, "expected consent_record_id")
+    if record_id != expected_record_id:
+        raise ConsentValidationError("consent record ID does not match manifest")
+    basis = record.get("rights_basis")
+    if (
+        not isinstance(basis, str)
+        or basis not in _CONSENT_BASIS_KEYS
+        or basis != expected_basis
+    ):
+        raise ConsentValidationError("consent rights basis does not match manifest")
+    expected_fields = _CONSENT_COMMON_KEYS | _CONSENT_BASIS_KEYS[basis]
+    schema_version = record.get("schema_version")
+    if (
+        set(record) != expected_fields
+        or not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version != 1
+    ):
+        raise ConsentValidationError("consent record has unknown or missing basis fields")
+    if record.get("revoked") is not False:
+        raise ConsentValidationError("consent record is revoked")
+    if _parse_date(record.get("expires_on"), "expires_on") < reference_date:
+        raise ConsentValidationError("consent record is expired")
+
+    evidence_relative = record.get("retained_evidence_path")
+    if not isinstance(evidence_relative, str):
+        raise ConsentValidationError("retained evidence path is unsafe")
+    try:
+        canonical_evidence_path = canonical_source_path(evidence_relative)
+    except (TypeError, ValueError) as error:
+        raise ConsentValidationError("retained evidence path is unsafe") from error
+    if not canonical_evidence_path.startswith("rights-evidence/"):
+        raise ConsentValidationError("retained evidence must be under rights-evidence")
+    evidence_path = _safe_child(root, canonical_evidence_path)
+    if (
+        evidence_path is None
+        or not evidence_path.is_file()
+        or _contains_symlink(root, canonical_evidence_path)
+    ):
+        raise ConsentValidationError(
+            "retained evidence is missing or unsafe", code="missing_consent_evidence"
+        )
+    expected_hash = record.get("retained_evidence_sha256")
+    try:
+        actual_hash = _sha256_file(evidence_path)
+    except OSError as error:
+        raise ConsentValidationError("retained evidence cannot be read") from error
+    if not _is_hash(expected_hash) or actual_hash != expected_hash:
+        raise ConsentValidationError("retained evidence SHA-256 does not match actual bytes")
+
+    if basis == "public_license":
+        if not all(
+            isinstance(record[field], str) and record[field]
+            for field in ("license_id", "source_revision")
+        ):
+            raise ConsentValidationError("public-license identity fields are required")
+        license_url = record.get("license_url")
+        if not isinstance(license_url, str):
+            raise ConsentValidationError("public-license URL must be canonical HTTPS")
+        parsed_url = urlsplit(license_url)
+        if parsed_url.scheme != "https" or not parsed_url.netloc or parsed_url.username:
+            raise ConsentValidationError("public-license URL must be canonical HTTPS")
+        materials = record.get("licensed_material")
+        if (
+            not isinstance(materials, list)
+            or not all(isinstance(item, str) for item in materials)
+            or set(materials) != _LICENSED_MATERIAL
+        ):
+            raise ConsentValidationError("public license must cover audio, transcript, and benchmark use")
+    elif basis == "employee_consent":
+        _require_opaque_id(record.get("employee_record_id"), "employee_record_id")
+        if _parse_date(record.get("consented_on"), "consented_on") > reference_date:
+            raise ConsentValidationError("employee consent date is in the future")
+        scope = record.get("consent_scope")
+        if (
+            not isinstance(scope, list)
+            or not all(isinstance(item, str) for item in scope)
+            or set(scope) != _EMPLOYEE_SCOPE
+        ):
+            raise ConsentValidationError("employee consent scope is incomplete")
+    else:
+        if not _is_hash(record.get("reconstruction_script_sha256")):
+            raise ConsentValidationError("reconstruction script hash is required")
+        performer_ids = record.get("performer_consent_record_ids")
+        if not isinstance(performer_ids, list) or not performer_ids:
+            raise ConsentValidationError("performer consent IDs are required")
+        for performer_id in performer_ids:
+            _require_opaque_id(performer_id, "performer consent ID")
+        if _parse_date(record.get("performed_on"), "performed_on") > reference_date:
+            raise ConsentValidationError("reconstruction date is in the future")
+    return record
 
 
 def _validate_asr(path: Path, counts: Counter[str]) -> None:
@@ -245,7 +398,7 @@ def _validate_gold(
     try:
         source_path = canonical_source_path(value["source_path"])
     except (TypeError, ValueError):
-        counts["invalid_gold_spans"] += 1
+        counts["invalid_document_paths"] += 1
         return
     source = _safe_child(documents_root, source_path)
     if _contains_symlink(documents_root, source_path):
@@ -314,15 +467,25 @@ def _validate_retrieval(path: Path, counts: Counter[str]) -> None:
             for item in documents_root.rglob("*")
             if item.is_file() or item.is_symlink()
         ]
+        canonical_paths: list[str] = []
+        for relative in raw_paths:
+            try:
+                canonical_paths.append(canonical_source_path(relative))
+            except ValueError:
+                counts["invalid_document_paths"] += 1
         _increment(
             counts,
             "canonical_document_path_collisions",
-            len(canonical_path_collisions(raw_paths)),
+            len(canonical_path_collisions(canonical_paths)),
         )
         _increment(
             counts,
             "unsafe_gold_documents",
-            sum(1 for relative in raw_paths if _contains_symlink(documents_root, relative)),
+            sum(
+                1
+                for relative in canonical_paths
+                if _contains_symlink(documents_root, relative)
+            ),
         )
     for question in questions:
         if not isinstance(question, dict) or set(question) != _QUESTION_KEYS:
@@ -361,21 +524,27 @@ def _validate_retrieval(path: Path, counts: Counter[str]) -> None:
 def _write_gate(root: Path, result: FixtureValidationResult) -> None:
     gate = fixture_gate_path(root)
     gate.parent.mkdir(parents=True, exist_ok=True)
-    temporary = gate.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(
-            {
-                "status": result.status,
-                "missing_counts": result.missing_counts,
-                "manifest_sha256": result.manifest_sha256,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(gate)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{gate.name}.", dir=gate.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(
+                {
+                    "status": result.status,
+                    "missing_counts": result.missing_counts,
+                    "manifest_sha256": result.manifest_sha256,
+                },
+                output,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, gate)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def fixture_gate_path(root: Path) -> Path:

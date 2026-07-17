@@ -8,6 +8,7 @@ from typing import Any
 
 from copilot_service.bench.artifacts import artifact_manifest_sha256, scan_sensitive_artifacts
 from copilot_service.bench.report import compute_baseline_sha256, validate_decision
+from copilot_service.bench.schema_validation import validate_config_document
 
 _STAGES = ("asr", "retrieval", "vector-store")
 _BASELINE_FILES = {"environment.json", "metrics.json", "gate.json", "selected-artifact.json"}
@@ -101,7 +102,11 @@ def _validate_configuration(stage: str, value: object) -> dict[str, Any]:
     else:
         if value["provider"] not in {"qdrant-client-local", "qdrant-edge-py"}:
             raise ProfileFinalizationError("invalid VectorStore provider")
-        if not isinstance(value["index_schema_version"], int) or value["index_schema_version"] <= 0:
+        if (
+            not isinstance(value["index_schema_version"], int)
+            or isinstance(value["index_schema_version"], bool)
+            or value["index_schema_version"] <= 0
+        ):
             raise ProfileFinalizationError("invalid index schema version")
     return value
 
@@ -198,6 +203,10 @@ def finalize_profile(decisions_dir: Path, output: Path) -> None:
             stage: decisions[stage]["selected_artifact_sha256"] for stage in _STAGES
         },
     }
+    try:
+        validate_config_document("runtime-profile", profile)
+    except ValueError as error:
+        raise ProfileFinalizationError(f"runtime profile schema validation failed: {error}") from error
     try:
         _atomic_write(output, profile)
     except OSError as error:

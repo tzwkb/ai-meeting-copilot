@@ -3,7 +3,7 @@
   "$id": "https://meeting-copilot.invalid/schemas/selected-artifact-v1.json",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "artifacts"],
+  "required": ["schema_version", "artifacts", "selected_members"],
   "properties": {
     "schema_version": {"const": 1},
     "artifacts": {
@@ -21,7 +21,7 @@
               "source_revision": {"type": "string", "minLength": 1},
               "export_recipe_sha256": {"$ref": "#/$defs/sha256"},
               "distribution_zip": {"$ref": "#/$defs/distribution"},
-              "files": {"$ref": "#/$defs/files"},
+              "files": {"$ref": "#/$defs/modelFiles"},
               "tokenizer_revision": {"type": "string", "minLength": 1},
               "wheel_sha256": {"type": "array", "items": {"$ref": "#/$defs/sha256"}},
               "license": {"$ref": "#/$defs/license"}
@@ -69,6 +69,11 @@
           }
         ]
       }
+    },
+    "selected_members": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/selectedMember"}
     }
   },
   "$defs": {
@@ -83,7 +88,23 @@
     "files": {
       "type": "array",
       "minItems": 1,
+      "items": {"$ref": "#/$defs/file"}
+    },
+    "modelFiles": {
+      "type": "array",
+      "minItems": 1,
       "items": {
+        "allOf": [
+          {"$ref": "#/$defs/file"},
+          {
+            "properties": {
+              "path": {"not": {"pattern": "\\.(?:dylib|so|dll|pyd|exe)$"}}
+            }
+          }
+        ]
+      }
+    },
+    "file": {
         "type": "object",
         "additionalProperties": false,
         "required": ["path", "size", "sha256"],
@@ -92,7 +113,34 @@
           "size": {"type": "integer", "minimum": 0},
           "sha256": {"$ref": "#/$defs/sha256"}
         }
-      }
+    },
+    "selectedMember": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "size", "sha256", "provenance_type", "artifact_id", "distribution_zip_sha256"],
+          "properties": {
+            "path": {"$ref": "#/$defs/relativePath"},
+            "size": {"type": "integer", "minimum": 0},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "provenance_type": {"enum": ["model_data", "runtime_code"]},
+            "artifact_id": {"type": "string", "minLength": 1},
+            "distribution_zip_sha256": {"$ref": "#/$defs/sha256"}
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "sha256", "provenance_type", "artifact_id"],
+          "properties": {
+            "path": {"$ref": "#/$defs/relativePath"},
+            "sha256": {"$ref": "#/$defs/sha256"},
+            "provenance_type": {"const": "bundled_project_source"},
+            "artifact_id": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
     },
     "license": {
       "type": "object",

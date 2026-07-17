@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.local/schemas/environment.schema.json",
+  "title": "Benchmark environment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "stage",
+    "started_at_utc",
+    "os",
+    "os_build",
+    "chip",
+    "model_revisions",
+    "fixture_manifest_sha256",
+    "warmup_count",
+    "run_count"
+  ],
+  "properties": {
+    "protocol_version": {"const": 1},
+    "stage": {"enum": ["asr", "retrieval", "vector-store"]},
+    "started_at_utc": {"type": "string", "format": "date-time"},
+    "os": {"type": "string", "minLength": 1},
+    "os_build": {"type": "string", "minLength": 1},
+    "chip": {"type": "string", "minLength": 1},
+    "model_revisions": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "not": {"enum": ["main", "master", "latest"]}
+      }
+    },
+    "fixture_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "warmup_count": {"type": "integer", "minimum": 0},
+    "run_count": {"type": "integer", "minimum": 0}
+  },
+  "oneOf": [
+    {"properties": {"stage": {"const": "asr"}}},
+    {"properties": {"stage": {"const": "retrieval"}}},
+    {"properties": {"stage": {"const": "vector-store"}}}
+  ]
+}

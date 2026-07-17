@@ -17,8 +17,13 @@ from copilot_service.bench.artifacts import (
     scan_sensitive_artifacts,
     validate_selected_artifact,
 )
+from copilot_service.bench.schema_validation import (
+    validate_benchmark_document,
+    validate_config_document,
+)
 
 _REPORT_FILES = ("environment.json", "metrics.json", "gate.json", "selected-artifact.json")
+_SCAN_FILES = (*_REPORT_FILES, "report.md")
 _STAGES = {"asr", "retrieval", "vector-store"}
 _BLOCKED_STATUS = {
     "asr": "blocked_local_asr",
@@ -92,6 +97,7 @@ def _validate_report_values(
             "quality_metrics",
             "resource_metrics",
             "failing_sample_ids",
+            "evaluated_sample_ids",
             "candidates",
         },
         "metrics",
@@ -110,14 +116,22 @@ def _validate_report_values(
         "gate",
     )
     stage = environment["stage"]
-    if stage not in _STAGES or metrics["stage"] != stage or gate["stage"] != stage:
+    if (
+        not isinstance(stage, str)
+        or stage not in _STAGES
+        or metrics["stage"] != stage
+        or gate["stage"] != stage
+    ):
         raise ValueError("report stage identity mismatch")
     protocol = environment["protocol_version"]
     if protocol != 1 or metrics["protocol_version"] != protocol or gate["protocol_version"] != protocol:
         raise ValueError("report protocol version mismatch")
     if environment["fixture_manifest_sha256"] != gate["fixture_manifest_sha256"]:
         raise ValueError("fixture manifest identity mismatch")
-    if gate["status"] not in {"selected", _BLOCKED_STATUS[stage]}:
+    if not isinstance(gate["status"], str) or gate["status"] not in {
+        "selected",
+        _BLOCKED_STATUS[stage],
+    }:
         raise ValueError("gate status does not match stage")
     timings = metrics["timings"]
     if not isinstance(timings, dict) or not timings:
@@ -133,12 +147,37 @@ def _validate_report_values(
             for key in ("p50", "p95", "p99")
         ):
             raise ValueError("report percentiles must be finite and non-negative")
+    evaluated_ids = metrics["evaluated_sample_ids"]
+    failing_ids = metrics["failing_sample_ids"]
+    if (
+        not isinstance(evaluated_ids, list)
+        or not isinstance(failing_ids, list)
+        or not all(isinstance(item, str) for item in (*evaluated_ids, *failing_ids))
+    ):
+        raise ValueError("sample IDs must be arrays")
+    if not set(failing_ids) <= set(evaluated_ids):
+        raise ValueError("failing sample IDs were not evaluated")
+    candidates = metrics["candidates"]
+    if not isinstance(candidates, list):
+        raise ValueError("metrics candidates must be an array")
+    candidate_names = {
+        name
+        for candidate in candidates
+        if isinstance(candidate, dict)
+        and isinstance((name := candidate.get("name")), str)
+    }
     if gate["status"] == "selected":
         if not isinstance(gate["winner"], str) or not gate["winner"] or gate["reasons"]:
             raise ValueError("selected gate requires one winner and no blocking reason")
+        if gate["winner"] not in candidate_names:
+            raise ValueError("selected winner is not a reported candidate")
     elif gate["winner"] is not None or not gate["reasons"]:
         raise ValueError("blocked gate requires no winner and at least one reason")
     validate_selected_artifact(selected_artifact)
+    validate_benchmark_document("environment", environment)
+    validate_benchmark_document("metrics", metrics)
+    validate_benchmark_document("gate", gate)
+    validate_benchmark_document("selected-artifact", selected_artifact)
 
 
 def create_report(
@@ -159,7 +198,6 @@ def create_report(
         _write_json(run_directory / "metrics.json", metrics)
         _write_json(run_directory / "gate.json", gate)
         _write_json(run_directory / "selected-artifact.json", selected_artifact)
-        scan_sensitive_artifacts([run_directory / name for name in _REPORT_FILES])
         winner = gate["winner"] if gate["winner"] is not None else "none"
         reasons = "; ".join(str(item) for item in gate["reasons"]) or "none"
         (run_directory / "report.md").write_text(
@@ -170,6 +208,7 @@ def create_report(
             f"- Reasons: {reasons}\n",
             encoding="utf-8",
         )
+        scan_sensitive_artifacts([run_directory / name for name in _SCAN_FILES])
     except BaseException:
         shutil.rmtree(run_directory)
         raise
@@ -193,15 +232,24 @@ def compute_baseline_sha256(run_directory: Path, fixture_hash: object) -> str:
 def validate_decision(value: object) -> None:
     if not isinstance(value, dict) or set(value) != _DECISION_FIELDS:
         raise ValueError("decision has unknown or missing fields")
-    if value["schema_version"] != 1 or value["protocol_version"] != 1:
+    if (
+        not isinstance(value["schema_version"], int)
+        or isinstance(value["schema_version"], bool)
+        or value["schema_version"] != 1
+        or not isinstance(value["protocol_version"], int)
+        or isinstance(value["protocol_version"], bool)
+        or value["protocol_version"] != 1
+    ):
         raise ValueError("unsupported decision schema or protocol version")
-    if value["stage"] not in _STAGES:
+    stage = value["stage"]
+    if not isinstance(stage, str) or stage not in _STAGES:
         raise ValueError("unknown decision stage")
-    if value["status"] not in {"selected", _BLOCKED_STATUS[value["stage"]]}:
+    status = value["status"]
+    if not isinstance(status, str) or status not in {"selected", _BLOCKED_STATUS[stage]}:
         raise ValueError("decision status does not match stage")
-    if value["status"] == "selected" and not isinstance(value["winner"], str):
+    if status == "selected" and not isinstance(value["winner"], str):
         raise ValueError("selected decision requires one winner")
-    if value["status"] != "selected" and value["winner"] is not None:
+    if status != "selected" and value["winner"] is not None:
         raise ValueError("blocked decision cannot have a winner")
     if not isinstance(value["reasons"], list) or not all(
         isinstance(item, str) for item in value["reasons"]
@@ -216,6 +264,7 @@ def validate_decision(value: object) -> None:
             raise ValueError(f"invalid {field}")
     if not isinstance(value["selected_configuration"], dict):
         raise ValueError("selected configuration must be an object")
+    validate_config_document("decision", value)
 
 
 def _atomic_write_json(path: Path, value: object) -> None:
@@ -238,8 +287,10 @@ def promote_run(
     run_directory: Path, baselines_root: Path, decision_out: Path
 ) -> PromotionResult:
     paths = [run_directory / name for name in _REPORT_FILES]
-    if not all(path.is_file() and not path.is_symlink() for path in paths):
+    scan_paths = [run_directory / name for name in _SCAN_FILES]
+    if not all(path.is_file() and not path.is_symlink() for path in scan_paths):
         raise ValueError("run directory is missing required report artifacts")
+    scan_sensitive_artifacts(scan_paths)
     environment = json.loads((run_directory / "environment.json").read_text(encoding="utf-8"))
     metrics = json.loads((run_directory / "metrics.json").read_text(encoding="utf-8"))
     gate = json.loads((run_directory / "gate.json").read_text(encoding="utf-8"))
@@ -247,7 +298,6 @@ def promote_run(
     if not all(isinstance(value, dict) for value in (environment, metrics, gate, selected)):
         raise ValueError("report artifacts must be objects")
     _validate_report_values(environment, metrics, gate, selected)
-    scan_sensitive_artifacts(paths)
     selected_hash = artifact_manifest_sha256(selected)
     baseline_hash = compute_baseline_sha256(run_directory, environment["fixture_manifest_sha256"])
     baseline_id = baseline_hash[:12]
@@ -265,20 +315,32 @@ def promote_run(
     }
     validate_decision(decision)
     baseline = baselines_root / baseline_id
-    if baseline.exists():
-        raise FileExistsError(f"baseline collision: {baseline}")
-
     baselines_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{baseline_id}.", dir=baselines_root))
+    lock_path = baselines_root / f".{baseline_id}.lock"
     try:
+        lock_descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise FileExistsError(f"baseline publication already in progress: {baseline}") from error
+    staging: Path | None = None
+    published = False
+    try:
+        if baseline.exists():
+            raise FileExistsError(f"baseline collision: {baseline}")
+        staging = Path(tempfile.mkdtemp(prefix=f".{baseline_id}.", dir=baselines_root))
         for path in paths:
             shutil.copyfile(path, staging / path.name)
         os.rename(staging, baseline)
+        published = True
         _atomic_write_json(decision_out, decision)
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        shutil.rmtree(baseline, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        if published:
+            shutil.rmtree(baseline, ignore_errors=True)
         raise
+    finally:
+        os.close(lock_descriptor)
+        lock_path.unlink(missing_ok=True)
     return PromotionResult(baseline_id, baseline_hash, selected_hash)
 
 

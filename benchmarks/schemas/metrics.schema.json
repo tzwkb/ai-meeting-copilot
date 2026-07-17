@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.local/schemas/metrics.schema.json",
+  "title": "Benchmark metrics",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol_version",
+    "stage",
+    "timings",
+    "quality_metrics",
+    "resource_metrics",
+    "failing_sample_ids",
+    "evaluated_sample_ids",
+    "candidates"
+  ],
+  "properties": {
+    "protocol_version": {"const": 1},
+    "stage": {"enum": ["asr", "retrieval", "vector-store"]},
+    "timings": {"$ref": "#/$defs/timings"},
+    "quality_metrics": {"$ref": "#/$defs/metricMap"},
+    "resource_metrics": {"$ref": "#/$defs/metricMap"},
+    "failing_sample_ids": {"$ref": "#/$defs/opaqueIds"},
+    "evaluated_sample_ids": {"$ref": "#/$defs/opaqueIds"},
+    "candidates": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/candidate"}
+    }
+  },
+  "oneOf": [
+    {"properties": {"stage": {"const": "asr"}}},
+    {"properties": {"stage": {"const": "retrieval"}}},
+    {"properties": {"stage": {"const": "vector-store"}}}
+  ],
+  "$defs": {
+    "nonnegative": {"type": "number", "minimum": 0},
+    "opaqueIds": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"}
+    },
+    "metricMap": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+      "additionalProperties": {"$ref": "#/$defs/nonnegative"}
+    },
+    "percentiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["p50", "p95", "p99"],
+      "properties": {
+        "p50": {"$ref": "#/$defs/nonnegative"},
+        "p95": {"$ref": "#/$defs/nonnegative"},
+        "p99": {"$ref": "#/$defs/nonnegative"}
+      }
+    },
+    "timings": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+      "additionalProperties": {"$ref": "#/$defs/percentiles"}
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "timings",
+        "quality_metrics",
+        "resource_metrics",
+        "failing_sample_ids"
+      ],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "timings": {"$ref": "#/$defs/timings"},
+        "quality_metrics": {"$ref": "#/$defs/metricMap"},
+        "resource_metrics": {"$ref": "#/$defs/metricMap"},
+        "failing_sample_ids": {"$ref": "#/$defs/opaqueIds"}
+      }
+    }
+  }
+}

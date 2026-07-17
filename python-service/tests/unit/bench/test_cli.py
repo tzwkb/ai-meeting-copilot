@@ -113,7 +113,16 @@ def test_report_promote_cli_shape(tmp_path: Path) -> None:
         "quality_metrics": {"score": 100.0},
         "resource_metrics": {"rss_mb": 10.0},
         "failing_sample_ids": [],
-        "candidates": [stage],
+        "evaluated_sample_ids": ["sample-001"],
+        "candidates": [
+            {
+                "name": "whisper-cpp",
+                "timings": {"partial": {"p50": 1.0, "p95": 2.0, "p99": 3.0}},
+                "quality_metrics": {"score": 100.0},
+                "resource_metrics": {"rss_mb": 10.0},
+                "failing_sample_ids": [],
+            }
+        ],
     }
     gate = {
         "protocol_version": 1,

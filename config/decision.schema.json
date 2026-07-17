@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://meeting-copilot.invalid/schemas/decision-v1.json",
-  "title": "Benchmark Decision V1",
+  "$id": "https://meeting-copilot.local/schemas/decision.schema.json",
+  "title": "Benchmark decision",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -23,21 +23,165 @@
     "status": {
       "enum": ["selected", "blocked_local_asr", "blocked_retrieval", "blocked_vector_store"]
     },
-    "winner": {"type": ["string", "null"]},
-    "reasons": {"type": "array", "items": {"type": "string"}},
+    "winner": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "reasons": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "artifact_invalid",
+          "fixture_blocked",
+          "incomplete_selected_members",
+          "no_candidate_passed_hard_gates",
+          "privacy_scan_failed",
+          "stage_unavailable",
+          "unmapped_gold"
+        ]
+      }
+    },
     "baseline_id": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
     "baseline_sha256": {"$ref": "#/$defs/sha256"},
     "selected_artifact_sha256": {"$ref": "#/$defs/sha256"},
     "selected_configuration": {"type": "object"}
   },
+  "oneOf": [
+    {"$ref": "#/$defs/asrSelected"},
+    {"$ref": "#/$defs/asrBlocked"},
+    {"$ref": "#/$defs/retrievalSelected"},
+    {"$ref": "#/$defs/retrievalBlocked"},
+    {"$ref": "#/$defs/vectorSelected"},
+    {"$ref": "#/$defs/vectorBlocked"}
+  ],
   "$defs": {
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-  },
-  "allOf": [
-    {
-      "if": {"properties": {"status": {"const": "selected"}}},
-      "then": {"properties": {"winner": {"type": "string", "minLength": 1}}},
-      "else": {"properties": {"winner": {"type": "null"}}}
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "opaque": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+    "immutableRevision": {
+      "type": "string",
+      "minLength": 1,
+      "not": {"enum": ["main", "master", "latest"]}
+    },
+    "emptyReasons": {"type": "array", "maxItems": 0},
+    "blockedReasons": {"type": "array", "minItems": 1},
+    "emptyConfiguration": {"type": "object", "maxProperties": 0},
+    "asrConfiguration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model_id",
+        "revision",
+        "runtime_variant",
+        "first_usable_partial_p95_ms",
+        "endpoint_silence_ms",
+        "minimum_speech_ms",
+        "confidence_threshold",
+        "reset_policy"
+      ],
+      "properties": {
+        "provider": {"$ref": "#/$defs/opaque"},
+        "model_id": {"$ref": "#/$defs/opaque"},
+        "revision": {"$ref": "#/$defs/immutableRevision"},
+        "runtime_variant": {"$ref": "#/$defs/opaque"},
+        "first_usable_partial_p95_ms": {"type": "number", "minimum": 0},
+        "endpoint_silence_ms": {"type": "integer", "minimum": 0},
+        "minimum_speech_ms": {"type": "integer", "minimum": 0},
+        "confidence_threshold": {"type": "number", "minimum": 0, "maximum": 1},
+        "reset_policy": {"$ref": "#/$defs/opaque"}
+      }
+    },
+    "retrievalConfiguration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "model_id",
+        "revision",
+        "dense_dimension",
+        "tokenizer_revision",
+        "document_normalization_schema_id",
+        "chunk_schema_id",
+        "sparse_encoder",
+        "sparse_schema_version",
+        "evidence_threshold"
+      ],
+      "properties": {
+        "provider": {"$ref": "#/$defs/opaque"},
+        "model_id": {"$ref": "#/$defs/opaque"},
+        "revision": {"$ref": "#/$defs/immutableRevision"},
+        "dense_dimension": {"type": "integer", "minimum": 1},
+        "tokenizer_revision": {"$ref": "#/$defs/immutableRevision"},
+        "document_normalization_schema_id": {"const": "normalized-document-v1"},
+        "chunk_schema_id": {"$ref": "#/$defs/opaque"},
+        "sparse_encoder": {"$ref": "#/$defs/opaque"},
+        "sparse_schema_version": {"type": "integer", "minimum": 1},
+        "evidence_threshold": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "vectorConfiguration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "index_schema_version"],
+      "properties": {
+        "provider": {"enum": ["qdrant-client-local", "qdrant-edge-py"]},
+        "index_schema_version": {"type": "integer", "minimum": 1}
+      }
+    },
+    "asrSelected": {
+      "properties": {
+        "stage": {"const": "asr"},
+        "status": {"const": "selected"},
+        "winner": {"$ref": "#/$defs/opaque"},
+        "reasons": {"$ref": "#/$defs/emptyReasons"},
+        "selected_configuration": {"$ref": "#/$defs/asrConfiguration"}
+      }
+    },
+    "asrBlocked": {
+      "properties": {
+        "stage": {"const": "asr"},
+        "status": {"const": "blocked_local_asr"},
+        "winner": {"type": "null"},
+        "reasons": {"$ref": "#/$defs/blockedReasons"},
+        "selected_configuration": {"$ref": "#/$defs/emptyConfiguration"}
+      }
+    },
+    "retrievalSelected": {
+      "properties": {
+        "stage": {"const": "retrieval"},
+        "status": {"const": "selected"},
+        "winner": {"$ref": "#/$defs/opaque"},
+        "reasons": {"$ref": "#/$defs/emptyReasons"},
+        "selected_configuration": {"$ref": "#/$defs/retrievalConfiguration"}
+      }
+    },
+    "retrievalBlocked": {
+      "properties": {
+        "stage": {"const": "retrieval"},
+        "status": {"const": "blocked_retrieval"},
+        "winner": {"type": "null"},
+        "reasons": {"$ref": "#/$defs/blockedReasons"},
+        "selected_configuration": {"$ref": "#/$defs/emptyConfiguration"}
+      }
+    },
+    "vectorSelected": {
+      "properties": {
+        "stage": {"const": "vector-store"},
+        "status": {"const": "selected"},
+        "winner": {"$ref": "#/$defs/opaque"},
+        "reasons": {"$ref": "#/$defs/emptyReasons"},
+        "selected_configuration": {"$ref": "#/$defs/vectorConfiguration"}
+      }
+    },
+    "vectorBlocked": {
+      "properties": {
+        "stage": {"const": "vector-store"},
+        "status": {"const": "blocked_vector_store"},
+        "winner": {"type": "null"},
+        "reasons": {"$ref": "#/$defs/blockedReasons"},
+        "selected_configuration": {"$ref": "#/$defs/emptyConfiguration"}
+      }
     }
-  ]
+  }
 }

@@ -26,8 +26,8 @@
         "revision": {"type": "string", "minLength": 1},
         "runtime_variant": {"type": "string", "minLength": 1},
         "first_usable_partial_p95_ms": {"type": "number", "minimum": 0},
-        "endpoint_silence_ms": {"type": "number", "minimum": 0},
-        "minimum_speech_ms": {"type": "number", "minimum": 0},
+        "endpoint_silence_ms": {"type": "integer", "minimum": 0},
+        "minimum_speech_ms": {"type": "integer", "minimum": 0},
         "confidence_threshold": {"type": "number", "minimum": 0, "maximum": 1},
         "reset_policy": {"type": "string", "minLength": 1}
       }

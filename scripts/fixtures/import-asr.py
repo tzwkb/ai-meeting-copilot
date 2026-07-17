@@ -10,6 +10,8 @@ import wave
 from pathlib import Path
 from typing import Any
 
+from copilot_service.bench.fixtures import validate_consent_record
+
 
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -123,7 +125,17 @@ def import_asr(intake: Path, output: Path) -> None:
                 raise ValueError("invalid scenario bucket")
             audio_source = _safe_intake_path(intake, row["audio_path"])
             transcript_source = _safe_intake_path(intake, row["transcript_path"])
-            evidence_source = _safe_intake_path(intake, row["consent_evidence_path"])
+            consent_record_relative = row["consent_evidence_path"]
+            _safe_intake_path(intake, consent_record_relative)
+            consent_record = validate_consent_record(
+                intake,
+                consent_record_relative,
+                expected_id=consent_record_id,
+                expected_basis=row["rights_basis"],
+            )
+            evidence_source = _safe_intake_path(
+                intake, consent_record["retained_evidence_path"]
+            )
             audio_destination = staging / "audio" / f"{sample_id}.wav"
             transcript_destination = staging / "transcripts" / f"{sample_id}.txt"
             evidence_destination = staging / "consent" / f"{consent_record_id}.json"
@@ -131,7 +143,12 @@ def import_asr(intake: Path, output: Path) -> None:
             transcript_destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(transcript_source, transcript_destination)
             evidence_destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(evidence_source, evidence_destination)
+            shutil.copyfile(
+                _safe_intake_path(intake, consent_record_relative), evidence_destination
+            )
+            retained_destination = staging / consent_record["retained_evidence_path"]
+            retained_destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(evidence_source, retained_destination)
             imported.append(
                 {
                     "sample_id": sample_id,

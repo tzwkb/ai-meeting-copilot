@@ -31,6 +31,16 @@ def _selected_artifact(stage: str) -> dict[str, object]:
                 },
             }
         ],
+        "selected_members": [
+            {
+                "path": f"{stage}/member.bin",
+                "size": 42,
+                "sha256": "4" * 64,
+                "provenance_type": "model_data",
+                "artifact_id": f"{stage}-artifact",
+                "distribution_zip_sha256": "3" * 64,
+            }
+        ],
     }
 
 
@@ -88,7 +98,18 @@ def build_promoted_decisions(root: Path) -> tuple[Path, Path]:
             "quality_metrics": {"score": 100.0},
             "resource_metrics": {"rss_mb": 100.0},
             "failing_sample_ids": [],
-            "candidates": [stage],
+            "evaluated_sample_ids": [f"{stage}-sample"],
+            "candidates": [
+                {
+                    "name": _configuration(stage)["provider"],
+                    "timings": {
+                        "query_ms": {"p50": 1.0, "p95": 2.0, "p99": 3.0}
+                    },
+                    "quality_metrics": {"score": 100.0},
+                    "resource_metrics": {"rss_mb": 100.0},
+                    "failing_sample_ids": [],
+                }
+            ],
         }
         gate = {
             "protocol_version": 1,
@@ -132,6 +153,7 @@ def test_decision_and_runtime_profile_schemas_are_closed(tmp_path: Path) -> None
     assert runtime["additionalProperties"] is False
     assert runtime["properties"]["asr"]["additionalProperties"] is False
     assert runtime["properties"]["embedding"]["additionalProperties"] is False
+    assert len(decision["oneOf"]) == 6
 
 
 @pytest.mark.parametrize(
@@ -195,6 +217,32 @@ def test_rejects_cross_file_baseline_identity_mismatch(tmp_path: Path, mutation:
         metrics_path.write_text(json.dumps(metrics))
     with pytest.raises(ProfileFinalizationError):
         finalize_profile(decisions, tmp_path / "config/runtime-profile.json")
+
+
+def test_boolean_index_schema_version_preserves_previous_profile(tmp_path: Path) -> None:
+    decisions, baselines = build_promoted_decisions(tmp_path)
+    output = tmp_path / "config/runtime-profile.json"
+    output.write_text("previous\n")
+    decision_path = decisions / "vector-store.json"
+    decision = json.loads(decision_path.read_text())
+    baseline = baselines / decision["baseline_id"]
+    gate_path = baseline / "gate.json"
+    gate = json.loads(gate_path.read_text())
+    gate["selected_configuration"]["index_schema_version"] = True
+    gate_path.write_text(json.dumps(gate, sort_keys=True, indent=2) + "\n")
+    environment = json.loads((baseline / "environment.json").read_text())
+    digest = compute_baseline_sha256(baseline, environment["fixture_manifest_sha256"])
+    renamed = baselines / digest[:12]
+    baseline.rename(renamed)
+    decision["baseline_id"] = digest[:12]
+    decision["baseline_sha256"] = digest
+    decision["selected_configuration"]["index_schema_version"] = True
+    decision_path.write_text(json.dumps(decision))
+
+    with pytest.raises(ProfileFinalizationError, match="schema|index"):
+        finalize_profile(decisions, output)
+    assert output.read_text() == "previous\n"
+    assert not list(output.parent.glob(".runtime-profile.json.*"))
 
 
 async def test_fake_clock_wakes_only_reached_deadlines_without_wall_sleep() -> None:
