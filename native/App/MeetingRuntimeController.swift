@@ -1,0 +1,1301 @@
+import AppKit
+import CopilotAudio
+import CopilotCore
+import CopilotFeature
+import CopilotIPC
+import CopilotPlatform
+import CopilotSupervisor
+import CopilotUI
+import Foundation
+import Observation
+
+private let credentialService = "com.tzwkb.meetingcopilot"
+
+private final class KeychainCredentialProvider: @unchecked Sendable {
+    private let store: CredentialStore
+    private let reference: CredentialReference
+
+    init(store: CredentialStore, reference: CredentialReference) {
+        self.store = store
+        self.reference = reference
+    }
+
+    func load() throws -> ProviderCredential? {
+        guard let secret = try store.load(reference), !secret.isEmpty else { return nil }
+        return ProviderCredential(providerID: reference.account, secret: secret)
+    }
+}
+
+private actor RecoveryRelay {
+    typealias Handler = @Sendable (IPCRecoveryReason) async -> Void
+    private var handler: Handler?
+
+    func install(_ handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    func callAsFunction(_ reason: IPCRecoveryReason) async {
+        await handler?(reason)
+    }
+}
+
+private actor MeetingServiceBridge: MeetingSessionServicing {
+    private let eventSink: IPCEventSink
+    private var client: WebSocketIPCClient?
+    private var sessionID: UUID?
+    private var recoverable: [CopilotFeature.RecoverableMeeting] = []
+    private var recoverableRevision: UInt64 = 0
+    private var checkpointRestoredEventSerial: UInt64 = 0
+    private var completedLifecycleOperationIDs: [String] = []
+
+    init(eventSink: @escaping IPCEventSink) {
+        self.eventSink = eventSink
+    }
+
+    func attach(_ client: WebSocketIPCClient) {
+        self.client = client
+    }
+
+    func receive(_ event: ServerEvent) async {
+        switch event {
+        case let .recoverableMeetings(value):
+            recoverable = value.meetings.map {
+                CopilotFeature.RecoverableMeeting(
+                    id: $0.meetingID,
+                    title: $0.title,
+                    ledgerGeneration: $0.ledgerGeneration
+                )
+            }
+            recoverableRevision &+= 1
+        case let .checkpoint(value):
+            if let operationID = value.operationID {
+                recordLifecycleCompletion(operationID)
+            }
+        case .checkpointRestored:
+            checkpointRestoredEventSerial &+= 1
+        default:
+            break
+        }
+        await eventSink(event)
+    }
+
+    func activeSessionID() -> UUID? {
+        sessionID
+    }
+
+    func startSession(title: String, language: AnswerLanguage) async throws {
+        let client = try requireClient()
+        let id = UUID()
+        sessionID = id
+        await client.activateSession(id)
+        do {
+            try await client.send(.startSession(
+                sessionID: id,
+                meetingTitle: title,
+                language: language.rawValue
+            ))
+        } catch {
+            sessionID = nil
+            throw error
+        }
+    }
+
+    func abortSession() async {
+        guard let sessionID, let client else { return }
+        let operationID = Self.operationID(prefix: "abort")
+        do {
+            try await client.send(try .endSession(
+                sessionID: sessionID,
+                operationID: operationID
+            ))
+            try? await waitForLifecycleCheckpoint(operationID: operationID)
+        } catch {}
+        self.sessionID = nil
+        await client.setCurrentRequestID(nil)
+    }
+
+    func pauseInputAndCheckpoint() async throws {
+        let client = try requireClient()
+        let id = try requireSessionID()
+        let operationID = Self.operationID(prefix: "pause")
+        guard try await client.togglePause(
+            sessionID: id,
+            operationID: operationID
+        ) else {
+            throw MeetingSessionError.service("pause_state_mismatch")
+        }
+        try await waitForLifecycleCheckpoint(operationID: operationID)
+    }
+
+    func resumeInput() async throws {
+        let client = try requireClient()
+        let paused = try await client.togglePause(
+            sessionID: requireSessionID(),
+            operationID: Self.operationID(prefix: "resume")
+        )
+        guard !paused else {
+            throw MeetingSessionError.service("resume_state_mismatch")
+        }
+    }
+
+    func finishSession() async throws {
+        let client = try requireClient()
+        let id = try requireSessionID()
+        let operationID = Self.operationID(prefix: "end")
+        try await client.send(try .endSession(
+            sessionID: id,
+            operationID: operationID
+        ))
+        try await waitForLifecycleCheckpoint(operationID: operationID)
+        sessionID = nil
+        await client.setCurrentRequestID(nil)
+    }
+
+    func forceGenerate() async throws {
+        let client = try requireClient()
+        let requestID = "forced-\(UUID().uuidString.lowercased())"
+        await client.setCurrentRequestID(requestID)
+        do {
+            try await client.send(.forceGenerate(
+                sessionID: try requireSessionID(),
+                requestID: requestID
+            ))
+        } catch {
+            await client.setCurrentRequestID(nil)
+            throw error
+        }
+    }
+
+    func regenerate(language: AnswerLanguage) async throws {
+        let client = try requireClient()
+        try await client.send(.setLanguage(
+            sessionID: try requireSessionID(),
+            language: language.rawValue
+        ))
+    }
+
+    func listRecoverableMeetings() async throws -> [CopilotFeature.RecoverableMeeting] {
+        let client = try requireClient()
+        let revision = recoverableRevision
+        try await client.send(.listRecoverableMeetings())
+        for _ in 0..<100 {
+            if recoverableRevision > revision { return recoverable }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw MeetingSessionError.service("recovery_list_timeout")
+    }
+
+    func resumeRecoveredMeeting(id: String) async throws {
+        let client = try requireClient()
+        let serial = checkpointRestoredEventSerial
+        try await client.send(try .resumeRecoveredMeeting(meetingID: id))
+        try await waitForCheckpointRestored(after: serial)
+    }
+
+    func archiveRecoveredMeeting(id: String) async throws {
+        let client = try requireClient()
+        let revision = recoverableRevision
+        try await client.send(try .archiveRecoveredMeeting(meetingID: id))
+        for _ in 0..<100 {
+            if recoverableRevision > revision { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw MeetingSessionError.service("recovery_archive_timeout")
+    }
+
+    func currentCheckpointRestoredEventSerial() -> UInt64 {
+        checkpointRestoredEventSerial
+    }
+
+    func waitForCheckpointRestored(after serial: UInt64) async throws {
+        for _ in 0..<75 {
+            if checkpointRestoredEventSerial > serial { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw MeetingSessionError.checkpointDeadlineExceeded
+    }
+
+    func waitForLifecycleCheckpoint(operationID: String) async throws {
+        for _ in 0..<75 {
+            if let index = completedLifecycleOperationIDs.firstIndex(of: operationID) {
+                completedLifecycleOperationIDs.remove(at: index)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw MeetingSessionError.checkpointDeadlineExceeded
+    }
+
+    private func recordLifecycleCompletion(_ operationID: String) {
+        guard !completedLifecycleOperationIDs.contains(operationID) else { return }
+        completedLifecycleOperationIDs.append(operationID)
+        if completedLifecycleOperationIDs.count > 64 {
+            completedLifecycleOperationIDs.removeFirst(
+                completedLifecycleOperationIDs.count - 64
+            )
+        }
+    }
+
+    private static func operationID(prefix: String) -> String {
+        "\(prefix)-\(UUID().uuidString.lowercased())"
+    }
+
+    private func requireClient() throws -> WebSocketIPCClient {
+        guard let client else { throw MeetingSessionError.service("service_not_connected") }
+        return client
+    }
+
+    private func requireSessionID() throws -> UUID {
+        guard let sessionID else { throw MeetingSessionError.service("session_not_active") }
+        return sessionID
+    }
+}
+
+@MainActor
+private final class MeetingCaptureAdapter: MeetingCaptureControlling {
+    private let coordinator: AudioCaptureCoordinator
+    private let replayBuffer: AudioReplayBuffer
+    private let applicationValidator: SelectedApplicationValidator
+
+    init(
+        coordinator: AudioCaptureCoordinator,
+        replayBuffer: AudioReplayBuffer,
+        applicationLookup: any RunningApplicationLookingUp
+    ) {
+        self.coordinator = coordinator
+        self.replayBuffer = replayBuffer
+        applicationValidator = SelectedApplicationValidator(lookup: applicationLookup)
+    }
+
+    func start(scope: CopilotFeature.CaptureScope) async throws {
+        try await coordinator.start(scope: try map(scope))
+    }
+
+    func pause() async {
+        await coordinator.pause()
+    }
+
+    func resume(scope: CopilotFeature.CaptureScope) async throws {
+        try await coordinator.resume(scope: try map(scope))
+    }
+
+    func stop() async {
+        await coordinator.stop()
+    }
+
+    func clearReplay() async {
+        await replayBuffer.clear()
+    }
+
+    private func map(_ scope: CopilotFeature.CaptureScope) throws -> CopilotAudio.CaptureScope {
+        switch scope {
+        case .allSystemAudio:
+            return .allSystem(excluding: [ProcessInfo.processInfo.processIdentifier])
+        case let .selectedApplication(application):
+            do {
+                try applicationValidator.validate(application)
+            } catch SelectedApplicationValidationError.processNotFound {
+                throw MeetingSessionError.capture("capture_process_not_found")
+            } catch SelectedApplicationValidationError.bundleIdentifierMismatch {
+                throw MeetingSessionError.capture("capture_process_identity_changed")
+            }
+            return .processes([application.pid])
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class MeetingRuntimeController {
+    private enum DefaultsKey {
+        static let knowledgeBookmark = "runtime.knowledgeBookmark"
+        static let outputBookmark = "runtime.outputBookmark"
+        static let providerID = "runtime.providerID"
+        static let baseURL = "runtime.baseURL"
+        static let modelID = "runtime.modelID"
+        static let contextWindow = "runtime.contextWindow"
+        static let adaptiveQuality = "runtime.adaptiveQuality"
+    }
+
+    let overlayModel: SuggestionOverlayModel
+    var meetingTitle = ""
+    var apiKeyDraft = ""
+    var providerID: String
+    var baseURL: String
+    var modelID: String
+    var contextWindowTokens: Int
+    var adaptiveQualityEnabled: Bool
+    private(set) var knowledgeRootPath: String?
+    private(set) var outputRootPath: String?
+    private(set) var statusCode: String?
+    private(set) var credentialConfigured = false
+    private(set) var sessionController: MeetingSessionController?
+    private(set) var applicationCandidates: [SelectedApplication] = []
+    private(set) var isApplicationPickerPresented = false
+
+    private let defaults: UserDefaults
+    private let credentialStore: CredentialStore
+    private let rootController: KnowledgeRootIdentityController
+    private let applicationCatalog: any RunningApplicationCataloging
+    private let applicationLookup: any RunningApplicationLookingUp
+    private var knowledgeSelection: KnowledgeRootSelection?
+    private var outputURL: URL?
+    private var securityScopedURLs: [URL] = []
+    private var supervisor: CopilotServiceSupervisor?
+    private var bridge: MeetingServiceBridge?
+    private var client: WebSocketIPCClient?
+    private var replayBuffer: AudioReplayBuffer?
+    private var configureCommand: ClientCommand?
+    private var heartbeatTask: Task<Void, Never>?
+    private var supervisorStateTask: Task<Void, Never>?
+    private var sessionActionTask: Task<Void, Never>?
+    private var runtimeTeardownTask: Task<Void, Never>?
+    private var serviceRecoveryInProgress = false
+    private var recoveredMeetingAwaitingAttach = false
+    private var captureEndBySequence: [UInt64: UInt64] = [:]
+    private var transcriptByIdentity: [String: TranscriptSnippet] = [:]
+    private var externalByRequest: [String: [ExternalKnowledgeSnippet]] = [:]
+    private var lastRuntimeErrorCode: String?
+
+    init(
+        overlayModel: SuggestionOverlayModel,
+        defaults: UserDefaults = .standard,
+        credentialStore: CredentialStore = CredentialStore(),
+        applicationCatalog: any RunningApplicationCataloging = RunningApplicationCatalog(),
+        applicationLookup: any RunningApplicationLookingUp = RunningApplicationLookup()
+    ) {
+        self.overlayModel = overlayModel
+        self.defaults = defaults
+        self.credentialStore = credentialStore
+        self.applicationCatalog = applicationCatalog
+        self.applicationLookup = applicationLookup
+        providerID = defaults.string(forKey: DefaultsKey.providerID) ?? "deepseek"
+        baseURL = defaults.string(forKey: DefaultsKey.baseURL) ?? "https://api.deepseek.com"
+        modelID = defaults.string(forKey: DefaultsKey.modelID) ?? "deepseek-v4-flash"
+        let savedWindow = defaults.integer(forKey: DefaultsKey.contextWindow)
+        contextWindowTokens = savedWindow >= 2_048 ? savedWindow : 65_536
+        adaptiveQualityEnabled = defaults.object(forKey: DefaultsKey.adaptiveQuality) as? Bool ?? true
+
+        let support = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        let applicationSupport = support.appendingPathComponent(
+            "AI Meeting Copilot",
+            isDirectory: true
+        )
+        rootController = KnowledgeRootIdentityController(
+            store: FileKnowledgeRootIdentityStore(
+                fileURL: applicationSupport.appendingPathComponent("knowledge-roots.json")
+            )
+        )
+        restoreSelections()
+        refreshCredentialState()
+        refreshApplicationCandidates()
+        installOverlayActions()
+    }
+
+    var lifecycleLabel: String {
+        guard let state = sessionController?.state else { return "Not started" }
+        switch state {
+        case .idle: return "Ready"
+        case .starting: return "Starting"
+        case .active: return "Listening"
+        case .paused: return "Paused"
+        case .ending: return "Ending"
+        case let .storageError(code), let .requiresAttention(code): return code
+        }
+    }
+
+    var recoverableMeetings: [CopilotFeature.RecoverableMeeting] {
+        sessionController?.recoverableMeetings ?? []
+    }
+
+    var recoveredMeetingNeedsAttach: Bool {
+        recoveredMeetingAwaitingAttach
+    }
+
+    var canStartMeeting: Bool {
+        guard sessionActionTask == nil, !serviceRecoveryInProgress else { return false }
+        guard sessionController == nil || sessionController?.state == .idle else { return false }
+        return recoverableMeetings.isEmpty || recoveredMeetingAwaitingAttach
+    }
+
+    var canPauseOrResumeMeeting: Bool {
+        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+              let state = sessionController?.state else { return false }
+        return state == .active || state == .paused
+    }
+
+    var canEndMeeting: Bool {
+        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+              let state = sessionController?.state else { return false }
+        if case .storageError = state { return true }
+        return state == .active || state == .paused
+    }
+
+    var canForceGenerate: Bool {
+        sessionActionTask == nil && !serviceRecoveryInProgress && sessionController?.state == .active
+    }
+
+    var isConfigurationLocked: Bool {
+        sessionActionTask != nil || serviceRecoveryInProgress
+            || hasUnfinishedMeeting || recoveredMeetingAwaitingAttach
+    }
+
+    var isSelectedApplicationCapture: Bool {
+        if case .selectedApplication = overlayModel.captureScope { return true }
+        return false
+    }
+
+    func selectAllSystemAudio() {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        overlayModel.captureScope = .allSystemAudio
+        isApplicationPickerPresented = false
+    }
+
+    func showApplicationPicker() {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        isApplicationPickerPresented = true
+        refreshApplicationCandidates()
+    }
+
+    func selectApplication(_ application: SelectedApplication) {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        overlayModel.captureScope = .selectedApplication(application)
+        isApplicationPickerPresented = true
+    }
+
+    func refreshApplicationCandidates() {
+        guard !isConfigurationLocked else { return }
+        applicationCandidates = applicationCatalog.candidates()
+    }
+
+    func selectKnowledgeRoot() {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        guard let url = chooseDirectory(title: "Select Markdown knowledge root") else { return }
+        do {
+            let selection = try rootController.select(url)
+            stopAccessing(knowledgeSelection?.canonicalURL)
+            beginAccessing(selection.canonicalURL)
+            knowledgeSelection = selection
+            knowledgeRootPath = selection.canonicalURL.path
+            defaults.set(selection.bookmarkData, forKey: DefaultsKey.knowledgeBookmark)
+            statusCode = selection.warningCode
+            invalidateRuntime()
+        } catch {
+            statusCode = "knowledge_root_invalid"
+        }
+    }
+
+    func selectOutputRoot() {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        guard let url = chooseDirectory(title: "Select meeting output root") else { return }
+        do {
+            let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+            let bookmark = try canonical.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            let previous = outputURL
+            beginAccessing(canonical)
+            outputURL = canonical
+            outputRootPath = canonical.path
+            defaults.set(bookmark, forKey: DefaultsKey.outputBookmark)
+            stopAccessing(previous)
+            statusCode = nil
+            invalidateRuntime()
+        } catch {
+            statusCode = "meeting_output_root_invalid"
+        }
+    }
+
+    func saveProviderConfiguration() {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        let trimmedProvider = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedProvider.range(
+                of: "^[A-Za-z0-9._-]{1,64}$",
+                options: .regularExpression
+              ) != nil,
+              !trimmedModel.isEmpty, trimmedModel.utf8.count <= 256,
+              baseURL.utf8.count <= 2_048,
+              let endpoint = URL(string: baseURL), endpoint.scheme == "https",
+              endpoint.host != nil, endpoint.user == nil, endpoint.password == nil,
+              endpoint.query == nil, endpoint.fragment == nil,
+              contextWindowTokens >= 2_048,
+              apiKeyDraft.utf8.count <= 12 * 1_024 else {
+            statusCode = "llm_configuration_invalid"
+            return
+        }
+        providerID = trimmedProvider
+        modelID = trimmedModel
+        baseURL = endpoint.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !apiKeyDraft.isEmpty {
+            var secret = Data(apiKeyDraft.utf8)
+            defer {
+                secret.resetBytes(in: 0..<secret.count)
+                apiKeyDraft = ""
+            }
+            do {
+                try credentialStore.save(
+                    secret,
+                    for: CredentialReference(service: credentialService, account: providerID)
+                )
+            } catch {
+                statusCode = "credential_save_failed"
+                return
+            }
+        }
+        defaults.set(providerID, forKey: DefaultsKey.providerID)
+        defaults.set(baseURL, forKey: DefaultsKey.baseURL)
+        defaults.set(modelID, forKey: DefaultsKey.modelID)
+        defaults.set(contextWindowTokens, forKey: DefaultsKey.contextWindow)
+        defaults.set(adaptiveQualityEnabled, forKey: DefaultsKey.adaptiveQuality)
+        refreshCredentialState()
+        statusCode = nil
+        invalidateRuntime()
+    }
+
+    func startMeeting() {
+        guard canStartMeeting else {
+            if !recoverableMeetings.isEmpty, !recoveredMeetingAwaitingAttach {
+                statusCode = "recoverable_meeting_action_required"
+            }
+            return
+        }
+        overlayModel.controlStatus = .starting
+        sessionActionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.startMeetingNow()
+            self.sessionActionTask = nil
+        }
+    }
+
+    func pauseOrResume() {
+        guard canPauseOrResumeMeeting, let sessionController else { return }
+        sessionActionTask = Task { @MainActor [weak self, sessionController] in
+            guard let self else { return }
+            defer { self.sessionActionTask = nil }
+            do {
+                lastRuntimeErrorCode = nil
+                switch sessionController.state {
+                case .active:
+                    try await sessionController.pause()
+                    overlayModel.captureStatus = .paused
+                    overlayModel.controlStatus = .paused
+                case .paused:
+                    try await sessionController.resume()
+                    overlayModel.captureStatus = .listening
+                    overlayModel.controlStatus = .active
+                default:
+                    return
+                }
+                statusCode = nil
+            } catch {
+                statusCode = lastRuntimeErrorCode
+                    ?? normalized(error, fallback: "meeting_pause_failed")
+                lastRuntimeErrorCode = nil
+                if case .storageError = sessionController.state {
+                    overlayModel.captureStatus = .paused
+                    overlayModel.controlStatus = .storageError
+                }
+            }
+        }
+    }
+
+    func endMeeting() {
+        guard canEndMeeting, let sessionController else { return }
+        overlayModel.controlStatus = .ending
+        sessionActionTask = Task { @MainActor [weak self, sessionController] in
+            guard let self else { return }
+            defer { self.sessionActionTask = nil }
+            do {
+                lastRuntimeErrorCode = nil
+                try await sessionController.end()
+                overlayModel.captureStatus = .idle
+                overlayModel.controlStatus = .idle
+                recoveredMeetingAwaitingAttach = false
+                statusCode = nil
+            } catch {
+                overlayModel.captureStatus = .paused
+                overlayModel.controlStatus = .storageError
+                let code = lastRuntimeErrorCode
+                    ?? normalized(error, fallback: "meeting_finalize_failed")
+                lastRuntimeErrorCode = nil
+                statusCode = code
+                overlayModel.send(.failed(requestID: nil, code: code))
+            }
+        }
+    }
+
+    func forceGenerate() {
+        guard canForceGenerate, let sessionController else { return }
+        sessionActionTask = Task { @MainActor [weak self, sessionController] in
+            guard let self else { return }
+            defer { self.sessionActionTask = nil }
+            do {
+                try await sessionController.forceGenerate()
+            } catch {
+                statusCode = normalized(error, fallback: "force_generate_failed")
+            }
+        }
+    }
+
+    func cycleLanguage() {
+        setLanguage(sessionController?.language.next ?? overlayModel.state.language.next)
+    }
+
+    func setLanguage(_ language: AnswerLanguage) {
+        guard sessionActionTask == nil, !serviceRecoveryInProgress else { return }
+        sessionActionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sessionActionTask = nil }
+            do {
+                if let sessionController {
+                    try await sessionController.setLanguage(language)
+                }
+                overlayModel.send(.languageChanged(language))
+                statusCode = nil
+            } catch {
+                statusCode = normalized(error, fallback: "language_change_failed")
+            }
+        }
+    }
+
+    func resumeMeeting(_ id: String) {
+        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+              sessionController?.state == .idle,
+              recoverableMeetings.contains(where: { $0.id == id }) else { return }
+        sessionActionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sessionActionTask = nil }
+            do {
+                guard let sessionController else { return }
+                try await sessionController.resumeRecoveredMeeting(id: id)
+                recoveredMeetingAwaitingAttach = true
+                statusCode = "meeting_recovered_start_to_attach"
+            } catch {
+                statusCode = normalized(error, fallback: "meeting_recovery_failed")
+            }
+        }
+    }
+
+    func archiveMeeting(_ id: String) {
+        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+              sessionController?.state == .idle,
+              recoverableMeetings.contains(where: { $0.id == id }) else { return }
+        sessionActionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.sessionActionTask = nil }
+            do {
+                guard let sessionController else { return }
+                try await sessionController.archiveRecoveredMeeting(id: id)
+                statusCode = nil
+            } catch {
+                statusCode = normalized(error, fallback: "meeting_archive_failed")
+            }
+        }
+    }
+
+    func shutdown() async {
+        if let activeAction = sessionActionTask {
+            activeAction.cancel()
+            scheduleRuntimeTeardown()
+            await activeAction.value
+            sessionActionTask = nil
+        } else if let sessionController,
+                  canFinishForShutdown(sessionController.state) {
+            try? await sessionController.end()
+        }
+        await teardownRuntime()
+        stopAccessing(knowledgeSelection?.canonicalURL)
+        stopAccessing(outputURL)
+    }
+
+    private func startMeetingNow() async {
+        do {
+            guard providerSettingsAreSaved else {
+                overlayModel.controlStatus = .idle
+                statusCode = "save_provider_settings_required"
+                overlayModel.send(.failed(
+                    requestID: nil,
+                    code: "save_provider_settings_required"
+                ))
+                return
+            }
+            try await prepareRuntimeIfNeeded()
+            guard let sessionController else {
+                throw MeetingSessionError.service("runtime_not_ready")
+            }
+            guard recoverableMeetings.isEmpty || recoveredMeetingAwaitingAttach else {
+                overlayModel.controlStatus = .idle
+                statusCode = "recoverable_meeting_action_required"
+                overlayModel.send(.failed(
+                    requestID: nil,
+                    code: "recoverable_meeting_action_required"
+                ))
+                return
+            }
+            overlayModel.send(.cleared)
+            captureEndBySequence.removeAll(keepingCapacity: true)
+            transcriptByIdentity.removeAll(keepingCapacity: true)
+            externalByRequest.removeAll(keepingCapacity: true)
+            let title = String(
+                meetingTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)
+            )
+            lastRuntimeErrorCode = nil
+            try await sessionController.start(
+                title: title.isEmpty ? Self.timestampTitle() : title
+            )
+            overlayModel.captureStatus = .listening
+            overlayModel.controlStatus = .active
+            recoveredMeetingAwaitingAttach = false
+            statusCode = nil
+        } catch {
+            let code = lastRuntimeErrorCode
+                ?? normalized(error, fallback: "meeting_start_failed")
+            lastRuntimeErrorCode = nil
+            await teardownRuntime()
+            overlayModel.captureStatus = .idle
+            overlayModel.controlStatus = .error
+            overlayModel.send(.failed(requestID: nil, code: code))
+            statusCode = code
+        }
+    }
+
+    private func prepareRuntimeIfNeeded() async throws {
+        if let runtimeTeardownTask {
+            await runtimeTeardownTask.value
+            self.runtimeTeardownTask = nil
+        }
+        if sessionController != nil { return }
+        guard let knowledgeSelection, let outputURL else {
+            throw MeetingSessionError.service("knowledge_and_output_roots_required")
+        }
+        refreshCredentialState()
+        guard credentialConfigured else {
+            throw MeetingSessionError.service("llm_credential_required")
+        }
+
+        let support = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        let modelRoot = support
+            .appendingPathComponent("AI Meeting Copilot", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+            .standardizedFileURL
+        let llm = LLMConfiguration.v1(
+            providerID: providerID,
+            baseURL: baseURL,
+            modelID: modelID,
+            contextWindowTokens: contextWindowTokens,
+            connectTimeoutMilliseconds: 500,
+            totalTimeoutMilliseconds: 3_000,
+            credentialReferenceID: providerID
+        )
+        let configuration = try ClientCommand.configureRuntime(
+            knowledgeRoot: knowledgeSelection.canonicalURL.path,
+            knowledgeRootIdentity: knowledgeSelection.identity,
+            meetingOutputRoot: outputURL.path,
+            modelRoot: modelRoot.path,
+            llm: llm,
+            adaptiveQualityEnabled: adaptiveQualityEnabled
+        )
+        let launchSpec = try Self.serviceLaunchSpec()
+        let credentialSource = KeychainCredentialProvider(
+            store: credentialStore,
+            reference: CredentialReference(service: credentialService, account: providerID)
+        )
+        let supervisor = CopilotServiceSupervisor(
+            launchSpec: launchSpec,
+            credentialProvider: { try credentialSource.load() }
+        )
+        let recoveryRelay = RecoveryRelay()
+        let bridge = MeetingServiceBridge { [weak self] event in
+            await self?.handle(event)
+        }
+        let client = WebSocketIPCClient(
+            eventSink: { event in await bridge.receive(event) },
+            recoveryHandler: { reason in await recoveryRelay(reason) }
+        )
+        await bridge.attach(client)
+        let replay = AudioReplayBuffer()
+        let captureCoordinator = AudioCaptureCoordinator(
+            eventSink: { [weak self] event in
+                do {
+                    try await client.handleCaptureEvent(event)
+                    if case let .degraded(reason) = event {
+                        await self?.handleCaptureDegraded(reason)
+                    }
+                } catch {
+                    await self?.handleCaptureTransportFailure()
+                }
+            },
+            replayBuffer: replay
+        )
+        let capture = MeetingCaptureAdapter(
+            coordinator: captureCoordinator,
+            replayBuffer: replay,
+            applicationLookup: applicationLookup
+        )
+        let session = MeetingSessionController(
+            capture: capture,
+            service: bridge,
+            language: overlayModel.state.language,
+            captureScope: overlayModel.captureScope
+        )
+
+        self.supervisor = supervisor
+        self.bridge = bridge
+        self.client = client
+        replayBuffer = replay
+        configureCommand = configuration
+        sessionController = session
+        await recoveryRelay.install { [weak self] reason in
+            await self?.recoverService(reason)
+        }
+
+        do {
+            lastRuntimeErrorCode = nil
+            let endpoint = try await supervisor.start()
+            try await client.connect(endpoint: endpoint.url, sessionToken: endpoint.sessionToken)
+            try await client.configure(configuration)
+            await session.loadRecoverableMeetings()
+            if case let .requiresAttention(code) = session.state {
+                throw MeetingSessionError.service(code)
+            }
+            startHeartbeat(client)
+            observeSupervisor(supervisor)
+        } catch {
+            await teardownRuntime()
+            throw error
+        }
+    }
+
+    private func recoverService(_ reason: IPCRecoveryReason) async {
+        guard !serviceRecoveryInProgress else { return }
+        serviceRecoveryInProgress = true
+        defer { serviceRecoveryInProgress = false }
+        guard let supervisor, let client, let configureCommand else { return }
+        overlayModel.captureStatus = .recovering
+        overlayModel.send(.failed(requestID: nil, code: "service_recovering"))
+        lastRuntimeErrorCode = nil
+        do {
+            let endpoint = try await supervisor.recover()
+            try await client.connect(endpoint: endpoint.url, sessionToken: endpoint.sessionToken)
+            try await client.configure(configureCommand)
+            if let bridge, let sessionID = await bridge.activeSessionID() {
+                guard let checkpoint = await client.checkpoint, let replayBuffer else {
+                    if let sessionController, sessionController.state == .active {
+                        try? await sessionController.pause()
+                    }
+                    overlayModel.captureStatus = .paused
+                    overlayModel.controlStatus = .storageError
+                    throw MeetingSessionError.service("recovery_checkpoint_unavailable")
+                }
+                let retained = await replayBuffer.framesForReplay(
+                    sessionID: sessionID,
+                    after: checkpoint.lastAudioAck,
+                    completedSuggestion: checkpoint.lastSuggestion
+                )
+                let command = try ClientCommand.resumeCheckpoint(
+                    meetingID: checkpoint.meetingID,
+                    ledgerGeneration: checkpoint.ledgerGeneration,
+                    lastAudioAck: checkpoint.lastAudioAck,
+                    latestSilence: checkpoint.latestSilence,
+                    lastContextFinal: checkpoint.lastContextFinal,
+                    lastSuggestion: checkpoint.lastSuggestion
+                )
+                let serial = await bridge.currentCheckpointRestoredEventSerial()
+                try await client.resumeCheckpoint(
+                    command,
+                    sessionID: sessionID,
+                    retainedFrames: retained
+                )
+                try await bridge.waitForCheckpointRestored(after: serial)
+                if sessionController?.state == .paused {
+                    let operationID = "recovery-pause-\(UUID().uuidString.lowercased())"
+                    guard try await client.togglePause(
+                        sessionID: sessionID,
+                        operationID: operationID
+                    ) else {
+                        throw MeetingSessionError.service("recovery_pause_state_mismatch")
+                    }
+                    try await bridge.waitForLifecycleCheckpoint(
+                        operationID: operationID
+                    )
+                }
+            }
+            overlayModel.captureStatus = sessionController?.state == .paused ? .paused : .listening
+            overlayModel.send(.serviceRecovered)
+            statusCode = nil
+        } catch {
+            if let sessionController, sessionController.state == .active {
+                try? await sessionController.pause()
+            }
+            let code = lastRuntimeErrorCode ?? normalized(
+                    error,
+                    fallback: "service_recovery_failed_\(Self.recoveryCode(reason))"
+                )
+            lastRuntimeErrorCode = nil
+            if let state = sessionController?.state, case .storageError = state {
+                overlayModel.captureStatus = .paused
+                overlayModel.controlStatus = .storageError
+            } else {
+                overlayModel.captureStatus = .recovering
+            }
+            overlayModel.send(.failed(requestID: nil, code: code))
+            statusCode = code
+        }
+    }
+
+    private func handle(_ event: ServerEvent) {
+        switch event {
+        case let .transcriptPartial(value):
+            guard value.channel == .remote else { return }
+            overlayModel.send(.remoteSpeechStarted)
+        case let .transcriptFinal(value):
+            if value.channel == .remote {
+                overlayModel.send(.remoteSpeechStarted)
+            }
+            let label = Self.shortTime.string(from: Date())
+            let line = TranscriptSnippet(
+                id: "\(value.sessionID.uuidString):\(value.utteranceID):\(value.revision)",
+                timestampLabel: label,
+                channel: value.channel,
+                text: value.text
+            )
+            transcriptByIdentity[Self.transcriptKey(value.sessionID, value.utteranceID)] = line
+            captureEndBySequence[value.endSequence] = value.captureEndMonotonicNanos
+            overlayModel.send(.transcriptLine(line))
+            if value.channel == .remote { overlayModel.send(.transcriptFinal(value.text)) }
+        case let .retrievalStatus(value):
+            if value.status == .started {
+                overlayModel.send(.requestStarted(requestID: value.requestID))
+            }
+        case let .evidenceDetail(value):
+            let external = value.sources.map {
+                ExternalKnowledgeSnippet(
+                    id: $0.sourceID,
+                    relativePath: $0.relativePath,
+                    heading: $0.headingPath.isEmpty ? $0.title : $0.headingPath.joined(separator: " › "),
+                    text: $0.content
+                )
+            }
+            externalByRequest[value.requestID] = external
+            overlayModel.send(.evidence(
+                requestID: value.requestID,
+                external: external,
+                meeting: [],
+                indexVersion: value.indexVersion
+            ))
+        case let .suggestionDelta(value):
+            applyMeetingRefs(value)
+            overlayModel.send(.suggestionDelta(value))
+        case let .suggestionFinal(value):
+            applyMeetingRefs(value)
+            overlayModel.send(.suggestionFinal(value))
+            if let captureEnd = captureEndBySequence[value.endSequence] {
+                let now = ContinuousTime.system.nowNanoseconds()
+                if now >= captureEnd {
+                    overlayModel.send(.latency(
+                        requestID: value.requestID,
+                        milliseconds: Int((now - captureEnd) / 1_000_000)
+                    ))
+                }
+            }
+        case let .degraded(value):
+            let code = "\(value.component)_\(value.reason)"
+            overlayModel.send(.failed(requestID: nil, code: code))
+            statusCode = code
+        case let .error(value):
+            overlayModel.send(.failed(requestID: nil, code: value.code))
+            lastRuntimeErrorCode = value.code
+            statusCode = value.code
+        default:
+            break
+        }
+    }
+
+    private func applyMeetingRefs(_ event: SuggestionEvent) {
+        let meeting = event.meetingRefs.compactMap { reference -> MeetingContextSnippet? in
+            guard let transcript = transcriptByIdentity[
+                Self.transcriptKey(reference.sessionID, reference.utteranceID)
+            ] else { return nil }
+            return MeetingContextSnippet(
+                id: reference.refID,
+                timestampLabel: transcript.timestampLabel,
+                channel: reference.channel,
+                text: transcript.text
+            )
+        }
+        overlayModel.send(.evidence(
+            requestID: event.requestID,
+            external: externalByRequest[event.requestID] ?? [],
+            meeting: meeting,
+            indexVersion: overlayModel.state.indexVersion
+        ))
+    }
+
+    private func startHeartbeat(_ client: WebSocketIPCClient) {
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                await client.heartbeatTick(nowNanos: ContinuousTime.system.nowNanoseconds())
+            }
+        }
+    }
+
+    private func observeSupervisor(_ supervisor: CopilotServiceSupervisor) {
+        supervisorStateTask?.cancel()
+        supervisorStateTask = Task { @MainActor [weak self] in
+            for await state in supervisor.states() {
+                guard let self else { return }
+                switch state {
+                case .recovering, .starting:
+                    self.overlayModel.captureStatus = .recovering
+                case let .needsUserAction(code):
+                    self.statusCode = code
+                    self.overlayModel.captureStatus = .recovering
+                case .ready:
+                    break
+                case .stopped:
+                    if self.sessionController?.state == .idle {
+                        self.overlayModel.captureStatus = .idle
+                    }
+                }
+            }
+        }
+    }
+
+    private func restoreSelections() {
+        if let bookmark = defaults.data(forKey: DefaultsKey.knowledgeBookmark),
+           let selection = try? rootController.reopen(bookmarkData: bookmark) {
+            knowledgeSelection = selection
+            knowledgeRootPath = selection.canonicalURL.path
+            beginAccessing(selection.canonicalURL)
+            defaults.set(selection.bookmarkData, forKey: DefaultsKey.knowledgeBookmark)
+            statusCode = selection.warningCode
+        }
+        if let bookmark = defaults.data(forKey: DefaultsKey.outputBookmark),
+           let resolved = Self.resolveBookmark(bookmark) {
+            let url = resolved.url
+            outputURL = url
+            outputRootPath = url.path
+            beginAccessing(url)
+            if resolved.stale,
+               let refreshed = try? url.bookmarkData(
+                    options: .withSecurityScope,
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+               ) {
+                defaults.set(refreshed, forKey: DefaultsKey.outputBookmark)
+            }
+        }
+    }
+
+    private func refreshCredentialState() {
+        credentialConfigured = (try? credentialStore.load(
+            CredentialReference(service: credentialService, account: providerID)
+        ))?.isEmpty == false
+    }
+
+    private func installOverlayActions() {
+        overlayModel.configureMeetingActions(
+            start: { [weak self] in self?.startMeeting() },
+            pauseResume: { [weak self] in self?.pauseOrResume() },
+            end: { [weak self] in self?.endMeeting() },
+            forceGenerate: { [weak self] in self?.forceGenerate() },
+            setLanguage: { [weak self] language in self?.setLanguage(language) }
+        )
+    }
+
+    private func invalidateRuntime() {
+        guard !hasUnfinishedMeeting, sessionActionTask == nil else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        scheduleRuntimeTeardown()
+    }
+
+    private func teardownRuntime() async {
+        scheduleRuntimeTeardown()
+        if let runtimeTeardownTask {
+            await runtimeTeardownTask.value
+            self.runtimeTeardownTask = nil
+        }
+    }
+
+    private func scheduleRuntimeTeardown() {
+        heartbeatTask?.cancel()
+        supervisorStateTask?.cancel()
+        let client = self.client
+        let supervisor = self.supervisor
+        let previous = runtimeTeardownTask
+        runtimeTeardownTask = Task { @MainActor in
+            await previous?.value
+            await client?.close()
+            await supervisor?.stop()
+        }
+        heartbeatTask = nil
+        supervisorStateTask = nil
+        self.client = nil
+        self.supervisor = nil
+        bridge = nil
+        replayBuffer = nil
+        configureCommand = nil
+        sessionController = nil
+        recoveredMeetingAwaitingAttach = false
+        overlayModel.captureStatus = .idle
+        overlayModel.controlStatus = .idle
+    }
+
+    private var hasUnfinishedMeeting: Bool {
+        guard let state = sessionController?.state else { return false }
+        switch state {
+        case .starting, .active, .paused, .ending, .storageError:
+            return true
+        case .idle, .requiresAttention:
+            return false
+        }
+    }
+
+    private var providerSettingsAreSaved: Bool {
+        let savedProvider = defaults.string(forKey: DefaultsKey.providerID) ?? "deepseek"
+        let savedBaseURL = defaults.string(forKey: DefaultsKey.baseURL) ?? "https://api.deepseek.com"
+        let savedModel = defaults.string(forKey: DefaultsKey.modelID) ?? "deepseek-v4-flash"
+        let savedWindowValue = defaults.integer(forKey: DefaultsKey.contextWindow)
+        let savedWindow = savedWindowValue >= 2_048 ? savedWindowValue : 65_536
+        let savedAdaptive = defaults.object(forKey: DefaultsKey.adaptiveQuality) as? Bool ?? true
+        return providerID == savedProvider
+            && baseURL == savedBaseURL
+            && modelID == savedModel
+            && contextWindowTokens == savedWindow
+            && adaptiveQualityEnabled == savedAdaptive
+            && apiKeyDraft.isEmpty
+    }
+
+    private func canFinishForShutdown(_ state: MeetingLifecycleState) -> Bool {
+        if case .storageError = state { return true }
+        return state == .active || state == .paused
+    }
+
+    private func handleCaptureDegraded(_: String) {
+        statusCode = "audio_capture_degraded"
+        overlayModel.captureStatus = .recovering
+    }
+
+    private func handleCaptureTransportFailure() {
+        statusCode = "audio_transport_send_failed"
+        overlayModel.captureStatus = .recovering
+    }
+
+    private func chooseDirectory(title: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private func beginAccessing(_ url: URL) {
+        if url.startAccessingSecurityScopedResource() {
+            securityScopedURLs.append(url)
+        }
+    }
+
+    private func stopAccessing(_ url: URL?) {
+        guard let url, let index = securityScopedURLs.firstIndex(of: url) else { return }
+        securityScopedURLs.remove(at: index).stopAccessingSecurityScopedResource()
+    }
+
+    private func normalized(_ error: Error, fallback: String) -> String {
+        if let error = error as? MeetingSessionError {
+            switch error {
+            case .checkpointDeadlineExceeded: return "checkpoint_timeout"
+            case let .service(code), let .capture(code): return code
+            case .invalidTransition: return "invalid_transition"
+            }
+        }
+        return fallback
+    }
+
+    private static func resolveBookmark(_ data: Data) -> (url: URL, stale: Bool)? {
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withSecurityScope, .withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ).resolvingSymlinksInPath().standardizedFileURL else { return nil }
+        return (url, stale)
+    }
+
+    private static func serviceLaunchSpec() throws -> ServiceLaunchSpec {
+#if DEBUG
+        if let explicit = ProcessInfo.processInfo.environment["AI_MEETING_COPILOT_REPOSITORY_ROOT"] {
+            return try .source(repositoryRoot: URL(fileURLWithPath: explicit, isDirectory: true))
+        }
+        let sourceRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        if FileManager.default.fileExists(
+            atPath: sourceRoot.appendingPathComponent("python-service").path
+        ) {
+            return try .source(repositoryRoot: sourceRoot)
+        }
+#endif
+        return try .bundled()
+    }
+
+    private static func timestampTitle() -> String {
+        "Meeting \(shortTime.string(from: Date()))"
+    }
+
+    private static func recoveryCode(_ reason: IPCRecoveryReason) -> String {
+        switch reason {
+        case .transportClosed: "transport_closed"
+        case .heartbeatTimeout: "heartbeat_timeout"
+        case .protocolViolation: "protocol_violation"
+        }
+    }
+
+    private static func transcriptKey(_ sessionID: UUID, _ utteranceID: String) -> String {
+        "\(sessionID.uuidString):\(utteranceID)"
+    }
+
+    private static let shortTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+}
