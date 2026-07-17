@@ -1,0 +1,13 @@
+schema_version: 1
+protocol_version: 1
+fixture_questions: ../fixtures/private/retrieval/questions.json
+warmup_count: 5
+run_count: 3
+hard_gates:
+  recall_at_5_min_percent_per_language: 85.0
+  citation_accuracy_min_percent: 90.0
+  no_evidence_warning_percent: 100.0
+  query_embedding_p95_max_ms: 120.0
+selection:
+  bge_macro_recall_gain_min_points: 3.0
+  max_language_regression_points: 2.0

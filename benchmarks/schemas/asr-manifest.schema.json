@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.invalid/schemas/asr-manifest-v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "samples"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "samples": {
+      "type": "array",
+      "minItems": 180,
+      "maxItems": 180,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sample_id", "audio_path", "audio_sha256", "transcript_sha256", "language", "scenario", "rights_basis", "consent_record_id"],
+        "properties": {
+          "sample_id": {"type": "string", "minLength": 1},
+          "audio_path": {"type": "string", "pattern": "^(?!/)(?!.*\\.\\.).+\\.wav$"},
+          "audio_sha256": {"$ref": "#/$defs/sha256"},
+          "transcript_sha256": {"$ref": "#/$defs/sha256"},
+          "language": {"enum": ["chinese", "english", "mixed"]},
+          "scenario": {"enum": ["normal", "accent_low_volume", "term_number", "correction_overlap"]},
+          "rights_basis": {"enum": ["public_license", "employee_consent", "reconstructed_fixture"]},
+          "consent_record_id": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  },
+  "$defs": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+}

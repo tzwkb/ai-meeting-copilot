@@ -1,0 +1,13 @@
+schema_version: 1
+protocol_version: 1
+query_count: 1000
+update_cycle_count: 100
+worker_count: 8
+hard_gates:
+  query_p95_max_ms: 80.0
+  update_visibility_failures: 0
+  query_errors: 0
+  rss_max_mb: 4096.0
+selection:
+  order: [qdrant-client-local, qdrant-edge-py]
+  forbidden: [qdrant-server]

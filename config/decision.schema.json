@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.invalid/schemas/decision-v1.json",
+  "title": "Benchmark Decision V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "protocol_version",
+    "stage",
+    "status",
+    "winner",
+    "reasons",
+    "baseline_id",
+    "baseline_sha256",
+    "selected_artifact_sha256",
+    "selected_configuration"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "protocol_version": {"const": 1},
+    "stage": {"enum": ["asr", "retrieval", "vector-store"]},
+    "status": {
+      "enum": ["selected", "blocked_local_asr", "blocked_retrieval", "blocked_vector_store"]
+    },
+    "winner": {"type": ["string", "null"]},
+    "reasons": {"type": "array", "items": {"type": "string"}},
+    "baseline_id": {"type": "string", "pattern": "^[0-9a-f]{12}$"},
+    "baseline_sha256": {"$ref": "#/$defs/sha256"},
+    "selected_artifact_sha256": {"$ref": "#/$defs/sha256"},
+    "selected_configuration": {"type": "object"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "selected"}}},
+      "then": {"properties": {"winner": {"type": "string", "minLength": 1}}},
+      "else": {"properties": {"winner": {"type": "null"}}}
+    }
+  ]
+}

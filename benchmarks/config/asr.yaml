@@ -1,0 +1,16 @@
+schema_version: 1
+protocol_version: 1
+fixture_manifest: ../fixtures/private/asr/manifest.json
+warmup_count: 5
+run_count: 3
+randomize_candidate_order: true
+hard_gates:
+  cer_max_percent: 15.0
+  wer_max_percent: 18.0
+  term_recall_min_percent: 90.0
+  final_p95_max_ms: 250.0
+  early_cut_max_percent: 1.0
+  rss_slope_max_mb_min: 1.0
+selection:
+  term_recall_tolerance_points: 2.0
+  order: [first_usable_partial_p95_ms, final_p95_ms, combined_error_percent]

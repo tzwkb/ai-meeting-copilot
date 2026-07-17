@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.invalid/schemas/selected-artifact-v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "artifacts"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provenance_type", "logical_artifact_id", "source_revision", "export_recipe_sha256", "distribution_zip", "files", "license"],
+            "properties": {
+              "provenance_type": {"const": "model_data"},
+              "logical_artifact_id": {"type": "string", "minLength": 1},
+              "source_revision": {"type": "string", "minLength": 1},
+              "export_recipe_sha256": {"$ref": "#/$defs/sha256"},
+              "distribution_zip": {"$ref": "#/$defs/distribution"},
+              "files": {"$ref": "#/$defs/files"},
+              "tokenizer_revision": {"type": "string", "minLength": 1},
+              "wheel_sha256": {"type": "array", "items": {"$ref": "#/$defs/sha256"}},
+              "license": {"$ref": "#/$defs/license"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provenance_type", "logical_artifact_id", "source_revision", "export_recipe_sha256", "distribution_zip", "files", "license"],
+            "properties": {
+              "provenance_type": {"const": "runtime_code"},
+              "logical_artifact_id": {"type": "string", "minLength": 1},
+              "source_revision": {"type": "string", "minLength": 1},
+              "export_recipe_sha256": {"$ref": "#/$defs/sha256"},
+              "distribution_zip": {"$ref": "#/$defs/distribution"},
+              "files": {"$ref": "#/$defs/files"},
+              "tokenizer_revision": {"type": "string", "minLength": 1},
+              "wheel_sha256": {"type": "array", "items": {"$ref": "#/$defs/sha256"}},
+              "license": {"$ref": "#/$defs/license"}
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provenance_type", "logical_component_id", "source_revision", "source_paths", "license"],
+            "properties": {
+              "provenance_type": {"const": "bundled_project_source"},
+              "logical_component_id": {"type": "string", "minLength": 1},
+              "source_revision": {"type": "string", "minLength": 1},
+              "source_paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["path", "sha256"],
+                  "properties": {
+                    "path": {"$ref": "#/$defs/relativePath"},
+                    "sha256": {"$ref": "#/$defs/sha256"}
+                  }
+                }
+              },
+              "license": {"$ref": "#/$defs/license"}
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "relativePath": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?/)(?!.*\\\\).+$"},
+    "distribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "sha256"],
+      "properties": {"size": {"type": "integer", "minimum": 1}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "size", "sha256"],
+        "properties": {
+          "path": {"$ref": "#/$defs/relativePath"},
+          "size": {"type": "integer", "minimum": 0},
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "license": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text_sha256", "url"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "text_sha256": {"$ref": "#/$defs/sha256"},
+        "url": {"type": "string", "pattern": "^https://"}
+      }
+    }
+  }
+}

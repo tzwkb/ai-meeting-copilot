@@ -1,0 +1,150 @@
+import json
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from copilot_service.bench import profile, report, runner
+from copilot_service.bench.fixtures import fixture_gate_path
+from copilot_service.bench.report import create_report
+from tests.unit.bench.test_profile import (
+    _configuration,
+    _selected_artifact,
+    build_promoted_decisions,
+)
+
+
+def test_validate_fixtures_blocked_gate_has_fixed_discoverable_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "benchmarks/fixtures"
+    with pytest.raises(SystemExit) as raised:
+        runner.main(["validate-fixtures", "--root", str(root)])
+    assert raised.value.code == 2
+    gate = fixture_gate_path(root)
+    assert gate == root / "private/fixture-gate.json"
+    assert json.loads(gate.read_text()) == {
+        "status": "blocked_fixtures",
+        "missing_counts": {"asr_manifest": 1, "retrieval_questions": 1},
+        "manifest_sha256": {},
+    }
+    assert str(gate) in capsys.readouterr().err
+    assert not (tmp_path / "config/decisions").exists()
+    assert not (tmp_path / "config/runtime-profile.json").exists()
+
+
+def test_run_stage_lazy_registry_prints_exact_created_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    called: list[str] = []
+
+    def stub(stage: str) -> Callable[[Path, Path], Path]:
+        def run(config: Path, output_root: Path) -> Path:
+            assert config.read_text() == "runs: 1\n"
+            called.append(stage)
+            created = output_root / f"{stage}-run"
+            created.mkdir(parents=True)
+            return created
+
+        return run
+
+    monkeypatch.setattr(runner, "STAGE_REGISTRY", {stage: stub(stage) for stage in runner.STAGE_REGISTRY})
+    config = tmp_path / "benchmark.yaml"
+    config.write_text("runs: 1\n")
+    for stage in runner.STAGE_REGISTRY:
+        output = tmp_path / stage
+        assert (
+            runner.main(
+                [
+                    "run-stage",
+                    stage,
+                    "--config",
+                    str(config),
+                    "--output-root",
+                    str(output),
+                    "--print-run-dir",
+                ]
+            )
+            == 0
+        )
+        assert capsys.readouterr().out == f"{output / f'{stage}-run'}\n"
+    assert called == list(runner.STAGE_REGISTRY)
+
+
+def test_stage_unavailable_and_unknown_arguments_exit_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "benchmark.yaml"
+    config.write_text("runs: 1\n")
+    monkeypatch.setitem(runner.STAGE_REGISTRY, "asr", "not_installed.module:run")
+    with pytest.raises(SystemExit) as unavailable:
+        runner.main(
+            ["run-stage", "asr", "--config", str(config), "--output-root", str(tmp_path)]
+        )
+    assert unavailable.value.code == 2
+    assert "stage_unavailable" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as unknown:
+        runner.main(["run-stage", "unknown"])
+    assert unknown.value.code == 2
+
+
+def test_report_promote_cli_shape(tmp_path: Path) -> None:
+    stage = "asr"
+    fixture_hash = "9" * 64
+    environment = {
+        "protocol_version": 1,
+        "stage": stage,
+        "started_at_utc": "2026-07-17T00:00:09Z",
+        "os": "macOS",
+        "os_build": "23C71",
+        "chip": "arm64",
+        "model_revisions": {stage: "asr-full-revision"},
+        "fixture_manifest_sha256": fixture_hash,
+        "warmup_count": 1,
+        "run_count": 1,
+    }
+    metrics = {
+        "protocol_version": 1,
+        "stage": stage,
+        "timings": {"partial": {"p50": 1.0, "p95": 2.0, "p99": 3.0}},
+        "quality_metrics": {"score": 100.0},
+        "resource_metrics": {"rss_mb": 10.0},
+        "failing_sample_ids": [],
+        "candidates": [stage],
+    }
+    gate = {
+        "protocol_version": 1,
+        "stage": stage,
+        "status": "selected",
+        "winner": "whisper-cpp",
+        "reasons": [],
+        "fixture_manifest_sha256": fixture_hash,
+        "selected_configuration": _configuration(stage),
+    }
+    run = create_report(
+        tmp_path / "benchmarks/reports",
+        datetime(2026, 7, 17, 0, 0, 9, tzinfo=UTC),
+        environment,
+        metrics,
+        gate,
+        _selected_artifact(stage),
+    )
+    decision = tmp_path / "config/decisions/asr.json"
+    assert report.main(["promote", str(run), "--decision-out", str(decision)]) == 0
+    assert decision.is_file()
+    with pytest.raises(SystemExit):
+        report.main(["promote-latest"])
+
+
+def test_profile_finalize_cli_shape_and_strict_arguments(tmp_path: Path) -> None:
+    decisions, _ = build_promoted_decisions(tmp_path)
+    output = tmp_path / "config/runtime-profile.json"
+    assert (
+        profile.main(["finalize", "--decisions", str(decisions), "--output", str(output)]) == 0
+    )
+    assert output.is_file()
+    with pytest.raises(SystemExit):
+        profile.main(["finalize", "--decisions", str(decisions), "--output", str(output), "extra"])
