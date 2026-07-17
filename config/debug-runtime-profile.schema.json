@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.invalid/schemas/debug-runtime-profile-v1.json",
+  "title": "Provisional Debug Source Runtime Profile V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "validation_status", "usage_scope", "profile", "artifacts"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "validation_status": {"const": "provisional_unvalidated"},
+    "usage_scope": {"const": "debug_source_only"},
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "protocol_version", "asr", "embedding", "vector_store"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "protocol_version": {"const": 1},
+        "asr": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "model_id", "revision", "runtime_variant", "first_usable_partial_p95_ms", "endpoint_silence_ms", "minimum_speech_ms", "confidence_threshold", "reset_policy"],
+          "properties": {
+            "provider": {"const": "sherpa-onnx"},
+            "model_id": {"type": "string", "minLength": 1},
+            "revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+            "runtime_variant": {"const": "int8"},
+            "first_usable_partial_p95_ms": {"type": "null"},
+            "endpoint_silence_ms": {"enum": [200, 275, 350]},
+            "minimum_speech_ms": {"type": "integer", "minimum": 180, "maximum": 250},
+            "confidence_threshold": {"type": "number", "minimum": 0, "maximum": 1},
+            "reset_policy": {"type": "string", "minLength": 1}
+          }
+        },
+        "embedding": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "model_id", "revision", "dense_dimension", "tokenizer_revision", "document_normalization_schema_id", "chunk_schema_id", "sparse_encoder", "sparse_schema_version", "evidence_threshold"],
+          "properties": {
+            "provider": {"const": "e5-onnx"},
+            "model_id": {"const": "intfloat/multilingual-e5-small"},
+            "revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+            "dense_dimension": {"const": 384},
+            "tokenizer_revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+            "document_normalization_schema_id": {"const": "normalized-document-v1"},
+            "chunk_schema_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "sparse_encoder": {"const": "bm25"},
+            "sparse_schema_version": {"const": 1},
+            "evidence_threshold": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        },
+        "vector_store": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider", "index_schema_version"],
+          "properties": {
+            "provider": {"const": "qdrant-client-local"},
+            "index_schema_version": {"const": 1}
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["asr_model_manifest", "asr_runtime_manifest", "embedding_model_manifest"],
+      "properties": {
+        "asr_model_manifest": {"$ref": "#/$defs/manifestReference"},
+        "asr_runtime_manifest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "sha256", "source_revision", "wheel_sha256"],
+          "properties": {
+            "path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\).+$"},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
+            "wheel_sha256": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+            }
+          }
+        },
+        "embedding_model_manifest": {"$ref": "#/$defs/manifestReference"}
+      }
+    }
+  },
+  "$defs": {
+    "manifestReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\).+$"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    }
+  }
+}

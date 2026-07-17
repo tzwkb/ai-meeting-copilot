@@ -21,6 +21,10 @@ NonNegativeInt = Annotated[int, Field(ge=0)]
 PositiveInt = Annotated[int, Field(gt=0)]
 KnowledgeSourceID = Literal["S1", "S2", "S3", "S4", "S5"]
 MeetingRefID = Literal["M1", "M2", "M3", "M4"]
+OperationID = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]*$"),
+]
 
 
 def _validate_absolute_canonical_path(value: str) -> str:
@@ -130,8 +134,8 @@ class HelloCommand(StrictModel):
 class KnowledgeRootIdentity(StrictModel):
     schema_version: Literal[1]
     root_uuid: UUID
-    volume_uuid: UUID
-    identity_kind: Literal["document_identifier", "canonical_path"]
+    volume_uuid: UUID | None
+    identity_kind: Literal["document_identifier", "launch_fallback"]
     identity_proof_sha256: str
     canonical_path_sha256: str
 
@@ -141,6 +145,14 @@ class KnowledgeRootIdentity(StrictModel):
         if not re.fullmatch(r"[0-9a-f]{64}", value):
             raise ValueError("hash must be 64 lowercase hexadecimal characters")
         return value
+
+    @model_validator(mode="after")
+    def validate_identity_kind(self) -> "KnowledgeRootIdentity":
+        if self.identity_kind == "document_identifier" and self.volume_uuid is None:
+            raise ValueError("document_identifier requires volume_uuid")
+        if self.identity_kind == "launch_fallback" and self.volume_uuid is not None:
+            raise ValueError("launch_fallback cannot persist volume_uuid")
+        return self
 
 
 class LLMConfiguration(StrictModel):
@@ -247,12 +259,16 @@ class SessionCommand(StrictModel):
     session_id: UUID
 
 
-class PauseSessionCommand(SessionCommand):
+class LifecycleSessionCommand(SessionCommand):
+    operation_id: OperationID
+
+
+class PauseSessionCommand(LifecycleSessionCommand):
     protocol_version: Literal[1]
     type: Literal["pause_session"]
 
 
-class EndSessionCommand(SessionCommand):
+class EndSessionCommand(LifecycleSessionCommand):
     protocol_version: Literal[1]
     type: Literal["end_session"]
 
@@ -353,6 +369,7 @@ class AudioResetAckEvent(StrictModel):
 class CheckpointEvent(CheckpointState):
     protocol_version: Literal[1]
     type: Literal["checkpoint"]
+    operation_id: OperationID | None = None
 
 
 class CheckpointRestoredEvent(CheckpointState):
@@ -366,6 +383,56 @@ class RetrievalStatusEvent(StrictModel):
     request_id: Annotated[str, Field(min_length=1)]
     status: Literal["started", "complete", "unavailable"]
     knowledge_source_ids: tuple[KnowledgeSourceID, ...]
+
+
+class KnowledgeEvidence(StrictModel):
+    source_id: KnowledgeSourceID
+    document_id: str
+    document_revision: str
+    relative_path: str
+    title: str
+    heading_path: tuple[str, ...]
+    source_start_char: NonNegativeInt
+    source_end_char: NonNegativeInt
+    content: str
+    content_hash: str
+    modified_at: str
+    score: Annotated[float, Field(allow_inf_nan=False)]
+
+    @field_validator("content_hash")
+    @classmethod
+    def validate_content_hash(cls, value: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("content_hash must be lowercase SHA-256")
+        return value
+
+    @model_validator(mode="after")
+    def validate_source_span(self) -> "KnowledgeEvidence":
+        if self.source_end_char < self.source_start_char:
+            raise ValueError("source span must be ordered")
+        if (
+            self.relative_path.startswith("/")
+            or "\\" in self.relative_path
+            or any(part in {"", ".", ".."} for part in self.relative_path.split("/"))
+        ):
+            raise ValueError("relative_path must be canonical POSIX relative")
+        return self
+
+
+class EvidenceDetailEvent(StrictModel):
+    protocol_version: Literal[1]
+    type: Literal["evidence_detail"]
+    request_id: Annotated[str, Field(min_length=1)]
+    index_version: Annotated[str, Field(min_length=1)]
+    sources: tuple[KnowledgeEvidence, ...]
+
+    @model_validator(mode="after")
+    def validate_source_order(self) -> "EvidenceDetailEvent":
+        identifiers = tuple(source.source_id for source in self.sources)
+        expected = tuple(f"S{index}" for index in range(1, len(identifiers) + 1))
+        if identifiers != expected or len(identifiers) > 5:
+            raise ValueError("evidence sources must be ordered S1 through S5")
+        return self
 
 
 class DegradedEvent(StrictModel):
@@ -413,6 +480,7 @@ ServerEvent = Annotated[
     | CheckpointRestoredEvent
     | TranscriptEvent
     | RetrievalStatusEvent
+    | EvidenceDetailEvent
     | SuggestionEvent
     | DegradedEvent
     | ErrorEvent,

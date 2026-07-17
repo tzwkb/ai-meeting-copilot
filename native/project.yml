@@ -16,6 +16,18 @@ targets:
     dependencies:
       - package: MeetingCopilotKit
         product: CopilotCore
+      - package: MeetingCopilotKit
+        product: CopilotAudio
+      - package: MeetingCopilotKit
+        product: CopilotIPC
+      - package: MeetingCopilotKit
+        product: CopilotSupervisor
+      - package: MeetingCopilotKit
+        product: CopilotFeature
+      - package: MeetingCopilotKit
+        product: CopilotPlatform
+      - package: MeetingCopilotKit
+        product: CopilotUI
     configFiles:
       Debug: Config/Debug.xcconfig
       Release: Config/Release.xcconfig
@@ -26,3 +38,30 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSAudioCaptureUsageDescription: Capture meeting audio for live suggestions.
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Capture your microphone as meeting context.
+  AudioTapProbe:
+    type: application
+    platform: macOS
+    sources: [Probes/AudioTapProbe]
+    dependencies:
+      - package: MeetingCopilotKit
+        product: CopilotAudio
+    configFiles:
+      Debug: Config/Debug.xcconfig
+      Release: Config/Release.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tzwkb.meetingcopilot.audiotapprobe
+        CODE_SIGN_ENTITLEMENTS: Config/MeetingCopilot.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSAudioCaptureUsageDescription: Verify selected-process and all-system audio capture without recording audio.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Verify the shared audio capture permission boundary.
+  MeetingCopilotUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [UITests]
+    dependencies:
+      - target: MeetingCopilot
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tzwkb.meetingcopilot.uitests
+        GENERATE_INFOPLIST_FILE: YES

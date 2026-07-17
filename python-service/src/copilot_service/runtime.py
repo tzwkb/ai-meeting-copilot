@@ -8,7 +8,11 @@ from typing import Protocol
 from uuid import UUID, uuid4
 
 from copilot_service.clock import Clock
-from copilot_service.config import RuntimeConfiguration, RuntimeConfigurationError, RuntimeProfile
+from copilot_service.config import (
+    RuntimeComponentProfile,
+    RuntimeConfiguration,
+    RuntimeConfigurationError,
+)
 from copilot_service.domain.models import (
     AudioChannel,
     CheckpointEvent,
@@ -127,7 +131,7 @@ class _MeetingSession:
 class RuntimeManager:
     def __init__(
         self,
-        profile: RuntimeProfile,
+        profile: RuntimeComponentProfile,
         credentials: CredentialVault,
         metrics: MetricsLogger,
         *,

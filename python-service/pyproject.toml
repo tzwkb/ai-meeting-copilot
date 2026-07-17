@@ -23,14 +23,30 @@ dependencies = [
 ]
 
 [dependency-groups]
+asr-candidates = [
+  "sherpa-onnx==1.13.2",
+  "sherpa-onnx-core==1.13.2",
+]
+model-export = [
+  "coremltools>=8,<10",
+  "openai-whisper>=20240930",
+  "optimum[onnxruntime]>=1.24,<2",
+  "torch>=2.5,<3",
+  "transformers>=4.48,<5",
+]
+vector-candidates = [
+  "qdrant-edge-py>=0.7.2,<0.8",
+]
 dev = [
   "hypothesis>=6.120,<7",
   "mypy>=1.14,<2",
+  "pyinstaller>=6.20,<7",
   "pytest>=8.3,<9",
   "pytest-asyncio>=0.25,<1",
   "respx>=0.22,<1",
   "ruff>=0.9,<1",
   "types-jsonschema>=4.23,<5",
+  "types-PyYAML>=6,<7",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -39,6 +55,11 @@ packages = ["src/copilot_service"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+  "integration: exercises a real local integration boundary",
+  "requires_edge: requires the optional Qdrant Edge native runtime",
+  "requires_models: requires explicitly installed and authorized model artifacts",
+]
 
 [tool.ruff]
 line-length = 100

@@ -85,6 +85,12 @@ _ATTESTATION_FIELDS = {
     "inference_status",
     "output_schema_sha256",
 }
+_WHISPER_METAL_RUNTIME = "whisper-cpp/runtime/libwhisper"
+_WHISPER_COREML_RUNTIME = "whisper-cpp/runtime/libwhisper-coreml"
+_WHISPER_MODEL = "whisper-cpp/models/q5_0"
+_WHISPER_COREML_MODEL = "whisper-coreml/encoder"
+_WHISPER_METAL_ARTIFACT_ID = "whisper-cpp-runtime"
+_WHISPER_COREML_ARTIFACT_ID = "whisper-cpp-runtime-coreml"
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +397,50 @@ def _first_file(directory: Path, predicate: Callable[[str], bool]) -> str:
     return cast(str, matches[0])
 
 
+def _whisper_runtime_recipe_sha256(source_revision: str, *, coreml: bool) -> str:
+    recipe = {
+        "cmake_generator": "Ninja",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.2",
+        "BUILD_SHARED_LIBS": True,
+        "GGML_METAL": True,
+        "WHISPER_COREML": coreml,
+        "WHISPER_COREML_ALLOW_FALLBACK": False,
+        "WHISPER_BUILD_EXAMPLES": False,
+        "WHISPER_BUILD_TESTS": False,
+        "source_revision": source_revision,
+    }
+    return hashlib.sha256(
+        json.dumps(
+            recipe,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+
+
+def _require_whisper_runtime(
+    directory: Path,
+    expected_artifact_id: str,
+    *,
+    coreml: bool,
+) -> ArtifactManifest:
+    manifest = load_artifact_manifest(directory)
+    if manifest.artifact.get("logical_artifact_id") != expected_artifact_id:
+        raise ValueError("whisper runtime artifact identity is invalid")
+    source_revision = manifest.artifact.get("source_revision")
+    if not isinstance(source_revision, str) or not source_revision:
+        raise ValueError("whisper runtime artifact source revision is invalid")
+    if manifest.artifact.get("export_recipe_sha256") != _whisper_runtime_recipe_sha256(
+        source_revision,
+        coreml=coreml,
+    ):
+        raise ValueError("whisper runtime artifact recipe is not strict")
+    return manifest
+
+
 def _candidate(
     *,
     name: str,
@@ -427,11 +477,16 @@ def _candidate(
 
 def prepare_candidates(artifact_root: Path, output: Path) -> None:
     artifact_root = artifact_root.resolve(strict=True)
-    runtime = artifact_root / "whisper-cpp/runtime/libwhisper"
-    q5 = artifact_root / "whisper-cpp/models/q5_0"
+    runtime = artifact_root / _WHISPER_METAL_RUNTIME
+    coreml_runtime = artifact_root / _WHISPER_COREML_RUNTIME
+    q5 = artifact_root / _WHISPER_MODEL
     if not runtime.is_dir() or not q5.is_dir():
         raise ValueError("whisper.cpp runtime and Q5_0 artifacts are required")
-    load_artifact_manifest(runtime)
+    _require_whisper_runtime(
+        runtime,
+        _WHISPER_METAL_ARTIFACT_ID,
+        coreml=False,
+    )
     model_manifest = load_artifact_manifest(q5)
     library_file = _first_file(
         runtime, lambda value: value.endswith("libamc_whisper_bridge.dylib")
@@ -449,12 +504,28 @@ def prepare_candidates(artifact_root: Path, output: Path) -> None:
             provider_files={"library": library_file, "model": model_file},
         )
     ]
-    coreml = artifact_root / "whisper-coreml/encoder"
-    if coreml.is_dir():
+    coreml = artifact_root / _WHISPER_COREML_MODEL
+    attestation_path = artifact_root / "whisper-coreml/compatibility-14.2.json"
+    coreml_requested = coreml.is_dir() or attestation_path.is_file()
+    coreml_complete = (
+        coreml_runtime.is_dir() and coreml.is_dir() and attestation_path.is_file()
+    )
+    if coreml_requested and not coreml_complete:
+        raise ValueError("Core ML candidate inputs are incomplete")
+    if coreml_complete:
+        _require_whisper_runtime(
+            coreml_runtime,
+            _WHISPER_COREML_ARTIFACT_ID,
+            coreml=True,
+        )
         coreml_manifest = load_artifact_manifest(coreml)
         attestation = _attestation(
-            artifact_root / "whisper-coreml/compatibility-14.2.json",
+            attestation_path,
             coreml_manifest.artifact["distribution_zip"]["sha256"],
+        )
+        coreml_library_file = _first_file(
+            coreml_runtime,
+            lambda value: value.endswith("libamc_whisper_bridge.dylib"),
         )
         values.append(
             _candidate(
@@ -463,10 +534,10 @@ def prepare_candidates(artifact_root: Path, output: Path) -> None:
                 model_id="whisper-large-v3-turbo-q5_0",
                 revision=model_manifest.artifact["source_revision"],
                 runtime_variant="coreml-metal",
-                directories=[runtime, q5, coreml],
+                directories=[coreml_runtime, q5, coreml],
                 artifact_root=artifact_root,
                 provider_files={
-                    "library": library_file,
+                    "library": coreml_library_file,
                     "model": model_file,
                     "coreml": "whisper-coreml/encoder.mlmodelc",
                 },
@@ -555,6 +626,27 @@ def _load_candidate(path: Path) -> tuple[dict[str, Any], Path, list[Path]]:
         directory.relative_to(artifact_root)
         load_artifact_manifest(directory)
         directories.append(directory)
+    if value["provider"] == "whisper-cpp":
+        expected_runtime = {
+            "metal": (
+                [_WHISPER_METAL_RUNTIME, _WHISPER_MODEL],
+                _WHISPER_METAL_ARTIFACT_ID,
+            ),
+            "coreml-metal": (
+                [_WHISPER_COREML_RUNTIME, _WHISPER_MODEL, _WHISPER_COREML_MODEL],
+                _WHISPER_COREML_ARTIFACT_ID,
+            ),
+        }.get(value["runtime_variant"])
+        if expected_runtime is None:
+            raise ValueError("unsupported whisper runtime artifact variant")
+        expected_directories, expected_artifact_id = expected_runtime
+        if relative_directories != expected_directories:
+            raise ValueError("whisper runtime artifact set does not match its variant")
+        _require_whisper_runtime(
+            directories[0],
+            expected_artifact_id,
+            coreml=value["runtime_variant"] == "coreml-metal",
+        )
     compatibility = value["compatibility_attestation"]
     if value["runtime_variant"] == "coreml-metal":
         if not isinstance(compatibility, dict):
@@ -668,6 +760,7 @@ def load_provider_from_candidate(
     if set(files) != {"encoder", "decoder", "joiner", "tokens"}:
         raise ValueError("sherpa candidate provider files are incomplete")
     return SherpaZipformerProvider(
+        runtime_root=(directories[0] / "extracted").resolve(strict=True),
         model_files=SherpaModelFiles(
             *(
                 _provider_file(artifact_root, directories, files[key])

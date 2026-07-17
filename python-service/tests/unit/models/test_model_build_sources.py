@@ -31,3 +31,20 @@ def test_e5_source_lock_has_immutable_two_file_inventory() -> None:
         "text_sha256": "904dc4d8749877f1dba1cda48200d2462dccbeb7c134d5e4ef6fa75e0198c8fe",
         "url": "https://raw.githubusercontent.com/microsoft/unilm/833df7e7832e5064a281131ee64a481afa8e5b95/LICENSE",
     }
+
+
+def test_sherpa_runtime_lock_uses_minimum_os_compatible_release() -> None:
+    project_root = Path(__file__).parents[4]
+    lock = json.loads((project_root / "config/model-build-sources.lock.json").read_text())
+
+    sherpa = lock["sources"]["sherpa_onnx"]
+    assert sherpa == {
+        "repository": "https://github.com/k2-fsa/sherpa-onnx.git",
+        "revision": "13d0ae6c539d2809d32f5eaa3ef1db0c459d0b24",
+        "version": "1.13.2",
+        "license": {
+            "id": "Apache-2.0",
+            "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+            "url": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.2/LICENSE",
+        },
+    }

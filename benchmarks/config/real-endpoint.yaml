@@ -1,0 +1,21 @@
+schema_version: 1
+native_driver: native/Packages/MeetingCopilotKit/.build/debug/NativeIntegrationDriver
+service_root: python-service
+fixture_manifest: benchmarks/fixtures/private/real-endpoint/manifest.json
+provider_id: deepseek
+keychain_service: com.tzwkb.meetingcopilot
+endpoint_base_url: https://api.deepseek.com
+model_id: deepseek-v4-flash
+distribution:
+  zh: 34
+  en: 33
+  mixed: 33
+  no_evidence: 10
+# Replay the manifest's single warmup_turn five times; these runs are not measured.
+warmup_count: 5
+hard_gates:
+  complete_suggestion_success_min_percent: 95.0
+  full_path_p50_max_ms: 1000.0
+  full_path_p95_max_ms: 2000.0
+  fabricated_citations_max: 0
+  scanner_findings_max: 0

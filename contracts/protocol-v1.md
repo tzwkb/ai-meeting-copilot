@@ -74,6 +74,13 @@ contains only S1-S5. `meeting_refs` contains only M1-M4 objects with `ref_id`, `
 sources: non-empty S sources require `grounded`; no S sources require `no_knowledge_evidence`, even
 when M references exist.
 
+After retrieval completes, `evidence_detail` carries the same request-scoped S namespace plus the
+active `index_version`. Its ordered `sources` contain only verified Qdrant payloads: document and
+revision identity, canonical relative Markdown path, title/heading path, exact source span and
+content hash, modification time, and retrieval score. It travels only over the authenticated
+loopback channel and MUST NOT be copied into content-free logs. Consumers discard it unless its
+`request_id` is current.
+
 ## Swift to Python commands
 
 All fields below are required unless marked optional.
@@ -87,8 +94,8 @@ All fields below are required unless marked optional.
 | `list_recoverable_meetings` | no additional fields |
 | `resume_recovered_meeting` | server-issued `meeting_id` |
 | `archive_recovered_meeting` | server-issued `meeting_id` |
-| `pause_session` | `session_id` |
-| `end_session` | `session_id` |
+| `pause_session` | `session_id`, unique `operation_id` |
+| `end_session` | `session_id`, unique `operation_id` |
 | `set_language` | `session_id`, `language` |
 | `force_generate` | `session_id`, `request_id` |
 | `reset_audio_stream` | unique `reset_id`, `session_id`, optional `dropped_after_sequence`, `resume_from_sequence`, `reason` |
@@ -108,6 +115,8 @@ end_sequence)`. No persisted cursor is a bare sequence.
 
 Reset reasons are `replay_overflow`, `capture_overrun`, `device_change`, and
 `clock_discontinuity`. Audio is blocked until the exact correlated reset acknowledgement arrives.
+Lifecycle `operation_id` is 1-64 ASCII characters matching
+`[A-Za-z0-9][A-Za-z0-9._:-]*`. Swift creates a fresh value for every pause-toggle or end command.
 
 ## Python to Swift events
 
@@ -120,10 +129,11 @@ Reset reasons are `replay_overflow`, `capture_overrun`, `device_change`, and
 | `heartbeat_ack` | echoed `heartbeat_id`, `service_monotonic_ns` |
 | `audio_ack` | cumulative `acknowledged: SequenceCursor`, optional `latest_silence: SequenceCursor` |
 | `audio_reset_ack` | exact echoed `reset_id`, `session_id`, `resume_from_sequence` |
-| `checkpoint` | `meeting_id`, `ledger_generation`, optional four typed cursors |
+| `checkpoint` | `meeting_id`, `ledger_generation`, optional four typed cursors, optional lifecycle `operation_id` |
 | `checkpoint_restored` | effective persisted `meeting_id`, generation, and optional four typed cursors |
 | `transcript_partial` / `transcript_final` | common identity fields, `channel`, start/end sequences, capture start/end ns, `text`, `language`, `confidence` |
 | `retrieval_status` | `request_id`, `status`, `knowledge_source_ids` |
+| `evidence_detail` | `request_id`, `index_version`, ordered trusted `sources` (`S1`–`S5`) |
 | `suggestion_delta` / `suggestion_final` | common identity fields, `text`, `evidence_status`, `knowledge_source_ids`, `meeting_refs`, `degraded`, `end_sequence` |
 | `degraded` | `component`, `reason`, `recoverable` |
 | `error` | `code`, `message`, `retryable` |
@@ -137,3 +147,9 @@ On recovery, Python emits `checkpoint_restored` before accepting replay. Replay 
 only when a persisted cursor's `session_id` matches the replay frame epoch. An
 `audio_reset_ack` must echo the exact reset ID, session ID, and resume sequence; a stale ACK cannot
 release audio.
+
+A checkpoint forced by a pause or end command MUST echo that command's exact `operation_id`.
+Periodic/autosave checkpoints omit `operation_id` (an explicit JSON `null` is semantically
+equivalent), and therefore cannot complete a lifecycle wait. `checkpoint_restored` never carries
+`operation_id`; Swift waits for that distinct event during recovery and does not treat it as a
+pause/end acknowledgement.

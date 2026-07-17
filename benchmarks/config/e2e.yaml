@@ -1,0 +1,30 @@
+schema_version: 1
+fake: true
+max_concurrency: 2
+native_driver: native/Packages/MeetingCopilotKit/.build/debug/NativeIntegrationDriver
+service_root: python-service
+fixture_manifest: benchmarks/fixtures/deterministic/full-stack-manifest.json
+python_fixture_tests:
+  - tests/e2e/test_full_stack_fake.py
+  - tests/e2e/test_checkpoint_under_load.py
+provider_ids:
+  asr: fake-selected-asr
+  embedding: fake-selected-embedding
+  vector_store: qdrant-client-local
+  llm: scripted-streaming-fake
+model_ids:
+  asr: fake-selected-asr-model
+  embedding: fake-selected-bilingual-model
+  llm: scripted-streaming-model
+hard_gates:
+  full_path_p50_max_ms: 1000.0
+  full_path_p95_max_ms: 2000.0
+  query_embedding_p95_max_ms: 120.0
+  qdrant_p95_max_ms: 80.0
+  meeting_memory_p95_max_ms: 20.0
+  context_assembly_p95_max_ms: 10.0
+  deadline_success_min_percent: 95.0
+  ipc_recovery_p95_max_ms: 3000.0
+  model_readiness_p95_max_ms: 10000.0
+  rss_slope_max_mib_min: 1.0
+  incremental_update_p95_max_ms: 5000.0

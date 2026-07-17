@@ -1,0 +1,169 @@
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from copilot_service.domain.meeting_memory import (
+    MeetingMemorySnapshotV1,
+    MemoryAnchorV1,
+    MemoryItemKind,
+    MemoryItemV1,
+    sha256_text,
+)
+from copilot_service.storage.meeting_store import MeetingStore, StorageCheckpointError
+from tests.factories import partial, remote_final, source_ref, suggestion_final
+from tests.unit.storage.helpers import fixed_clock, make_store
+
+
+async def test_store_auto_checkpoints_at_five_seconds_and_finalizes(tmp_path: Path) -> None:
+    clock = fixed_clock()
+    store = make_store(tmp_path, clock)
+    await store.start("Thursday Review")
+    await store.append_transcript(remote_final(text="Can we ship?"))
+
+    await clock.advance_and_run(4.9)
+    assert not list(tmp_path.rglob("*.inprogress.md"))
+    await clock.advance_and_run(0.1)
+    await clock.advance_and_run(0)
+
+    checkpoints = list(tmp_path.rglob("*.inprogress.md"))
+    assert len(checkpoints) == 1
+    output = await store.finalize()
+    assert output.name == "1200-Thursday Review.md"
+    assert output.exists()
+    assert not list(tmp_path.rglob("*.inprogress.md"))
+    assert not list(tmp_path.rglob("*.wav"))
+
+
+async def test_store_rejects_partial_events_and_idempotently_replays_finals(tmp_path: Path) -> None:
+    store = make_store(tmp_path, fixed_clock())
+    await store.start("Review")
+    event = remote_final(text="same final")
+
+    assert await store.append_transcript(event) is True
+    assert await store.append_transcript(event) is False
+    assert store.ledger_generation == 1
+    with pytest.raises(ValueError, match="final"):
+        await store.append_transcript(partial("remote:100:420", 1, "partial"))
+
+    await store.stop(final_checkpoint=False)
+
+
+async def test_memory_snapshot_requires_current_generation_and_marks_dirty(tmp_path: Path) -> None:
+    clock = fixed_clock()
+    store = make_store(tmp_path, clock)
+    await store.start("Review")
+    event = remote_final(text="Ship Friday 🚀")
+    await store.append_transcript(event)
+    anchor = MemoryAnchorV1(
+        session_id=event.session_id,
+        utterance_id=event.utterance_id,
+        start_char=0,
+        end_char=11,
+        span_sha256=sha256_text("Ship Friday"),
+    )
+    current = MeetingMemorySnapshotV1(
+        ledger_generation=store.ledger_generation,
+        items=(MemoryItemV1(kind=MemoryItemKind.DECISION, anchors=(anchor,)),),
+    )
+
+    assert await store.checkpoint(force=True) is True
+    assert store.autosave.dirty is False
+    assert await store.update_memory_snapshot(current, store.ledger_generation) is True
+    assert store.autosave.dirty is True
+    await clock.advance_and_run(5)
+    await clock.advance_and_run(0)
+    assert "Ship Friday" in next(tmp_path.rglob("*.inprogress.md")).read_text("utf-8")
+    stale = MeetingMemorySnapshotV1(ledger_generation=0, items=())
+    assert await store.update_memory_snapshot(stale, 0) is False
+
+    await store.stop(final_checkpoint=False)
+
+
+async def test_pause_forces_a_checkpoint_before_returning(tmp_path: Path) -> None:
+    store = make_store(tmp_path, fixed_clock())
+    await store.start("Review")
+    await store.append_transcript(remote_final())
+
+    assert await store.pause() is True
+    assert len(list(tmp_path.rglob("*.inprogress.md"))) == 1
+    await store.stop(final_checkpoint=False)
+
+
+async def test_finalize_preserves_inprogress_file_when_forced_save_fails(tmp_path: Path) -> None:
+    writes = 0
+
+    async def failing_writer(_path: Path, _data: str) -> None:
+        nonlocal writes
+        writes += 1
+        if writes > 1:
+            raise OSError("disk full")
+        _path.write_text(_data, encoding="utf-8")
+
+    store = make_store(tmp_path, fixed_clock())
+    store.atomic_writer = failing_writer
+    await store.start("Review")
+    await store.append_transcript(remote_final())
+    assert await store.checkpoint(force=True) is True
+    await store.append_suggestion(suggestion_final(), source_refs=(source_ref(),))
+
+    with pytest.raises(StorageCheckpointError) as raised:
+        await store.finalize()
+
+    assert raised.value.retryable is True
+    assert list(tmp_path.rglob("*.inprogress.md"))
+    assert not [path for path in tmp_path.rglob("*.md") if ".inprogress" not in path.name]
+    await store.stop(final_checkpoint=False)
+
+
+async def test_finalize_timeout_preserves_last_successful_inprogress_file(tmp_path: Path) -> None:
+    blocked = False
+    release = asyncio.Event()
+
+    async def writer(path: Path, data: str) -> None:
+        nonlocal blocked
+        if path.exists():
+            blocked = True
+            await release.wait()
+        else:
+            path.write_text(data, "utf-8")
+
+    clock = fixed_clock()
+    store = MeetingStore(
+        output_root=tmp_path,
+        clock=clock,
+        meeting_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        answer_language="auto",
+        knowledge_index_version="knowledge-v1",
+        asr_model="asr-v1",
+        llm_model="llm-v1",
+        atomic_writer=writer,
+        finalize_timeout_seconds=0.01,
+    )
+    await store.start("Review")
+    await store.append_transcript(remote_final())
+    assert await store.checkpoint(force=True) is True
+    await store.append_suggestion(suggestion_final(), source_refs=(source_ref(),))
+
+    with pytest.raises(StorageCheckpointError) as raised:
+        await store.finalize()
+
+    assert blocked is True
+    assert raised.value.code == "storage_checkpoint_timeout"
+    assert list(tmp_path.rglob("*.inprogress.md"))
+    await store.stop(final_checkpoint=False)
+
+
+async def test_duplicate_filename_gets_meeting_id_suffix(tmp_path: Path) -> None:
+    first = make_store(tmp_path, fixed_clock())
+    await first.start("Review")
+    await first.append_transcript(remote_final())
+    first_output = await first.finalize()
+
+    second = make_store(tmp_path, fixed_clock())
+    await second.start("Review")
+    await second.append_transcript(remote_final())
+    second_output = await second.finalize()
+
+    assert first_output.name == "1200-Review.md"
+    assert second_output.name == "1200-Review-aaaaaaaa.md"

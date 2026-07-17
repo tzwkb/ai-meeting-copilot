@@ -46,3 +46,21 @@ case-sensitive exact model matching, and added:
 
 Follow-up validation: 21 focused/relevant tests passed, Ruff passed, strict
 mypy passed across 93 source files, and `git diff --check` passed.
+
+## Wiring review and correction
+
+An independent follow-up review rejected the coordinator wiring: the initial
+visible draft called the quality generator and the adaptive pass called the fast
+generator. The existing test only counted one request per generator, so it did
+not detect the semantic reversal.
+
+Commit `041dbcf` swaps the two call sites. The regression test now gives each
+generator a distinct result and proves the first visible suggestion is
+`FAST_DISABLED` while the later material update is
+`QUALITY_PROVIDER_DEFAULT`.
+
+Correction validation: the new test failed against the reversed wiring, then
+18 coordinator/generation/runtime-profile tests passed after the fix. Focused
+Ruff and strict mypy checks also passed. Independent re-review accepted the
+fix with no findings after a dynamic ordering probe, 19 focused tests, Ruff,
+strict mypy, diff-check, and sensitive-data scanning all passed.

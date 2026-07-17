@@ -1,6 +1,11 @@
 # Benchmark fixture rights and consent record
 
-Store completed ASR records only in the ignored `benchmarks/fixtures/private/asr/consent/` directory. Never commit meeting content, participant identity, contact details, audio, transcripts, questions, or source documents.
+Store completed ASR records only in the ignored
+`benchmarks/fixtures/private/asr/consent/` directory. Real-endpoint fixture
+records use the same schema under
+`benchmarks/fixtures/private/real-endpoint/consent/`. Never commit meeting
+content, participant identity, contact details, audio, transcripts, questions,
+or source documents.
 
 ## Required record
 

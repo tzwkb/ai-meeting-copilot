@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://meeting-copilot.invalid/schemas/real-endpoint-fixture-v1.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "fixture_kind",
+    "knowledge",
+    "warmup_turn",
+    "turns"
+  ],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "fixture_kind": {"const": "authorized_real_endpoint_audio_v1"},
+    "knowledge": {"$ref": "#/$defs/knowledge"},
+    "warmup_turn": {
+      "description": "The single authorized turn replayed five times before measured turns; warmup records are excluded from gate metrics.",
+      "$ref": "#/$defs/turn"
+    },
+    "turns": {
+      "type": "array",
+      "minItems": 100,
+      "maxItems": 100,
+      "items": {"$ref": "#/$defs/turn"}
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "opaque_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.?/)(?!.*\\\\)(?!.*[\\u0000-\\u001f\\u007f]).+$"
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "allOf": [
+            {"$ref": "#/$defs/relative_path"},
+            {"pattern": "\\.[Ww][Aa][Vv]$"}
+          ]
+        },
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "knowledge_document": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "allOf": [
+            {"$ref": "#/$defs/relative_path"},
+            {"pattern": "\\.[Mm][Dd]$"}
+          ]
+        },
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "knowledge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root_path", "documents"],
+      "properties": {
+        "root_path": {"$ref": "#/$defs/relative_path"},
+        "documents": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/knowledge_document"}
+        }
+      }
+    },
+    "turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "turn_id",
+        "language",
+        "no_evidence",
+        "remote_audio",
+        "rights_basis",
+        "consent_record_id",
+        "consent_record_sha256"
+      ],
+      "properties": {
+        "turn_id": {"$ref": "#/$defs/opaque_id"},
+        "language": {"enum": ["zh", "en", "mixed"]},
+        "no_evidence": {"type": "boolean"},
+        "remote_audio": {"$ref": "#/$defs/audio"},
+        "microphone_context": {"$ref": "#/$defs/audio"},
+        "rights_basis": {
+          "enum": [
+            "public_license",
+            "employee_consent",
+            "reconstructed_fixture"
+          ]
+        },
+        "consent_record_id": {"$ref": "#/$defs/opaque_id"},
+        "consent_record_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  }
+}

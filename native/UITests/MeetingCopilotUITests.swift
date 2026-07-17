@@ -1,5 +1,6 @@
 import XCTest
 
+@MainActor
 final class MeetingCopilotUITests: XCTestCase {
     func testCompactAndExpandedStatesAreAccessible() {
         let app = launch(state: "long-zh")

@@ -15,9 +15,14 @@ _DOWNLOADABLE_FIELDS = {
     "files",
     "tokenizer_revision",
     "wheel_sha256",
+    "compatibility_attestation",
     "license",
 }
-_DOWNLOADABLE_REQUIRED = _DOWNLOADABLE_FIELDS - {"tokenizer_revision", "wheel_sha256"}
+_DOWNLOADABLE_REQUIRED = _DOWNLOADABLE_FIELDS - {
+    "tokenizer_revision",
+    "wheel_sha256",
+    "compatibility_attestation",
+}
 _SOURCE_FIELDS = {
     "provenance_type",
     "logical_component_id",
@@ -220,6 +225,41 @@ def _validate_downloadable(entry: dict[str, Any]) -> tuple[str, list[dict[str, A
     tokenizer = entry.get("tokenizer_revision")
     if tokenizer is not None and (not isinstance(tokenizer, str) or not tokenizer):
         raise ValueError("tokenizer revision must be non-empty")
+    compatibility = entry.get("compatibility_attestation")
+    if compatibility is not None:
+        if entry["provenance_type"] != "model_data":
+            raise ValueError("compatibility attestation is valid only for model_data")
+        if not isinstance(compatibility, dict) or set(compatibility) != {
+            "sha256",
+            "os_version",
+            "os_build",
+            "input_artifact_sha256",
+            "compile_status",
+            "load_status",
+            "inference_status",
+            "output_schema_sha256",
+        }:
+            raise ValueError("compatibility attestation has unknown or missing fields")
+        if not all(
+            _is_sha256(compatibility[field])
+            for field in ("sha256", "input_artifact_sha256", "output_schema_sha256")
+        ):
+            raise ValueError("compatibility attestation hashes must be SHA-256")
+        if compatibility["input_artifact_sha256"] != distribution["sha256"]:
+            raise ValueError("compatibility attestation does not bind the artifact ZIP")
+        if (
+            not isinstance(compatibility["os_version"], str)
+            or re.fullmatch(r"14\.2\.\d+", compatibility["os_version"]) is None
+            or
+            not isinstance(compatibility["os_build"], str)
+            or _OPAQUE_ID.fullmatch(compatibility["os_build"]) is None
+        ):
+            raise ValueError("compatibility attestation must come from macOS 14.2.x")
+        if any(
+            compatibility[field] != "passed"
+            for field in ("compile_status", "load_status", "inference_status")
+        ):
+            raise ValueError("compatibility attestation did not pass every probe")
     _validate_license(entry["license"])
     return str(distribution["sha256"]), validated_files
 

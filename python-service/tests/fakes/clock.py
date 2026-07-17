@@ -56,4 +56,5 @@ class FakeClock:
 
     async def advance_and_run(self, seconds: float) -> None:
         self.advance(seconds)
-        await asyncio.sleep(0)
+        for _ in range(8):
+            await asyncio.sleep(0)

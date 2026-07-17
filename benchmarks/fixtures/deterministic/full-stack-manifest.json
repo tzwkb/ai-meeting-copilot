@@ -1,0 +1,15 @@
+{
+  "fixture_kind": "native_full_stack_fake_v1",
+  "model_ids": {
+    "asr": "fake-selected-asr-model",
+    "embedding": "fake-selected-bilingual-model",
+    "llm": "scripted-streaming-model"
+  },
+  "provider_ids": {
+    "asr": "fake-selected-asr",
+    "embedding": "fake-selected-embedding",
+    "llm": "scripted-streaming-fake",
+    "vector_store": "qdrant-client-local"
+  },
+  "schema_version": 1
+}

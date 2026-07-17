@@ -1,6 +1,6 @@
 # AI Meeting Copilot MVP 开发设计规格
 
-- 状态：待书面审批
+- 状态：已审批；确定性 MVP 链路已实现，真实端点、平台和发布验收待完成
 - 日期：2026-07-17
 - 目标设备：Apple M5 Pro、48 GB 内存、macOS 26；最低系统版本 macOS 14.2
 - 目标用户：McCain，Localization Engineer
@@ -258,6 +258,7 @@ service_emitted_monotonic_ns
 - 新发言到来后，旧请求立即“逻辑失效”。供应商物理取消为尽力执行，但迟到数据永远不能更新 UI。
 - `session_id` 是捕获 epoch UUID：同一 Swift 进程内的 Python 重连/重放保持不变，Swift 重启后重新生成。`utterance_id` 由 epoch 内的 `channel + first_frame_sequence + final_frame_sequence` 确定；全局身份和去重键始终是 `(session_id, utterance_id, revision)`，不能单独使用 sequence 或 `utterance_id`。
 - Swift 的 `last_audio_ack` 与 `latest_silence` 使用 `SequenceCursor(session_id, sequence)`；已持久化 final 使用 `FinalRevisionCursor(session_id, utterance_id, revision, end_sequence)`；已完成建议使用 `SuggestionCursor(session_id, trigger_utterance_id, trigger_revision, end_sequence)`。Python 重启时，Swift 发送带稳定 `meeting_id`/ledger generation 和这些强类型 cursor 的 `resume_checkpoint`，等待 `checkpoint_restored` 后才重放最多 15 秒音频。重放抑制只应用于 cursor 的同一 `session_id`；Swift 重启产生的新 epoch 即使 sequence 从 0 重用，也不能被旧 cursor 抑制。已完成建议的同-epoch音频只恢复上下文、禁止重复触发，尚未产出建议的 final 仍允许重新生成。ACK 落后于同 epoch 已淘汰的 ring 数据时，Swift 先发送一次 `reset_audio_stream` 并等待确认，再从仍保留的最新静音边界重放。
+- 每个 `pause_session` 与 `end_session` 携带新的、最长 64 个 ASCII 字符的 `operation_id`。仅由该命令强制产生的 `checkpoint` 回显同一 ID；周期 checkpoint 不携带 ID，不能解除暂停/结束等待。恢复只等待独立的 `checkpoint_restored`，该事件禁止携带 lifecycle operation ID。
 - 休眠唤醒、设备重建或 capture overrun 产生 discontinuity 时，Swift 在普通 2 秒发送窗口判断前隔离全部旧未 ACK/待重放音频，发送带唯一 `reset_id` 的 `reset_audio_stream`，并在收到完全匹配的 `audio_reset_ack` 前禁止任何二进制帧。首个新帧成为新窗口原点并带 `discontinuity`；不得跨时钟跳变计算持续时间，也不得重放或触发旧帧。
 - Swift 崩溃后内存 checkpoint 一并消失，不尝试重放，只从最近 Markdown 恢复正文。
 

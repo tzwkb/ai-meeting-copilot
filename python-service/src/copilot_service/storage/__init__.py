@@ -1,0 +1,1 @@
+"""Durable meeting checkpoint storage."""

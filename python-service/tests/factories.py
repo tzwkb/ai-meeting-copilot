@@ -1,6 +1,7 @@
 from typing import Any
 from uuid import UUID
 
+from copilot_service.domain.meeting_memory import sha256_text
 from copilot_service.domain.models import (
     AudioChannel,
     EvidenceStatus,
@@ -8,6 +9,7 @@ from copilot_service.domain.models import (
     SuggestionEvent,
     TranscriptEvent,
 )
+from copilot_service.vector.models import SourceRef
 
 SESSION_ID = UUID("11111111-1111-1111-1111-111111111111")
 CAPTURE_START_NS = 100_000_000
@@ -116,3 +118,21 @@ def suggestion_final(
     }
     payload.update(overrides)
     return SuggestionEvent.model_validate(payload)
+
+
+def source_ref(source_id: str = "S1") -> SourceRef:
+    return SourceRef(
+        source_id=source_id,
+        chunk_id="1" * 64,
+        document_id="doc-1",
+        document_revision="rev-1",
+        relative_path="plans/release.md",
+        title="Release",
+        heading_path=("Delivery",),
+        source_start_char=0,
+        source_end_char=12,
+        content="Ship Friday",
+        content_hash=sha256_text("Ship Friday"),
+        modified_at="2026-07-17T08:00:00Z",
+        score=0.8,
+    )

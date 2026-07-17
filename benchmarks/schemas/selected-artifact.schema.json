@@ -25,6 +25,7 @@
               "files": {"$ref": "#/$defs/modelFiles"},
               "tokenizer_revision": {"type": "string", "minLength": 1},
               "wheel_sha256": {"type": "array", "items": {"$ref": "#/$defs/sha256"}},
+              "compatibility_attestation": {"$ref": "#/$defs/compatibilityAttestation"},
               "license": {"$ref": "#/$defs/license"}
             }
           },
@@ -151,6 +152,21 @@
         "id": {"type": "string", "minLength": 1},
         "text_sha256": {"$ref": "#/$defs/sha256"},
         "url": {"type": "string", "pattern": "^https://"}
+      }
+    },
+    "compatibilityAttestation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "os_version", "os_build", "input_artifact_sha256", "compile_status", "load_status", "inference_status", "output_schema_sha256"],
+      "properties": {
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "os_version": {"type": "string", "pattern": "^14\\.2\\.[0-9]+$"},
+        "os_build": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"},
+        "input_artifact_sha256": {"$ref": "#/$defs/sha256"},
+        "compile_status": {"const": "passed"},
+        "load_status": {"const": "passed"},
+        "inference_status": {"const": "passed"},
+        "output_schema_sha256": {"$ref": "#/$defs/sha256"}
       }
     }
   }

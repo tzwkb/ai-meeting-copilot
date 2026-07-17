@@ -37,12 +37,12 @@
     },
     "sherpa_onnx": {
       "repository": "https://github.com/k2-fsa/sherpa-onnx.git",
-      "revision": "142807252687d81b40d6315f23470a1512a00de3",
-      "version": "1.13.4",
+      "revision": "13d0ae6c539d2809d32f5eaa3ef1db0c459d0b24",
+      "version": "1.13.2",
       "license": {
         "id": "Apache-2.0",
         "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-        "url": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.4/LICENSE"
+        "url": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.2/LICENSE"
       }
     },
     "sherpa_zipformer_bilingual": {

@@ -25,6 +25,13 @@ struct AppSettingsView: View {
             Section("Meeting") {
                 TextField("Optional title", text: $runtime.meetingTitle)
                 LabeledContent("State", value: runtime.lifecycleLabel)
+                if runtime.runtimeValidationStatus == .provisionalUnvalidated {
+                    Label(
+                        "Development runtime — benchmark validation pending",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(.orange)
+                }
                 HStack {
                     Button("Start") { runtime.startMeeting() }
                         .disabled(!runtime.canStartMeeting)

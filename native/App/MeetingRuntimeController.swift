@@ -320,6 +320,7 @@ final class MeetingRuntimeController {
     private(set) var outputRootPath: String?
     private(set) var statusCode: String?
     private(set) var credentialConfigured = false
+    private(set) var runtimeValidationStatus: RuntimeValidationStatus?
     private(set) var sessionController: MeetingSessionController?
     private(set) var applicationCandidates: [SelectedApplication] = []
     private(set) var isApplicationPickerPresented = false
@@ -872,6 +873,7 @@ final class MeetingRuntimeController {
         do {
             lastRuntimeErrorCode = nil
             let endpoint = try await supervisor.start()
+            runtimeValidationStatus = endpoint.runtimeValidationStatus
             try await client.connect(endpoint: endpoint.url, sessionToken: endpoint.sessionToken)
             try await client.configure(configuration)
             await session.loadRecoverableMeetings()
@@ -896,6 +898,7 @@ final class MeetingRuntimeController {
         lastRuntimeErrorCode = nil
         do {
             let endpoint = try await supervisor.recover()
+            runtimeValidationStatus = endpoint.runtimeValidationStatus
             try await client.connect(endpoint: endpoint.url, sessionToken: endpoint.sessionToken)
             try await client.configure(configureCommand)
             if let bridge, let sessionID = await bridge.activeSessionID() {
@@ -1161,6 +1164,7 @@ final class MeetingRuntimeController {
         replayBuffer = nil
         configureCommand = nil
         sessionController = nil
+        runtimeValidationStatus = nil
         recoveredMeetingAwaitingAttach = false
         overlayModel.captureStatus = .idle
         overlayModel.controlStatus = .idle
@@ -1253,15 +1257,6 @@ final class MeetingRuntimeController {
 #if DEBUG
         if let explicit = ProcessInfo.processInfo.environment["AI_MEETING_COPILOT_REPOSITORY_ROOT"] {
             return try .source(repositoryRoot: URL(fileURLWithPath: explicit, isDirectory: true))
-        }
-        let sourceRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        if FileManager.default.fileExists(
-            atPath: sourceRoot.appendingPathComponent("python-service").path
-        ) {
-            return try .source(repositoryRoot: sourceRoot)
         }
 #endif
         return try .bundled()

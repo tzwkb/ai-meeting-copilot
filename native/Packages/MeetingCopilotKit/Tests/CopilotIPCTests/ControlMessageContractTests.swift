@@ -14,7 +14,7 @@ final class ControlMessageContractTests: XCTestCase {
         let urls = try XCTUnwrap(
             Bundle.module.urls(forResourcesWithExtension: "json", subdirectory: nil)
         ).sorted { $0.lastPathComponent < $1.lastPathComponent }
-        XCTAssertEqual(urls.count, 29)
+        XCTAssertEqual(urls.count, 30)
 
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()
@@ -47,6 +47,65 @@ final class ControlMessageContractTests: XCTestCase {
         )
     }
 
+    func testLifecycleOperationIDIsRequiredAndBounded() throws {
+        for name in ["pause-session", "end-session"] {
+            let data = try fixture(named: name)
+            var object = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            )
+            object.removeValue(forKey: "operation_id")
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(
+                    ClientCommand.self,
+                    from: JSONSerialization.data(withJSONObject: object)
+                )
+            )
+
+            object = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            )
+            object["operation_id"] = String(repeating: "x", count: 65)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(
+                    ClientCommand.self,
+                    from: JSONSerialization.data(withJSONObject: object)
+                )
+            )
+        }
+    }
+
+    func testCheckpointOperationIDCannotMasqueradeAsRestoreCorrelation() throws {
+        let checkpointData = try fixture(named: "checkpoint")
+        var checkpoint = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: checkpointData) as? [String: Any]
+        )
+        XCTAssertNoThrow(
+            try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: checkpoint)
+            )
+        )
+        checkpoint.removeValue(forKey: "operation_id")
+        XCTAssertNoThrow(
+            try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: checkpoint)
+            )
+        )
+
+        let restoredData = try fixture(named: "checkpoint-restored")
+        var restored = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: restoredData) as? [String: Any]
+        )
+        restored["operation_id"] = "pause-1"
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: restored)
+            )
+        )
+    }
+
     func testConfigureRuntimeRejectsSecretKey() throws {
         let data = try fixture(named: "configure-runtime")
         var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -55,6 +114,30 @@ final class ControlMessageContractTests: XCTestCase {
         object["llm"] = llm
         XCTAssertThrowsError(
             try JSONDecoder().decode(ClientCommand.self, from: JSONSerialization.data(withJSONObject: object))
+        )
+    }
+
+    func testLaunchFallbackIdentityRequiresAndEncodesExplicitNullVolumeUUID() throws {
+        let identity = KnowledgeRootIdentity(
+            rootUUID: UUID(),
+            volumeUUID: nil,
+            identityKind: .launchFallback,
+            identityProofSHA256: String(repeating: "a", count: 64),
+            canonicalPathSHA256: String(repeating: "b", count: 64)
+        )
+        let encoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(identity))
+                as? [String: Any]
+        )
+        XCTAssertTrue(encoded["volume_uuid"] is NSNull)
+
+        var missing = encoded
+        missing.removeValue(forKey: "volume_uuid")
+        XCTAssertThrowsError(
+            try JSONDecoder().decode(
+                KnowledgeRootIdentity.self,
+                from: JSONSerialization.data(withJSONObject: missing)
+            )
         )
     }
 
@@ -106,6 +189,33 @@ final class ControlMessageContractTests: XCTestCase {
         XCTAssertThrowsError(
             try JSONDecoder().decode(ClientCommand.self, from: JSONSerialization.data(withJSONObject: object))
         )
+    }
+
+    func testConfigureRuntimeAcceptsPOSIXRealPathWithoutFoundationAliasRewriting() throws {
+        let identity = KnowledgeRootIdentity(
+            rootUUID: UUID(),
+            volumeUUID: nil,
+            identityKind: .launchFallback,
+            identityProofSHA256: String(repeating: "a", count: 64),
+            canonicalPathSHA256: String(repeating: "b", count: 64)
+        )
+        XCTAssertNoThrow(try ClientCommand.configureRuntime(
+            knowledgeRoot: "/private/var/folders/fixture/knowledge",
+            knowledgeRootIdentity: identity,
+            meetingOutputRoot: "/private/var/folders/fixture/meetings",
+            modelRoot: NSHomeDirectory()
+                + "/Library/Application Support/AI Meeting Copilot/tests/models",
+            llm: .v1(
+                providerID: "fixture",
+                baseURL: "https://fixture.invalid",
+                modelID: "fixture",
+                contextWindowTokens: 2_048,
+                connectTimeoutMilliseconds: 100,
+                totalTimeoutMilliseconds: 200,
+                credentialReferenceID: "fixture"
+            ),
+            adaptiveQualityEnabled: false
+        ))
     }
 
     func testSuggestionReferenceNamespacesAndEvidenceAreStrict() throws {

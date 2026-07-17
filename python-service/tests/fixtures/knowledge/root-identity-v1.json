@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "root_uuid": "11111111-1111-1111-1111-111111111111",
+  "volume_uuid": "volume-a",
+  "identity_kind": "document_identifier",
+  "identity_proof_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "canonical_path_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

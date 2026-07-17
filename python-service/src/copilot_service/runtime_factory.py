@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from copilot_service.clock import SystemClock
-from copilot_service.config import RuntimeConfiguration, RuntimeConfigurationError
+from copilot_service.config import (
+    DebugRuntimeProfileSelection,
+    RuntimeConfiguration,
+    RuntimeConfigurationError,
+)
+from copilot_service.debug_runtime import verify_debug_source_artifacts
 from copilot_service.generation.generator import AnswerGenerator
 from copilot_service.ipc.credential_pipe import CredentialVault
 from copilot_service.knowledge.index_state import IndexState
@@ -312,6 +317,19 @@ class _KnowledgeRuntime:
 
 
 class SelectedRuntimeComponentFactory:
+    def __init__(
+        self,
+        *,
+        artifact_loader: Callable[
+            [RuntimeConfiguration],
+            tuple[VerifiedArtifactSet, VerifiedArtifactSet],
+        ]
+        | None = None,
+        require_release_runtime_roles: bool = True,
+    ) -> None:
+        self._artifact_loader = artifact_loader or _verified_artifacts
+        self._require_release_runtime_roles = require_release_runtime_roles
+
     async def create(
         self,
         configuration: RuntimeConfiguration,
@@ -320,8 +338,9 @@ class SelectedRuntimeComponentFactory:
     ) -> RuntimeComponents:
         resources: list[Any] = []
         try:
-            models, runtime = _verified_artifacts(configuration)
-            _require_runtime_roles(runtime, configuration)
+            models, runtime = self._artifact_loader(configuration)
+            if self._require_release_runtime_roles:
+                _require_runtime_roles(runtime, configuration)
             clock = SystemClock()
             embedding = _embedding_provider(models, configuration)
             resources.append(embedding)
@@ -478,6 +497,15 @@ class SelectedRuntimeComponentFactory:
         except (ManifestError, OSError, ValueError, RuntimeError, ImportError) as error:
             await _close_reverse(resources)
             raise RuntimeConfigurationError("models_missing_or_invalid") from error
+
+
+class DebugSourceRuntimeComponentFactory(SelectedRuntimeComponentFactory):
+    def __init__(self, selection: DebugRuntimeProfileSelection) -> None:
+        verify_debug_source_artifacts(selection)
+        super().__init__(
+            artifact_loader=lambda _: verify_debug_source_artifacts(selection),
+            require_release_runtime_roles=False,
+        )
 
 
 def _verified_artifacts(
@@ -638,12 +666,28 @@ def _asr_provider(
             ),
             revision=profile.revision,
             runtime_variant=profile.runtime_variant,
+            runtime_root=_sherpa_runtime_import_root(runtime_files),
             endpoint_silence_ms=profile.endpoint_silence_ms,
             minimum_speech_ms=profile.minimum_speech_ms,
             confidence_threshold=profile.confidence_threshold,
             clock=clock,
         )
     raise RuntimeConfigurationError("runtime_profile_unsupported")
+
+
+def _sherpa_runtime_import_root(files: Sequence[VerifiedFile]) -> Path:
+    roots = {
+        parent.parent
+        for file in files
+        for parent in file.path.parents
+        if parent.name == "sherpa_onnx"
+    }
+    if len(roots) != 1:
+        raise ManifestError("sherpa runtime package root is invalid")
+    root = roots.pop()
+    if not (root / "sherpa_onnx/__init__.py").is_file():
+        raise ManifestError("sherpa runtime package root is invalid")
+    return root
 
 
 def _only_path(files: Sequence[VerifiedFile], label: str) -> Path:
@@ -706,4 +750,4 @@ async def _close_reverse(resources: Sequence[Any]) -> None:
                 await close()
 
 
-__all__ = ["SelectedRuntimeComponentFactory"]
+__all__ = ["DebugSourceRuntimeComponentFactory", "SelectedRuntimeComponentFactory"]

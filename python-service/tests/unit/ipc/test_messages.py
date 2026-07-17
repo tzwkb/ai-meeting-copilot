@@ -63,6 +63,33 @@ def test_nested_cursor_rejects_extra_key() -> None:
         CLIENT_COMMAND_ADAPTER.validate_python(payload)
 
 
+@pytest.mark.parametrize("name", ["pause-session.json", "end-session.json"])
+def test_lifecycle_command_requires_bounded_operation_id(name: str) -> None:
+    payload = _fixture(name)
+    del payload["operation_id"]
+    with pytest.raises(ValidationError):
+        CLIENT_COMMAND_ADAPTER.validate_python(payload)
+
+    payload = _fixture(name)
+    payload["operation_id"] = "x" * 65
+    with pytest.raises(ValidationError):
+        CLIENT_COMMAND_ADAPTER.validate_python(payload)
+
+
+def test_checkpoint_operation_id_is_not_valid_on_restore_event() -> None:
+    lifecycle = _fixture("checkpoint.json")
+    decoded = SERVER_EVENT_ADAPTER.validate_python(lifecycle)
+    assert decoded.operation_id == lifecycle["operation_id"]
+
+    del lifecycle["operation_id"]
+    assert SERVER_EVENT_ADAPTER.validate_python(lifecycle).operation_id is None
+
+    restored = _fixture("checkpoint-restored.json")
+    restored["operation_id"] = "pause-1"
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(restored)
+
+
 @pytest.mark.parametrize("name", ["transcript-final.json", "suggestion-final.json"])
 def test_events_require_session_scoped_identity(name: str) -> None:
     payload = _fixture(name)

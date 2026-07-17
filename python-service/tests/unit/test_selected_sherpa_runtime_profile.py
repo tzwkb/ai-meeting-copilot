@@ -140,12 +140,39 @@ async def test_benchmark_selected_sherpa_profile_serializes_and_reaches_factory(
         model_root,
         (VerifiedArtifact("sherpa-model", ("asr_model",), model_root, tuple(files)),),
     )
+    runtime_root = model_root / "runtime"
+    runtime_package = runtime_root / "sherpa_onnx"
+    runtime_package.mkdir(parents=True)
+    runtime_initializer = runtime_package / "__init__.py"
+    runtime_initializer.touch()
+    runtime_file = VerifiedFile(
+        runtime_initializer,
+        0,
+        "b" * 64,
+        ("asr_runtime_file",),
+    )
     runtime = VerifiedArtifactSet(
         "a" * 64,
-        model_root,
-        tuple(
-            VerifiedArtifact(role, (role,), model_root, ())
-            for role in ("asr_runtime", "embedding_runtime", "vector_runtime")
+        runtime_root,
+        (
+            VerifiedArtifact(
+                "asr-runtime",
+                ("asr_runtime",),
+                runtime_root,
+                (runtime_file,),
+            ),
+            VerifiedArtifact(
+                "embedding-runtime",
+                ("embedding_runtime",),
+                runtime_root,
+                (),
+            ),
+            VerifiedArtifact(
+                "vector-runtime",
+                ("vector_runtime",),
+                runtime_root,
+                (),
+            ),
         ),
     )
     configuration = RuntimeConfiguration(

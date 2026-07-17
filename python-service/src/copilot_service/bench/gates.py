@@ -68,21 +68,40 @@ def choose_retrieval(candidates: list[RetrievalCandidate]) -> GateDecision:
     if not passing:
         return GateDecision("blocked_retrieval", None, ("no candidate passed every hard gate",))
 
-    by_name = {candidate.name: candidate for candidate in passing}
-    e5 = by_name.get("e5-hybrid")
-    bge = by_name.get("bge-m3")
-    if e5 is not None and bge is not None:
+    all_by_name = {candidate.name: candidate for candidate in candidates}
+    e5_reference = all_by_name.get("e5-hybrid")
+    bge_candidates = [candidate for candidate in passing if candidate.name.startswith("bge-m3")]
+    eligible = [candidate for candidate in passing if not candidate.name.startswith("bge-m3")]
+    if e5_reference is not None and bge_candidates:
+        bge = max(bge_candidates, key=lambda item: item.macro_recall_at_5_percent)
         no_regression = all(
             bge_value >= e5_value - 2.0
             for bge_value, e5_value in zip(
-                _language_recalls(bge), _language_recalls(e5), strict=True
+                _language_recalls(bge), _language_recalls(e5_reference), strict=True
             )
         )
-        if bge.macro_recall_at_5_percent - e5.macro_recall_at_5_percent >= 3.0 and no_regression:
-            return GateDecision("selected", bge.name, ())
-        return GateDecision("selected", e5.name, ())
+        if (
+            bge.macro_recall_at_5_percent
+            - e5_reference.macro_recall_at_5_percent
+            >= 3.0
+            and no_regression
+        ):
+            eligible.extend(bge_candidates)
 
-    winner = max(passing, key=lambda item: item.macro_recall_at_5_percent)
+    if not eligible:
+        return GateDecision(
+            "blocked_retrieval",
+            None,
+            ("BGE-M3 did not clear the approved E5 replacement margin",),
+        )
+    winner = max(
+        eligible,
+        key=lambda item: (
+            item.macro_recall_at_5_percent,
+            item.citation_accuracy_percent,
+            -item.query_embedding_p95_ms,
+        ),
+    )
     return GateDecision("selected", winner.name, ())
 
 

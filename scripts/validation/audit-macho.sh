@@ -5,6 +5,7 @@ root=""
 required_arch=""
 max_minos=""
 self_test=false
+git_tracked=false
 script_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
 fail() {
@@ -14,6 +15,7 @@ fail() {
 
 usage() {
     printf 'usage: %s ROOT --require-arch ARCH --max-minos VERSION\n' "$0" >&2
+    printf '       %s ROOT --git-tracked --require-arch ARCH --max-minos VERSION\n' "$0" >&2
     printf '       %s --self-test --require-arch ARCH --max-minos VERSION\n' "$0" >&2
 }
 
@@ -66,8 +68,19 @@ audit_root() {
     done < <(find "$input_root" -type f -print0)
 }
 
+audit_git_tracked() {
+    local input_root="$1" relative path
+    [ -d "$input_root/.git" ] || git -C "$input_root" rev-parse --is-inside-work-tree \
+        >/dev/null 2>&1 || fail "not a Git worktree: $input_root"
+    while IFS= read -r -d '' relative; do
+        path="$input_root/$relative"
+        [ -f "$path" ] || continue
+        if file -b "$path" | grep -q 'Mach-O'; then audit_file "$path"; fi
+    done < <(git -C "$input_root" ls-files -co --exclude-standard -z)
+}
+
 run_self_test() {
-    local temporary_root compiler
+    local temporary_root compiler tracked_root
     temporary_root="$(mktemp -d)"
     trap "rm -rf '$temporary_root'" EXIT
     compiler="${CC:-clang}"
@@ -82,12 +95,29 @@ run_self_test() {
     if "$script_path" "$temporary_root/fail" --require-arch "$required_arch" --max-minos "$max_minos"; then
         fail "high-minimum-OS fixture unexpectedly passed"
     fi
+    tracked_root="$temporary_root/tracked"
+    mkdir -p "$tracked_root"
+    git -C "$tracked_root" init -q
+    printf '.build/\n' > "$tracked_root/.gitignore"
+    cp "$temporary_root/pass/nested/renamed-extension.fixture" "$tracked_root/pass.fixture"
+    mkdir -p "$tracked_root/.build"
+    cp "$temporary_root/fail/opaque.bin" "$tracked_root/.build/ignored-cache.bin"
+    git -C "$tracked_root" add .gitignore pass.fixture
+    "$script_path" "$tracked_root" --git-tracked \
+        --require-arch "$required_arch" --max-minos "$max_minos"
+    cp "$temporary_root/fail/opaque.bin" "$tracked_root/fail.bin"
+    git -C "$tracked_root" add fail.bin
+    if "$script_path" "$tracked_root" --git-tracked \
+        --require-arch "$required_arch" --max-minos "$max_minos"; then
+        fail "tracked high-minimum-OS fixture unexpectedly passed"
+    fi
     printf 'Mach-O audit self-test passed\n'
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --self-test) self_test=true; shift ;;
+        --git-tracked) git_tracked=true; shift ;;
         --require-arch) [ "$#" -ge 2 ] || { usage; exit 2; }; required_arch="$2"; shift 2 ;;
         --max-minos) [ "$#" -ge 2 ] || { usage; exit 2; }; max_minos="$2"; shift 2 ;;
         -*) usage; exit 2 ;;
@@ -97,9 +127,13 @@ done
 [ -n "$required_arch" ] || { usage; exit 2; }
 [ -n "$max_minos" ] || { usage; exit 2; }
 if [ "$self_test" = true ]; then
-    [ -z "$root" ] || { usage; exit 2; }
+    [ -z "$root" ] && [ "$git_tracked" = false ] || { usage; exit 2; }
     run_self_test
 else
     [ -n "$root" ] || { usage; exit 2; }
-    audit_root "$root"
+    if [ "$git_tracked" = true ]; then
+        audit_git_tracked "$root"
+    else
+        audit_root "$root"
+    fi
 fi

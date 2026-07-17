@@ -1,0 +1,82 @@
+import CopilotFeature
+import Foundation
+import Observation
+
+public enum MeetingControlStatus: String, Equatable, Sendable {
+    case idle
+    case starting
+    case active
+    case paused
+    case ending
+    case storageError
+    case error
+}
+
+@MainActor
+@Observable
+public final class SuggestionOverlayModel {
+    public private(set) var state: SuggestionState
+    public var isExpanded: Bool
+    public var opacity: Double
+    public var captureScope: CaptureScope
+    public var captureStatus: CaptureDisplayStatus
+    public var controlStatus: MeetingControlStatus
+    public var shortcutConflicts: [String: String]
+    @ObservationIgnored private var startAction: (@MainActor @Sendable () -> Void)?
+    @ObservationIgnored private var pauseResumeAction: (@MainActor @Sendable () -> Void)?
+    @ObservationIgnored private var endAction: (@MainActor @Sendable () -> Void)?
+    @ObservationIgnored private var forceGenerateAction: (@MainActor @Sendable () -> Void)?
+    @ObservationIgnored private var languageAction: (@MainActor @Sendable (AnswerLanguage) -> Void)?
+
+    public init(
+        state: SuggestionState = SuggestionState(),
+        isExpanded: Bool = false,
+        opacity: Double = 0.96,
+        captureScope: CaptureScope = .allSystemAudio,
+        captureStatus: CaptureDisplayStatus = .idle,
+        controlStatus: MeetingControlStatus = .idle,
+        shortcutConflicts: [String: String] = [:]
+    ) {
+        self.state = state
+        self.isExpanded = isExpanded
+        self.opacity = min(1, max(0.65, opacity))
+        self.captureScope = captureScope
+        self.captureStatus = captureStatus
+        self.controlStatus = controlStatus
+        self.shortcutConflicts = shortcutConflicts
+    }
+
+    public func send(_ action: SuggestionAction) {
+        SuggestionReducer.reduce(&state, action)
+    }
+
+    public func toggleExpanded() {
+        isExpanded.toggle()
+    }
+
+    public func configureMeetingActions(
+        start: @escaping @MainActor @Sendable () -> Void,
+        pauseResume: @escaping @MainActor @Sendable () -> Void,
+        end: @escaping @MainActor @Sendable () -> Void,
+        forceGenerate: @escaping @MainActor @Sendable () -> Void,
+        setLanguage: @escaping @MainActor @Sendable (AnswerLanguage) -> Void
+    ) {
+        startAction = start
+        pauseResumeAction = pauseResume
+        endAction = end
+        forceGenerateAction = forceGenerate
+        languageAction = setLanguage
+    }
+
+    public func startMeeting() { startAction?() }
+    public func pauseOrResumeMeeting() { pauseResumeAction?() }
+    public func endMeeting() { endAction?() }
+    public func forceGenerate() { forceGenerateAction?() }
+    public func selectLanguage(_ language: AnswerLanguage) {
+        if let languageAction {
+            languageAction(language)
+        } else {
+            send(.languageChanged(language))
+        }
+    }
+}

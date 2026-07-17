@@ -44,6 +44,25 @@ def test_bge_wins_only_for_three_point_macro_gain_without_language_regression() 
     assert choose_retrieval([e5, regressed]).winner == "e5-hybrid"
 
 
+def test_bge_cannot_bypass_margin_when_e5_hybrid_misses_a_hard_gate() -> None:
+    failing_e5 = RetrievalCandidate(
+        "e5-hybrid", 84.9, 92.0, 92.0, 94.0, 100.0, 80.0
+    )
+    e5_dense = RetrievalCandidate(
+        "e5-dense", 86.0, 90.0, 90.0, 94.0, 100.0, 80.0
+    )
+    bge = RetrievalCandidate("bge-m3", 87.0, 92.0, 92.0, 94.0, 100.0, 90.0)
+    assert choose_retrieval([failing_e5, e5_dense, bge]).winner == "e5-dense"
+
+
+def test_bge_dense_candidate_uses_the_same_replacement_gate() -> None:
+    e5 = RetrievalCandidate("e5-hybrid", 90.0, 90.0, 90.0, 94.0, 100.0, 80.0)
+    bge_dense = RetrievalCandidate(
+        "bge-m3-dense", 91.0, 91.0, 91.0, 95.0, 100.0, 70.0
+    )
+    assert choose_retrieval([e5, bge_dense]).winner == "e5-hybrid"
+
+
 def test_vector_store_prefers_local_then_edge_and_never_server() -> None:
     local = VectorStoreCandidate("local", "qdrant-client-local", 75.0, 0, 0, 3000.0)
     edge = VectorStoreCandidate("edge", "qdrant-edge-py", 60.0, 0, 0, 2000.0)

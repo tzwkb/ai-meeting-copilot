@@ -63,7 +63,7 @@ public enum AudioResetReason: String, Codable, Equatable, Sendable {
 
 public enum KnowledgeRootIdentityKind: String, Codable, Equatable, Sendable {
     case documentIdentifier = "document_identifier"
-    case canonicalPath = "canonical_path"
+    case launchFallback = "launch_fallback"
 }
 
 public enum HealthStatus: String, Codable, Equatable, Sendable {
@@ -203,10 +203,43 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
     }
 }
 
+public extension SuggestionEvent {
+    static func v1(
+        type: String,
+        sessionID: UUID,
+        utteranceID: String,
+        revision: UInt64,
+        requestID: String,
+        serviceEmittedMonotonicNanos: UInt64,
+        text: String,
+        evidenceStatus: EvidenceStatus,
+        knowledgeSourceIDs: [KnowledgeSourceID] = [],
+        meetingRefs: [MeetingRef] = [],
+        degraded: Bool = false,
+        endSequence: UInt64
+    ) -> SuggestionEvent {
+        SuggestionEvent(
+            protocolVersion: 1,
+            type: type,
+            sessionID: sessionID,
+            utteranceID: utteranceID,
+            revision: revision,
+            requestID: requestID,
+            serviceEmittedMonotonicNanos: serviceEmittedMonotonicNanos,
+            text: text,
+            evidenceStatus: evidenceStatus,
+            knowledgeSourceIDs: knowledgeSourceIDs,
+            meetingRefs: meetingRefs,
+            degraded: degraded,
+            endSequence: endSequence
+        )
+    }
+}
+
 public struct KnowledgeRootIdentity: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let rootUUID: UUID
-    public let volumeUUID: UUID
+    public let volumeUUID: UUID?
     public let identityKind: KnowledgeRootIdentityKind
     public let identityProofSHA256: String
     public let canonicalPathSHA256: String
@@ -214,6 +247,48 @@ public struct KnowledgeRootIdentity: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version", rootUUID = "root_uuid", volumeUUID = "volume_uuid"
         case identityKind = "identity_kind", identityProofSHA256 = "identity_proof_sha256"
         case canonicalPathSHA256 = "canonical_path_sha256"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard container.contains(.volumeUUID) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.volumeUUID,
+                .init(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "volume_uuid must be explicit, including null"
+                )
+            )
+        }
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        rootUUID = try container.decode(UUID.self, forKey: .rootUUID)
+        volumeUUID = try container.decodeIfPresent(UUID.self, forKey: .volumeUUID)
+        identityKind = try container.decode(
+            KnowledgeRootIdentityKind.self,
+            forKey: .identityKind
+        )
+        identityProofSHA256 = try container.decode(
+            String.self,
+            forKey: .identityProofSHA256
+        )
+        canonicalPathSHA256 = try container.decode(
+            String.self,
+            forKey: .canonicalPathSHA256
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(rootUUID, forKey: .rootUUID)
+        if let volumeUUID {
+            try container.encode(volumeUUID, forKey: .volumeUUID)
+        } else {
+            try container.encodeNil(forKey: .volumeUUID)
+        }
+        try container.encode(identityKind, forKey: .identityKind)
+        try container.encode(identityProofSHA256, forKey: .identityProofSHA256)
+        try container.encode(canonicalPathSHA256, forKey: .canonicalPathSHA256)
     }
 }
 
@@ -269,12 +344,34 @@ public struct CheckpointMessage: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String; public let meetingID: String
     public let ledgerGeneration: UInt64; public let lastAudioAck: SequenceCursor?
     public let latestSilence: SequenceCursor?; public let lastContextFinal: FinalRevisionCursor?
-    public let lastSuggestion: SuggestionCursor?
+    public let lastSuggestion: SuggestionCursor?; public let operationID: String?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, meetingID = "meeting_id"
         case ledgerGeneration = "ledger_generation", lastAudioAck = "last_audio_ack"
         case latestSilence = "latest_silence", lastContextFinal = "last_context_final"
-        case lastSuggestion = "last_suggestion"
+        case lastSuggestion = "last_suggestion", operationID = "operation_id"
+    }
+
+    public init(
+        protocolVersion: Int,
+        type: String,
+        meetingID: String,
+        ledgerGeneration: UInt64,
+        lastAudioAck: SequenceCursor?,
+        latestSilence: SequenceCursor?,
+        lastContextFinal: FinalRevisionCursor?,
+        lastSuggestion: SuggestionCursor?,
+        operationID: String? = nil
+    ) {
+        self.protocolVersion = protocolVersion
+        self.type = type
+        self.meetingID = meetingID
+        self.ledgerGeneration = ledgerGeneration
+        self.lastAudioAck = lastAudioAck
+        self.latestSilence = latestSilence
+        self.lastContextFinal = lastContextFinal
+        self.lastSuggestion = lastSuggestion
+        self.operationID = operationID
     }
 }
 
@@ -292,8 +389,10 @@ public struct RecoveryCommand: Codable, Equatable, Sendable {
 
 public struct SessionCommand: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String; public let sessionID: UUID
+    public let operationID: String
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, sessionID = "session_id"
+        case operationID = "operation_id"
     }
 }
 
@@ -406,6 +505,43 @@ public struct RetrievalStatusEvent: Codable, Equatable, Sendable {
     }
 }
 
+public struct KnowledgeEvidence: Codable, Equatable, Sendable {
+    public let sourceID: KnowledgeSourceID
+    public let documentID: String
+    public let documentRevision: String
+    public let relativePath: String
+    public let title: String
+    public let headingPath: [String]
+    public let sourceStartCharacter: UInt64
+    public let sourceEndCharacter: UInt64
+    public let content: String
+    public let contentHash: String
+    public let modifiedAt: String
+    public let score: Double
+
+    enum CodingKeys: String, CodingKey {
+        case sourceID = "source_id", documentID = "document_id"
+        case documentRevision = "document_revision", relativePath = "relative_path"
+        case title, headingPath = "heading_path"
+        case sourceStartCharacter = "source_start_char"
+        case sourceEndCharacter = "source_end_char"
+        case content, contentHash = "content_hash", modifiedAt = "modified_at", score
+    }
+}
+
+public struct EvidenceDetailEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let requestID: String
+    public let indexVersion: String
+    public let sources: [KnowledgeEvidence]
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, requestID = "request_id"
+        case indexVersion = "index_version", sources
+    }
+}
+
 public struct DegradedEvent: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String; public let component: String
     public let reason: String; public let recoverable: Bool
@@ -479,9 +615,31 @@ private func validateMeetingID(_ value: String, codingPath: [CodingKey]) throws 
 }
 
 private func validateCanonicalPath(_ value: String, codingPath: [CodingKey]) throws {
-    guard value.hasPrefix("/"), (value as NSString).standardizingPath == value else {
+    let components = value.dropFirst().split(
+        separator: "/",
+        omittingEmptySubsequences: false
+    )
+    guard value.hasPrefix("/"),
+          value == "/" || (
+              !value.hasSuffix("/")
+                  && components.allSatisfy {
+                      !$0.isEmpty && $0 != "." && $0 != ".."
+                  }
+          ) else {
         throw DecodingError.dataCorrupted(
             .init(codingPath: codingPath, debugDescription: "path must be absolute and canonical")
+        )
+    }
+}
+
+private func validateOperationID(_ value: String, codingPath: [CodingKey]) throws {
+    guard value.utf8.count <= 64,
+          value.range(
+            of: "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            options: .regularExpression
+          ) != nil else {
+        throw DecodingError.dataCorrupted(
+            .init(codingPath: codingPath, debugDescription: "invalid operation_id")
         )
     }
 }
@@ -495,6 +653,7 @@ private let checkpointKeys: Set<String> = [
     "protocol_version", "type", "meeting_id", "ledger_generation", "last_audio_ack",
     "latest_silence", "last_context_final", "last_suggestion",
 ]
+private let lifecycleCheckpointKeys = checkpointKeys.union(["operation_id"])
 
 private func validateCheckpointNesting(_ decoder: Decoder) throws {
     try decoder.validateObject("last_audio_ack", allowed: sequenceCursorKeys)
@@ -544,7 +703,7 @@ public extension SuggestionCursor {
 public extension KnowledgeRootIdentity {
     init(
         rootUUID: UUID,
-        volumeUUID: UUID,
+        volumeUUID: UUID?,
         identityKind: KnowledgeRootIdentityKind,
         identityProofSHA256: String,
         canonicalPathSHA256: String
@@ -627,6 +786,9 @@ public enum ClientCommand: Codable, Equatable, Sendable {
                 )
             }
             guard value.knowledgeRootIdentity.schemaVersion == 1,
+                  (value.knowledgeRootIdentity.identityKind == .documentIdentifier
+                      ? value.knowledgeRootIdentity.volumeUUID != nil
+                      : value.knowledgeRootIdentity.volumeUUID == nil),
                   value.knowledgeRootIdentity.identityProofSHA256.range(
                     of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
                   value.knowledgeRootIdentity.canonicalPathSHA256.range(
@@ -660,8 +822,11 @@ public enum ClientCommand: Codable, Equatable, Sendable {
             decoded = type == "resume_recovered_meeting"
                 ? .resumeRecoveredMeeting(value) : .archiveRecoveredMeeting(value)
         case "pause_session", "end_session":
-            try decoder.validateAllowedKeys(["protocol_version", "type", "session_id"])
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "session_id", "operation_id",
+            ])
             let value = try SessionCommand(from: decoder)
+            try validateOperationID(value.operationID, codingPath: decoder.codingPath)
             decoded = type == "pause_session" ? .pauseSession(value) : .endSession(value)
         case "set_language":
             try decoder.validateAllowedKeys(["protocol_version", "type", "session_id", "language"])
@@ -719,6 +884,7 @@ public enum ServerEvent: Codable, Equatable, Sendable {
     case transcriptPartial(TranscriptEvent)
     case transcriptFinal(TranscriptEvent)
     case retrievalStatus(RetrievalStatusEvent)
+    case evidenceDetail(EvidenceDetailEvent)
     case suggestionDelta(SuggestionEvent)
     case suggestionFinal(SuggestionEvent)
     case degraded(DegradedEvent)
@@ -764,12 +930,21 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                 "protocol_version", "type", "reset_id", "session_id", "resume_from_sequence",
             ])
             decoded = .audioResetAck(try AudioResetAckEvent(from: decoder))
-        case "checkpoint", "checkpoint_restored":
+        case "checkpoint":
+            try decoder.validateAllowedKeys(lifecycleCheckpointKeys)
+            try validateCheckpointNesting(decoder)
+            let value = try CheckpointMessage(from: decoder)
+            try validateMeetingID(value.meetingID, codingPath: decoder.codingPath)
+            if let operationID = value.operationID {
+                try validateOperationID(operationID, codingPath: decoder.codingPath)
+            }
+            decoded = .checkpoint(value)
+        case "checkpoint_restored":
             try decoder.validateAllowedKeys(checkpointKeys)
             try validateCheckpointNesting(decoder)
             let value = try CheckpointMessage(from: decoder)
             try validateMeetingID(value.meetingID, codingPath: decoder.codingPath)
-            decoded = type == "checkpoint" ? .checkpoint(value) : .checkpointRestored(value)
+            decoded = .checkpointRestored(value)
         case "transcript_partial", "transcript_final":
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "session_id", "utterance_id", "revision",
@@ -806,6 +981,36 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                 )
             }
             decoded = .retrievalStatus(value)
+        case "evidence_detail":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "request_id", "index_version", "sources",
+            ])
+            try decoder.validateObjectArray("sources", allowed: [
+                "source_id", "document_id", "document_revision", "relative_path", "title",
+                "heading_path", "source_start_char", "source_end_char", "content",
+                "content_hash", "modified_at", "score",
+            ])
+            let value = try EvidenceDetailEvent(from: decoder)
+            guard !value.requestID.isEmpty, !value.indexVersion.isEmpty,
+                  value.sources.count <= 5,
+                  value.sources.enumerated().allSatisfy({ index, source in
+                      source.sourceID.rawValue == "S\(index + 1)"
+                          && !source.relativePath.hasPrefix("/")
+                          && !source.relativePath.contains("\\")
+                          && !source.relativePath.split(separator: "/", omittingEmptySubsequences: false)
+                              .contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+                          && source.sourceStartCharacter <= source.sourceEndCharacter
+                          && source.score.isFinite
+                          && source.contentHash.range(
+                              of: "^[0-9a-f]{64}$", options: .regularExpression
+                          ) != nil
+                  }) else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "invalid evidence detail")
+                )
+            }
+            decoded = .evidenceDetail(value)
         case "suggestion_delta", "suggestion_final":
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "session_id", "utterance_id", "revision",
@@ -856,6 +1061,7 @@ public enum ServerEvent: Codable, Equatable, Sendable {
         case .checkpoint(let value), .checkpointRestored(let value): try value.encode(to: encoder)
         case .transcriptPartial(let value), .transcriptFinal(let value): try value.encode(to: encoder)
         case .retrievalStatus(let value): try value.encode(to: encoder)
+        case .evidenceDetail(let value): try value.encode(to: encoder)
         case .suggestionDelta(let value), .suggestionFinal(let value): try value.encode(to: encoder)
         case .degraded(let value): try value.encode(to: encoder)
         case .error(let value): try value.encode(to: encoder)
@@ -950,15 +1156,23 @@ public extension ClientCommand {
         ))
     }
 
-    static func pauseSession(sessionID: UUID) -> ClientCommand {
-        .pauseSession(SessionCommand(
-            protocolVersion: 1, type: "pause_session", sessionID: sessionID
+    static func pauseSession(sessionID: UUID, operationID: String) throws -> ClientCommand {
+        try validateOperationID(operationID, codingPath: [])
+        return .pauseSession(SessionCommand(
+            protocolVersion: 1,
+            type: "pause_session",
+            sessionID: sessionID,
+            operationID: operationID
         ))
     }
 
-    static func endSession(sessionID: UUID) -> ClientCommand {
-        .endSession(SessionCommand(
-            protocolVersion: 1, type: "end_session", sessionID: sessionID
+    static func endSession(sessionID: UUID, operationID: String) throws -> ClientCommand {
+        try validateOperationID(operationID, codingPath: [])
+        return .endSession(SessionCommand(
+            protocolVersion: 1,
+            type: "end_session",
+            sessionID: sessionID,
+            operationID: operationID
         ))
     }
 
