@@ -1,0 +1,1 @@
+{"protocol_version":1,"type":"audio_ack","acknowledged":{"session_id":"11111111-1111-1111-1111-111111111111","sequence":420},"latest_silence":{"session_id":"11111111-1111-1111-1111-111111111111","sequence":400}}

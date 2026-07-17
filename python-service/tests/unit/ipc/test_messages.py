@@ -1,0 +1,174 @@
+import json
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from copilot_service.domain.models import SuggestionEvent, TranscriptEvent
+from copilot_service.ipc.messages import CLIENT_COMMAND_ADAPTER, SERVER_EVENT_ADAPTER
+from tests.factories import me_final, remote_final, suggestion_final
+
+FIXTURE_ROOT = Path("../contracts/fixtures/control-v1")
+CLIENT_FIXTURES = {
+    "hello.json",
+    "configure-runtime.json",
+    "start-session.json",
+    "resume-checkpoint.json",
+    "list-recoverable-meetings.json",
+    "resume-recovered-meeting.json",
+    "archive-recovered-meeting.json",
+    "pause-session.json",
+    "end-session.json",
+    "set-language.json",
+    "force-generate.json",
+    "reset-audio-stream.json",
+    "heartbeat.json",
+}
+
+
+def test_transcript_fixture_rejects_unknown_fields() -> None:
+    payload = json.loads(Path("../contracts/fixtures/transcript-final-v1.json").read_text())
+    event = TranscriptEvent.model_validate(payload)
+    assert event.end_sequence == 420
+    payload["unexpected"] = True
+    try:
+        TranscriptEvent.model_validate(payload)
+    except ValueError:
+        return
+    raise AssertionError("unknown fields must be rejected")
+
+
+@pytest.mark.parametrize("path", sorted(FIXTURE_ROOT.glob("*.json")), ids=lambda p: p.name)
+def test_control_fixture_round_trips(path: Path) -> None:
+    payload = json.loads(path.read_text())
+    adapter = CLIENT_COMMAND_ADAPTER if path.name in CLIENT_FIXTURES else SERVER_EVENT_ADAPTER
+    decoded = adapter.validate_python(payload)
+    assert adapter.dump_python(decoded, mode="json") == payload
+
+
+@pytest.mark.parametrize("adapter", [CLIENT_COMMAND_ADAPTER, SERVER_EVENT_ADAPTER])
+def test_control_union_rejects_unknown_type(adapter: Any) -> None:
+    with pytest.raises(ValidationError):
+        adapter.validate_python({"protocol_version": 1, "type": "future_type"})
+
+
+def test_nested_cursor_rejects_extra_key() -> None:
+    payload = _fixture("resume-checkpoint.json")
+    payload["last_audio_ack"]["bare_sequence"] = 420
+    with pytest.raises(ValidationError):
+        CLIENT_COMMAND_ADAPTER.validate_python(payload)
+
+
+@pytest.mark.parametrize("name", ["transcript-final.json", "suggestion-final.json"])
+def test_events_require_session_scoped_identity(name: str) -> None:
+    payload = _fixture(name)
+    del payload["session_id"]
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(payload)
+
+
+def test_configure_runtime_rejects_noncanonical_and_secret_fields() -> None:
+    payload = _fixture("configure-runtime.json")
+    payload["knowledge_root"] += "/../Knowledge"
+    payload["llm"]["api_key"] = "must-not-cross-ipc"
+    with pytest.raises(ValidationError):
+        CLIENT_COMMAND_ADAPTER.validate_python(payload)
+
+
+def test_model_root_must_be_under_application_support() -> None:
+    payload = _fixture("configure-runtime.json")
+    payload["model_root"] = "/tmp/models"
+    with pytest.raises(ValidationError):
+        CLIENT_COMMAND_ADAPTER.validate_python(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid_value"),
+    [("knowledge_source_ids", ["M1"]), ("meeting_refs", [{
+        "ref_id": "S1",
+        "session_id": "11111111-1111-1111-1111-111111111111",
+        "utterance_id": "me:80:90",
+        "capture_end_monotonic_ns": 90_000_000,
+        "channel": "me",
+    }])],
+)
+def test_suggestion_keeps_knowledge_and_meeting_refs_separate(
+    field: str, invalid_value: object
+) -> None:
+    payload = _fixture("suggestion-final.json")
+    payload[field] = invalid_value
+    with pytest.raises(ValidationError):
+        SuggestionEvent.model_validate(payload)
+
+
+def test_grounded_suggestion_requires_knowledge_source() -> None:
+    payload = _fixture("suggestion-final.json")
+    payload["knowledge_source_ids"] = []
+    payload["meeting_refs"] = [
+        {
+            "ref_id": "M1",
+            "session_id": "11111111-1111-1111-1111-111111111111",
+            "utterance_id": "me:80:90",
+            "capture_end_monotonic_ns": 90_000_000,
+            "channel": "me",
+        }
+    ]
+    with pytest.raises(ValidationError):
+        SuggestionEvent.model_validate(payload)
+
+
+def test_capture_and_service_clocks_are_not_cross_compared() -> None:
+    payload = _fixture("transcript-final.json")
+    payload["capture_start_monotonic_ns"] = 9_000_000_000
+    payload["capture_end_monotonic_ns"] = 9_100_000_000
+    payload["service_emitted_monotonic_ns"] = 1
+    assert TranscriptEvent.model_validate(payload).service_emitted_monotonic_ns == 1
+
+
+def test_transcript_factories_are_deterministic_and_channel_scoped() -> None:
+    clock_overrides = {
+        "capture_start_monotonic_ns": 9_000_000_000,
+        "capture_end_monotonic_ns": 9_100_000_000,
+    }
+    first = remote_final(**clock_overrides)
+    second = remote_final(**clock_overrides)
+    microphone = me_final()
+    assert first == second
+    assert first.channel.value == "remote"
+    assert microphone.channel.value == "me"
+    assert first.capture_start_monotonic_ns < first.capture_end_monotonic_ns
+
+
+def test_suggestion_factory_keeps_source_namespaces_separate() -> None:
+    event = suggestion_final()
+    assert event.knowledge_source_ids == ("S1",)
+    assert event.meeting_refs[0].ref_id == "M1"
+
+
+def test_swift_fixture_mirror_matches_canonical_bytes_and_manifest() -> None:
+    repository_root = Path("..").resolve()
+    result = subprocess.run(
+        [sys.executable, "scripts/contracts/sync-swift-fixtures.py", "--check"],
+        cwd=repository_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+    mirror = repository_root / "native/Packages/MeetingCopilotKit/Tests/CopilotIPCTests/Resources/control-v1"
+    manifest_lines = (mirror / "manifest.sha256").read_text().splitlines()
+    canonical_files = sorted(FIXTURE_ROOT.glob("*.json"))
+    assert len(manifest_lines) == len(canonical_files)
+    for source, manifest_line in zip(canonical_files, manifest_lines, strict=True):
+        expected_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        assert manifest_line == f"{expected_hash}  {source.name}"
+        assert (mirror / source.name).read_bytes() == source.read_bytes()
+
+
+def _fixture(name: str) -> dict[str, Any]:
+    return json.loads((FIXTURE_ROOT / name).read_text())

@@ -1,0 +1,978 @@
+import Foundation
+
+public enum AudioChannel: String, Codable, Equatable, Sendable {
+    case remote
+    case me
+}
+
+public enum AudioFrameFlag: UInt16, Codable, Equatable, Sendable {
+    case replay = 0x0001
+    case noTrigger = 0x0002
+    case discontinuity = 0x0004
+}
+
+public struct AudioFrameHeader: Codable, Equatable, Sendable {
+    public let channel: AudioChannel
+    public let flags: UInt16
+    public let sequence: UInt64
+    public let captureMonotonicNanos: UInt64
+    public let sampleCount: UInt32
+    public let payloadBytes: UInt32
+    enum CodingKeys: String, CodingKey {
+        case channel, flags, sequence
+        case captureMonotonicNanos = "capture_monotonic_ns"
+        case sampleCount = "sample_count", payloadBytes = "payload_bytes"
+    }
+
+    public init(
+        channel: AudioChannel,
+        flags: UInt16,
+        sequence: UInt64,
+        captureMonotonicNanos: UInt64,
+        sampleCount: UInt32,
+        payloadBytes: UInt32
+    ) {
+        self.channel = channel
+        self.flags = flags
+        self.sequence = sequence
+        self.captureMonotonicNanos = captureMonotonicNanos
+        self.sampleCount = sampleCount
+        self.payloadBytes = payloadBytes
+    }
+}
+
+public enum KnowledgeSourceID: String, Codable, Equatable, Sendable {
+    case s1 = "S1", s2 = "S2", s3 = "S3", s4 = "S4", s5 = "S5"
+}
+
+public enum MeetingReferenceID: String, Codable, Equatable, Sendable {
+    case m1 = "M1", m2 = "M2", m3 = "M3", m4 = "M4"
+}
+
+public enum EvidenceStatus: String, Codable, Equatable, Sendable {
+    case grounded
+    case noKnowledgeEvidence = "no_knowledge_evidence"
+}
+
+public enum AudioResetReason: String, Codable, Equatable, Sendable {
+    case replayOverflow = "replay_overflow"
+    case captureOverrun = "capture_overrun"
+    case deviceChange = "device_change"
+    case clockDiscontinuity = "clock_discontinuity"
+}
+
+public enum KnowledgeRootIdentityKind: String, Codable, Equatable, Sendable {
+    case documentIdentifier = "document_identifier"
+    case canonicalPath = "canonical_path"
+}
+
+public struct SequenceCursor: Codable, Equatable, Sendable {
+    public let sessionID: UUID
+    public let sequence: UInt64
+    enum CodingKeys: String, CodingKey { case sessionID = "session_id", sequence }
+}
+
+public struct FinalRevisionCursor: Codable, Equatable, Sendable {
+    public let sessionID: UUID
+    public let utteranceID: String
+    public let revision: UInt64
+    public let endSequence: UInt64
+    enum CodingKeys: String, CodingKey {
+        case sessionID = "session_id", utteranceID = "utterance_id", revision
+        case endSequence = "end_sequence"
+    }
+}
+
+public struct SuggestionCursor: Codable, Equatable, Sendable {
+    public let sessionID: UUID
+    public let triggerUtteranceID: String
+    public let triggerRevision: UInt64
+    public let endSequence: UInt64
+    enum CodingKeys: String, CodingKey {
+        case sessionID = "session_id", triggerUtteranceID = "trigger_utterance_id"
+        case triggerRevision = "trigger_revision", endSequence = "end_sequence"
+    }
+}
+
+public struct MeetingRef: Codable, Equatable, Sendable {
+    public let refID: MeetingReferenceID
+    public let sessionID: UUID
+    public let utteranceID: String
+    public let captureEndMonotonicNanos: UInt64
+    public let channel: AudioChannel
+    enum CodingKeys: String, CodingKey {
+        case refID = "ref_id", sessionID = "session_id", utteranceID = "utterance_id"
+        case captureEndMonotonicNanos = "capture_end_monotonic_ns", channel
+    }
+}
+
+public struct TranscriptEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let sessionID: UUID
+    public let utteranceID: String
+    public let revision: UInt64
+    public let requestID: String?
+    public let serviceEmittedMonotonicNanos: UInt64
+    public let channel: AudioChannel
+    public let startSequence: UInt64
+    public let endSequence: UInt64
+    public let captureStartMonotonicNanos: UInt64
+    public let captureEndMonotonicNanos: UInt64
+    public let text: String
+    public let language: String
+    public let confidence: Double
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, sessionID = "session_id"
+        case utteranceID = "utterance_id", revision, requestID = "request_id"
+        case serviceEmittedMonotonicNanos = "service_emitted_monotonic_ns", channel
+        case startSequence = "start_sequence", endSequence = "end_sequence"
+        case captureStartMonotonicNanos = "capture_start_monotonic_ns"
+        case captureEndMonotonicNanos = "capture_end_monotonic_ns", text, language, confidence
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(protocolVersion, forKey: .protocolVersion)
+        try container.encode(type, forKey: .type)
+        try container.encode(sessionID, forKey: .sessionID)
+        try container.encode(utteranceID, forKey: .utteranceID)
+        try container.encode(revision, forKey: .revision)
+        if let requestID { try container.encode(requestID, forKey: .requestID) }
+        else { try container.encodeNil(forKey: .requestID) }
+        try container.encode(serviceEmittedMonotonicNanos, forKey: .serviceEmittedMonotonicNanos)
+        try container.encode(channel, forKey: .channel)
+        try container.encode(startSequence, forKey: .startSequence)
+        try container.encode(endSequence, forKey: .endSequence)
+        try container.encode(captureStartMonotonicNanos, forKey: .captureStartMonotonicNanos)
+        try container.encode(captureEndMonotonicNanos, forKey: .captureEndMonotonicNanos)
+        try container.encode(text, forKey: .text)
+        try container.encode(language, forKey: .language)
+        try container.encode(confidence, forKey: .confidence)
+    }
+}
+
+public struct SuggestionEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let sessionID: UUID
+    public let utteranceID: String
+    public let revision: UInt64
+    public let requestID: String?
+    public let serviceEmittedMonotonicNanos: UInt64
+    public let text: String
+    public let evidenceStatus: EvidenceStatus
+    public let knowledgeSourceIDs: [KnowledgeSourceID]
+    public let meetingRefs: [MeetingRef]
+    public let degraded: Bool
+    public let endSequence: UInt64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, sessionID = "session_id"
+        case utteranceID = "utterance_id", revision, requestID = "request_id"
+        case serviceEmittedMonotonicNanos = "service_emitted_monotonic_ns", text
+        case evidenceStatus = "evidence_status", knowledgeSourceIDs = "knowledge_source_ids"
+        case meetingRefs = "meeting_refs", degraded, endSequence = "end_sequence"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(protocolVersion, forKey: .protocolVersion)
+        try container.encode(type, forKey: .type)
+        try container.encode(sessionID, forKey: .sessionID)
+        try container.encode(utteranceID, forKey: .utteranceID)
+        try container.encode(revision, forKey: .revision)
+        if let requestID { try container.encode(requestID, forKey: .requestID) }
+        else { try container.encodeNil(forKey: .requestID) }
+        try container.encode(serviceEmittedMonotonicNanos, forKey: .serviceEmittedMonotonicNanos)
+        try container.encode(text, forKey: .text)
+        try container.encode(evidenceStatus, forKey: .evidenceStatus)
+        try container.encode(knowledgeSourceIDs, forKey: .knowledgeSourceIDs)
+        try container.encode(meetingRefs, forKey: .meetingRefs)
+        try container.encode(degraded, forKey: .degraded)
+        try container.encode(endSequence, forKey: .endSequence)
+    }
+}
+
+public struct KnowledgeRootIdentity: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let rootUUID: UUID
+    public let volumeUUID: UUID
+    public let identityKind: KnowledgeRootIdentityKind
+    public let identityProofSHA256: String
+    public let canonicalPathSHA256: String
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version", rootUUID = "root_uuid", volumeUUID = "volume_uuid"
+        case identityKind = "identity_kind", identityProofSHA256 = "identity_proof_sha256"
+        case canonicalPathSHA256 = "canonical_path_sha256"
+    }
+}
+
+public struct LLMConfiguration: Codable, Equatable, Sendable {
+    public let providerID: String
+    public let baseURL: String
+    public let modelID: String
+    public let contextWindowTokens: Int
+    public let connectTimeoutMilliseconds: Int
+    public let totalTimeoutMilliseconds: Int
+    public let credentialReferenceID: String
+    enum CodingKeys: String, CodingKey {
+        case providerID = "provider_id", baseURL = "base_url", modelID = "model_id"
+        case contextWindowTokens = "context_window_tokens"
+        case connectTimeoutMilliseconds = "connect_timeout_ms"
+        case totalTimeoutMilliseconds = "total_timeout_ms"
+        case credentialReferenceID = "credential_reference_id"
+    }
+}
+
+public struct HelloCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String
+    public let clientName: String; public let clientVersion: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, clientName = "client_name"
+        case clientVersion = "client_version"
+    }
+}
+
+public struct ConfigureRuntimeCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String
+    public let knowledgeRoot: String; public let knowledgeRootIdentity: KnowledgeRootIdentity
+    public let meetingOutputRoot: String; public let modelRoot: String
+    public let llm: LLMConfiguration; public let adaptiveQualityEnabled: Bool
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, knowledgeRoot = "knowledge_root"
+        case knowledgeRootIdentity = "knowledge_root_identity"
+        case meetingOutputRoot = "meeting_output_root", modelRoot = "model_root", llm
+        case adaptiveQualityEnabled = "adaptive_quality_enabled"
+    }
+}
+
+public struct StartSessionCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let sessionID: UUID
+    public let meetingTitle: String; public let language: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, sessionID = "session_id"
+        case meetingTitle = "meeting_title", language
+    }
+}
+
+public struct CheckpointMessage: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let meetingID: String
+    public let ledgerGeneration: UInt64; public let lastAudioAck: SequenceCursor?
+    public let latestSilence: SequenceCursor?; public let lastContextFinal: FinalRevisionCursor?
+    public let lastSuggestion: SuggestionCursor?
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, meetingID = "meeting_id"
+        case ledgerGeneration = "ledger_generation", lastAudioAck = "last_audio_ack"
+        case latestSilence = "latest_silence", lastContextFinal = "last_context_final"
+        case lastSuggestion = "last_suggestion"
+    }
+}
+
+public struct EmptyCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String
+    enum CodingKeys: String, CodingKey { case protocolVersion = "protocol_version", type }
+}
+
+public struct RecoveryCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let meetingID: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, meetingID = "meeting_id"
+    }
+}
+
+public struct SessionCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let sessionID: UUID
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, sessionID = "session_id"
+    }
+}
+
+public struct SetLanguageCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let sessionID: UUID
+    public let language: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, sessionID = "session_id", language
+    }
+}
+
+public struct ForceGenerateCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let sessionID: UUID
+    public let requestID: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, sessionID = "session_id"
+        case requestID = "request_id"
+    }
+}
+
+public struct ResetAudioStreamCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let resetID: String
+    public let sessionID: UUID; public let droppedAfterSequence: UInt64?
+    public let resumeFromSequence: UInt64; public let reason: AudioResetReason
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, resetID = "reset_id"
+        case sessionID = "session_id", droppedAfterSequence = "dropped_after_sequence"
+        case resumeFromSequence = "resume_from_sequence", reason
+    }
+}
+
+public struct HeartbeatCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let heartbeatID: String
+    public let clientMonotonicNanos: UInt64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, heartbeatID = "heartbeat_id"
+        case clientMonotonicNanos = "client_monotonic_ns"
+    }
+}
+
+public struct ReadyEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let serviceVersion: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, serviceVersion = "service_version"
+    }
+}
+
+public struct ConfigAppliedEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let configRevision: UInt64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, configRevision = "config_revision"
+    }
+}
+
+public struct RecoverableMeeting: Codable, Equatable, Sendable {
+    public let meetingID: String; public let title: String; public let ledgerGeneration: UInt64
+    enum CodingKeys: String, CodingKey {
+        case meetingID = "meeting_id", title, ledgerGeneration = "ledger_generation"
+    }
+}
+
+public struct RecoverableMeetingsEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String
+    public let meetings: [RecoverableMeeting]
+    enum CodingKeys: String, CodingKey { case protocolVersion = "protocol_version", type, meetings }
+}
+
+public struct HealthEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let status: String
+    public let serviceMonotonicNanos: UInt64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, status
+        case serviceMonotonicNanos = "service_monotonic_ns"
+    }
+}
+
+public struct HeartbeatAckEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let heartbeatID: String
+    public let serviceMonotonicNanos: UInt64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, heartbeatID = "heartbeat_id"
+        case serviceMonotonicNanos = "service_monotonic_ns"
+    }
+}
+
+public struct AudioAckEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String
+    public let acknowledged: SequenceCursor; public let latestSilence: SequenceCursor?
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, acknowledged
+        case latestSilence = "latest_silence"
+    }
+}
+
+public struct AudioResetAckEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let resetID: String
+    public let sessionID: UUID; public let resumeFromSequence: UInt64
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, resetID = "reset_id"
+        case sessionID = "session_id", resumeFromSequence = "resume_from_sequence"
+    }
+}
+
+public struct RetrievalStatusEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let requestID: String
+    public let status: String; public let knowledgeSourceIDs: [KnowledgeSourceID]
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, requestID = "request_id", status
+        case knowledgeSourceIDs = "knowledge_source_ids"
+    }
+}
+
+public struct DegradedEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let component: String
+    public let reason: String; public let recoverable: Bool
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, component, reason, recoverable
+    }
+}
+
+public struct ErrorEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int; public let type: String; public let code: String
+    public let message: String; public let retryable: Bool
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, code, message, retryable
+    }
+}
+
+private struct AnyCodingKey: CodingKey, Hashable {
+    let stringValue: String
+    let intValue: Int? = nil
+    init(_ value: String) { stringValue = value }
+    init?(stringValue: String) { self.init(stringValue) }
+    init?(intValue: Int) { return nil }
+}
+
+private extension Decoder {
+    func validateAllowedKeys(_ allowed: Set<String>) throws {
+        let container = try self.container(keyedBy: AnyCodingKey.self)
+        let unknown = Set(container.allKeys.map(\.stringValue)).subtracting(allowed)
+        guard unknown.isEmpty else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: codingPath, debugDescription: "unknown fields: \(unknown.sorted())")
+            )
+        }
+    }
+
+    func validateObject(_ name: String, allowed: Set<String>) throws {
+        let key = AnyCodingKey(name)
+        let container = try self.container(keyedBy: AnyCodingKey.self)
+        guard container.contains(key), try !container.decodeNil(forKey: key) else { return }
+        try container.superDecoder(forKey: key).validateAllowedKeys(allowed)
+    }
+
+    func validateObjectArray(_ name: String, allowed: Set<String>) throws {
+        let key = AnyCodingKey(name)
+        let container = try self.container(keyedBy: AnyCodingKey.self)
+        guard container.contains(key), try !container.decodeNil(forKey: key) else { return }
+        var values = try container.nestedUnkeyedContainer(forKey: key)
+        while !values.isAtEnd {
+            try values.superDecoder().validateAllowedKeys(allowed)
+        }
+    }
+}
+
+private func validateProtocol(_ decoder: Decoder) throws -> String {
+    let container = try decoder.container(keyedBy: AnyCodingKey.self)
+    guard try container.decode(Int.self, forKey: AnyCodingKey("protocol_version"))
+        == Int(BuildIdentity.protocolVersion) else {
+        throw DecodingError.dataCorrupted(
+            .init(codingPath: decoder.codingPath, debugDescription: "unsupported protocol version")
+        )
+    }
+    return try container.decode(String.self, forKey: AnyCodingKey("type"))
+}
+
+private func validateMeetingID(_ value: String, codingPath: [CodingKey]) throws {
+    guard !value.isEmpty, !value.contains("/"), !value.contains("\\"), value != ".", value != ".." else {
+        throw DecodingError.dataCorrupted(
+            .init(codingPath: codingPath, debugDescription: "meeting_id must not be a path")
+        )
+    }
+}
+
+private func validateCanonicalPath(_ value: String, codingPath: [CodingKey]) throws {
+    guard value.hasPrefix("/"), (value as NSString).standardizingPath == value else {
+        throw DecodingError.dataCorrupted(
+            .init(codingPath: codingPath, debugDescription: "path must be absolute and canonical")
+        )
+    }
+}
+
+private let sequenceCursorKeys: Set<String> = ["session_id", "sequence"]
+private let finalCursorKeys: Set<String> = ["session_id", "utterance_id", "revision", "end_sequence"]
+private let suggestionCursorKeys: Set<String> = [
+    "session_id", "trigger_utterance_id", "trigger_revision", "end_sequence",
+]
+private let checkpointKeys: Set<String> = [
+    "protocol_version", "type", "meeting_id", "ledger_generation", "last_audio_ack",
+    "latest_silence", "last_context_final", "last_suggestion",
+]
+
+private func validateCheckpointNesting(_ decoder: Decoder) throws {
+    try decoder.validateObject("last_audio_ack", allowed: sequenceCursorKeys)
+    try decoder.validateObject("latest_silence", allowed: sequenceCursorKeys)
+    try decoder.validateObject("last_context_final", allowed: finalCursorKeys)
+    try decoder.validateObject("last_suggestion", allowed: suggestionCursorKeys)
+}
+
+public extension SequenceCursor {
+    static func v1(sessionID: UUID, sequence: UInt64) -> SequenceCursor {
+        SequenceCursor(sessionID: sessionID, sequence: sequence)
+    }
+}
+
+public extension FinalRevisionCursor {
+    static func v1(
+        sessionID: UUID,
+        utteranceID: String,
+        revision: UInt64,
+        endSequence: UInt64
+    ) -> FinalRevisionCursor {
+        FinalRevisionCursor(
+            sessionID: sessionID,
+            utteranceID: utteranceID,
+            revision: revision,
+            endSequence: endSequence
+        )
+    }
+}
+
+public extension SuggestionCursor {
+    static func v1(
+        sessionID: UUID,
+        triggerUtteranceID: String,
+        triggerRevision: UInt64,
+        endSequence: UInt64
+    ) -> SuggestionCursor {
+        SuggestionCursor(
+            sessionID: sessionID,
+            triggerUtteranceID: triggerUtteranceID,
+            triggerRevision: triggerRevision,
+            endSequence: endSequence
+        )
+    }
+}
+
+public extension KnowledgeRootIdentity {
+    init(
+        rootUUID: UUID,
+        volumeUUID: UUID,
+        identityKind: KnowledgeRootIdentityKind,
+        identityProofSHA256: String,
+        canonicalPathSHA256: String
+    ) {
+        self.schemaVersion = 1
+        self.rootUUID = rootUUID
+        self.volumeUUID = volumeUUID
+        self.identityKind = identityKind
+        self.identityProofSHA256 = identityProofSHA256
+        self.canonicalPathSHA256 = canonicalPathSHA256
+    }
+}
+
+public extension LLMConfiguration {
+    static func v1(
+        providerID: String,
+        baseURL: String,
+        modelID: String,
+        contextWindowTokens: Int,
+        connectTimeoutMilliseconds: Int,
+        totalTimeoutMilliseconds: Int,
+        credentialReferenceID: String
+    ) -> LLMConfiguration {
+        LLMConfiguration(
+            providerID: providerID,
+            baseURL: baseURL,
+            modelID: modelID,
+            contextWindowTokens: contextWindowTokens,
+            connectTimeoutMilliseconds: connectTimeoutMilliseconds,
+            totalTimeoutMilliseconds: totalTimeoutMilliseconds,
+            credentialReferenceID: credentialReferenceID
+        )
+    }
+}
+
+public enum ClientCommand: Codable, Equatable, Sendable {
+    case hello(HelloCommand)
+    case configureRuntime(ConfigureRuntimeCommand)
+    case startSession(StartSessionCommand)
+    case resumeCheckpoint(CheckpointMessage)
+    case listRecoverableMeetings(EmptyCommand)
+    case resumeRecoveredMeeting(RecoveryCommand)
+    case archiveRecoveredMeeting(RecoveryCommand)
+    case pauseSession(SessionCommand)
+    case endSession(SessionCommand)
+    case setLanguage(SetLanguageCommand)
+    case forceGenerate(ForceGenerateCommand)
+    case resetAudioStream(ResetAudioStreamCommand)
+    case heartbeat(HeartbeatCommand)
+
+    public init(from decoder: Decoder) throws {
+        let type = try validateProtocol(decoder)
+        let decoded: ClientCommand
+        switch type {
+        case "hello":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "client_name", "client_version"])
+            decoded = .hello(try HelloCommand(from: decoder))
+        case "configure_runtime":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "knowledge_root", "knowledge_root_identity",
+                "meeting_output_root", "model_root", "llm", "adaptive_quality_enabled",
+            ])
+            try decoder.validateObject("knowledge_root_identity", allowed: [
+                "schema_version", "root_uuid", "volume_uuid", "identity_kind",
+                "identity_proof_sha256", "canonical_path_sha256",
+            ])
+            try decoder.validateObject("llm", allowed: [
+                "provider_id", "base_url", "model_id", "context_window_tokens",
+                "connect_timeout_ms", "total_timeout_ms", "credential_reference_id",
+            ])
+            let value = try ConfigureRuntimeCommand(from: decoder)
+            try validateCanonicalPath(value.knowledgeRoot, codingPath: decoder.codingPath)
+            try validateCanonicalPath(value.meetingOutputRoot, codingPath: decoder.codingPath)
+            try validateCanonicalPath(value.modelRoot, codingPath: decoder.codingPath)
+            let applicationSupport = NSHomeDirectory() + "/Library/Application Support"
+            guard value.modelRoot.hasPrefix(applicationSupport + "/") else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "model_root must be under Application Support")
+                )
+            }
+            guard value.knowledgeRootIdentity.schemaVersion == 1,
+                  value.knowledgeRootIdentity.identityProofSHA256.range(
+                    of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  value.knowledgeRootIdentity.canonicalPathSHA256.range(
+                    of: "^[0-9a-f]{64}$", options: .regularExpression) != nil,
+                  value.llm.contextWindowTokens >= 2_048,
+                  value.llm.connectTimeoutMilliseconds > 0,
+                  value.llm.totalTimeoutMilliseconds >= value.llm.connectTimeoutMilliseconds else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath, debugDescription: "invalid runtime configuration")
+                )
+            }
+            decoded = .configureRuntime(value)
+        case "start_session":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "session_id", "meeting_title", "language",
+            ])
+            decoded = .startSession(try StartSessionCommand(from: decoder))
+        case "resume_checkpoint":
+            try decoder.validateAllowedKeys(checkpointKeys)
+            try validateCheckpointNesting(decoder)
+            let value = try CheckpointMessage(from: decoder)
+            try validateMeetingID(value.meetingID, codingPath: decoder.codingPath)
+            decoded = .resumeCheckpoint(value)
+        case "list_recoverable_meetings":
+            try decoder.validateAllowedKeys(["protocol_version", "type"])
+            decoded = .listRecoverableMeetings(try EmptyCommand(from: decoder))
+        case "resume_recovered_meeting", "archive_recovered_meeting":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "meeting_id"])
+            let value = try RecoveryCommand(from: decoder)
+            try validateMeetingID(value.meetingID, codingPath: decoder.codingPath)
+            decoded = type == "resume_recovered_meeting"
+                ? .resumeRecoveredMeeting(value) : .archiveRecoveredMeeting(value)
+        case "pause_session", "end_session":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "session_id"])
+            let value = try SessionCommand(from: decoder)
+            decoded = type == "pause_session" ? .pauseSession(value) : .endSession(value)
+        case "set_language":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "session_id", "language"])
+            decoded = .setLanguage(try SetLanguageCommand(from: decoder))
+        case "force_generate":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "session_id", "request_id"])
+            decoded = .forceGenerate(try ForceGenerateCommand(from: decoder))
+        case "reset_audio_stream":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "reset_id", "session_id", "dropped_after_sequence",
+                "resume_from_sequence", "reason",
+            ])
+            decoded = .resetAudioStream(try ResetAudioStreamCommand(from: decoder))
+        case "heartbeat":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "heartbeat_id", "client_monotonic_ns",
+            ])
+            decoded = .heartbeat(try HeartbeatCommand(from: decoder))
+        default:
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "unknown command type")
+            )
+        }
+        self = decoded
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case .hello(let value): try value.encode(to: encoder)
+        case .configureRuntime(let value): try value.encode(to: encoder)
+        case .startSession(let value): try value.encode(to: encoder)
+        case .resumeCheckpoint(let value): try value.encode(to: encoder)
+        case .listRecoverableMeetings(let value): try value.encode(to: encoder)
+        case .resumeRecoveredMeeting(let value), .archiveRecoveredMeeting(let value):
+            try value.encode(to: encoder)
+        case .pauseSession(let value), .endSession(let value): try value.encode(to: encoder)
+        case .setLanguage(let value): try value.encode(to: encoder)
+        case .forceGenerate(let value): try value.encode(to: encoder)
+        case .resetAudioStream(let value): try value.encode(to: encoder)
+        case .heartbeat(let value): try value.encode(to: encoder)
+        }
+    }
+}
+
+public enum ServerEvent: Codable, Equatable, Sendable {
+    case ready(ReadyEvent)
+    case configApplied(ConfigAppliedEvent)
+    case recoverableMeetings(RecoverableMeetingsEvent)
+    case health(HealthEvent)
+    case heartbeatAck(HeartbeatAckEvent)
+    case audioAck(AudioAckEvent)
+    case audioResetAck(AudioResetAckEvent)
+    case checkpoint(CheckpointMessage)
+    case checkpointRestored(CheckpointMessage)
+    case transcriptPartial(TranscriptEvent)
+    case transcriptFinal(TranscriptEvent)
+    case retrievalStatus(RetrievalStatusEvent)
+    case suggestionDelta(SuggestionEvent)
+    case suggestionFinal(SuggestionEvent)
+    case degraded(DegradedEvent)
+    case error(ErrorEvent)
+
+    public init(from decoder: Decoder) throws {
+        let type = try validateProtocol(decoder)
+        let decoded: ServerEvent
+        switch type {
+        case "ready":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "service_version"])
+            decoded = .ready(try ReadyEvent(from: decoder))
+        case "config_applied":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "config_revision"])
+            decoded = .configApplied(try ConfigAppliedEvent(from: decoder))
+        case "recoverable_meetings":
+            try decoder.validateAllowedKeys(["protocol_version", "type", "meetings"])
+            try decoder.validateObjectArray("meetings", allowed: ["meeting_id", "title", "ledger_generation"])
+            let value = try RecoverableMeetingsEvent(from: decoder)
+            for meeting in value.meetings {
+                try validateMeetingID(meeting.meetingID, codingPath: decoder.codingPath)
+            }
+            decoded = .recoverableMeetings(value)
+        case "health":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "status", "service_monotonic_ns",
+            ])
+            decoded = .health(try HealthEvent(from: decoder))
+        case "heartbeat_ack":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "heartbeat_id", "service_monotonic_ns",
+            ])
+            decoded = .heartbeatAck(try HeartbeatAckEvent(from: decoder))
+        case "audio_ack":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "acknowledged", "latest_silence",
+            ])
+            try decoder.validateObject("acknowledged", allowed: sequenceCursorKeys)
+            try decoder.validateObject("latest_silence", allowed: sequenceCursorKeys)
+            decoded = .audioAck(try AudioAckEvent(from: decoder))
+        case "audio_reset_ack":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "reset_id", "session_id", "resume_from_sequence",
+            ])
+            decoded = .audioResetAck(try AudioResetAckEvent(from: decoder))
+        case "checkpoint", "checkpoint_restored":
+            try decoder.validateAllowedKeys(checkpointKeys)
+            try validateCheckpointNesting(decoder)
+            let value = try CheckpointMessage(from: decoder)
+            try validateMeetingID(value.meetingID, codingPath: decoder.codingPath)
+            decoded = type == "checkpoint" ? .checkpoint(value) : .checkpointRestored(value)
+        case "transcript_partial", "transcript_final":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "session_id", "utterance_id", "revision",
+                "request_id", "service_emitted_monotonic_ns", "channel", "start_sequence",
+                "end_sequence", "capture_start_monotonic_ns", "capture_end_monotonic_ns",
+                "text", "language", "confidence",
+            ])
+            let value = try TranscriptEvent(from: decoder)
+            guard value.captureStartMonotonicNanos <= value.captureEndMonotonicNanos,
+                  value.startSequence <= value.endSequence else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath, debugDescription: "invalid transcript interval")
+                )
+            }
+            decoded = type == "transcript_partial"
+                ? .transcriptPartial(value) : .transcriptFinal(value)
+        case "retrieval_status":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "request_id", "status", "knowledge_source_ids",
+            ])
+            decoded = .retrievalStatus(try RetrievalStatusEvent(from: decoder))
+        case "suggestion_delta", "suggestion_final":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "session_id", "utterance_id", "revision",
+                "request_id", "service_emitted_monotonic_ns", "text", "evidence_status",
+                "knowledge_source_ids", "meeting_refs", "degraded", "end_sequence",
+            ])
+            try decoder.validateObjectArray("meeting_refs", allowed: [
+                "ref_id", "session_id", "utterance_id", "capture_end_monotonic_ns", "channel",
+            ])
+            let value = try SuggestionEvent(from: decoder)
+            let expected: EvidenceStatus = value.knowledgeSourceIDs.isEmpty
+                ? .noKnowledgeEvidence : .grounded
+            guard value.evidenceStatus == expected else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "evidence_status must derive from S sources")
+                )
+            }
+            decoded = type == "suggestion_delta"
+                ? .suggestionDelta(value) : .suggestionFinal(value)
+        case "degraded":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "component", "reason", "recoverable",
+            ])
+            decoded = .degraded(try DegradedEvent(from: decoder))
+        case "error":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "code", "message", "retryable",
+            ])
+            decoded = .error(try ErrorEvent(from: decoder))
+        default:
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "unknown server event type")
+            )
+        }
+        self = decoded
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case .ready(let value): try value.encode(to: encoder)
+        case .configApplied(let value): try value.encode(to: encoder)
+        case .recoverableMeetings(let value): try value.encode(to: encoder)
+        case .health(let value): try value.encode(to: encoder)
+        case .heartbeatAck(let value): try value.encode(to: encoder)
+        case .audioAck(let value): try value.encode(to: encoder)
+        case .audioResetAck(let value): try value.encode(to: encoder)
+        case .checkpoint(let value), .checkpointRestored(let value): try value.encode(to: encoder)
+        case .transcriptPartial(let value), .transcriptFinal(let value): try value.encode(to: encoder)
+        case .retrievalStatus(let value): try value.encode(to: encoder)
+        case .suggestionDelta(let value), .suggestionFinal(let value): try value.encode(to: encoder)
+        case .degraded(let value): try value.encode(to: encoder)
+        case .error(let value): try value.encode(to: encoder)
+        }
+    }
+}
+
+public extension ClientCommand {
+    static func hello(clientName: String, clientVersion: String) -> ClientCommand {
+        .hello(HelloCommand(
+            protocolVersion: 1, type: "hello", clientName: clientName,
+            clientVersion: clientVersion
+        ))
+    }
+
+    static func configureRuntime(
+        knowledgeRoot: String,
+        knowledgeRootIdentity: KnowledgeRootIdentity,
+        meetingOutputRoot: String,
+        modelRoot: String,
+        llm: LLMConfiguration,
+        adaptiveQualityEnabled: Bool
+    ) throws -> ClientCommand {
+        try validateCanonicalPath(knowledgeRoot, codingPath: [])
+        try validateCanonicalPath(meetingOutputRoot, codingPath: [])
+        try validateCanonicalPath(modelRoot, codingPath: [])
+        let applicationSupport = NSHomeDirectory() + "/Library/Application Support/"
+        guard modelRoot.hasPrefix(applicationSupport), llm.contextWindowTokens >= 2_048,
+              llm.connectTimeoutMilliseconds > 0,
+              llm.totalTimeoutMilliseconds >= llm.connectTimeoutMilliseconds else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: [], debugDescription: "invalid runtime configuration")
+            )
+        }
+        return .configureRuntime(ConfigureRuntimeCommand(
+            protocolVersion: 1,
+            type: "configure_runtime",
+            knowledgeRoot: knowledgeRoot,
+            knowledgeRootIdentity: knowledgeRootIdentity,
+            meetingOutputRoot: meetingOutputRoot,
+            modelRoot: modelRoot,
+            llm: llm,
+            adaptiveQualityEnabled: adaptiveQualityEnabled
+        ))
+    }
+
+    static func startSession(sessionID: UUID, meetingTitle: String, language: String) -> ClientCommand {
+        .startSession(StartSessionCommand(
+            protocolVersion: 1, type: "start_session", sessionID: sessionID,
+            meetingTitle: meetingTitle, language: language
+        ))
+    }
+
+    static func resumeCheckpoint(
+        meetingID: String,
+        ledgerGeneration: UInt64,
+        lastAudioAck: SequenceCursor?,
+        latestSilence: SequenceCursor?,
+        lastContextFinal: FinalRevisionCursor?,
+        lastSuggestion: SuggestionCursor?
+    ) throws -> ClientCommand {
+        try validateMeetingID(meetingID, codingPath: [])
+        return .resumeCheckpoint(CheckpointMessage(
+            protocolVersion: 1,
+            type: "resume_checkpoint",
+            meetingID: meetingID,
+            ledgerGeneration: ledgerGeneration,
+            lastAudioAck: lastAudioAck,
+            latestSilence: latestSilence,
+            lastContextFinal: lastContextFinal,
+            lastSuggestion: lastSuggestion
+        ))
+    }
+
+    static func listRecoverableMeetings() -> ClientCommand {
+        .listRecoverableMeetings(EmptyCommand(
+            protocolVersion: 1, type: "list_recoverable_meetings"
+        ))
+    }
+
+    static func resumeRecoveredMeeting(meetingID: String) throws -> ClientCommand {
+        try validateMeetingID(meetingID, codingPath: [])
+        return .resumeRecoveredMeeting(RecoveryCommand(
+            protocolVersion: 1, type: "resume_recovered_meeting", meetingID: meetingID
+        ))
+    }
+
+    static func archiveRecoveredMeeting(meetingID: String) throws -> ClientCommand {
+        try validateMeetingID(meetingID, codingPath: [])
+        return .archiveRecoveredMeeting(RecoveryCommand(
+            protocolVersion: 1, type: "archive_recovered_meeting", meetingID: meetingID
+        ))
+    }
+
+    static func pauseSession(sessionID: UUID) -> ClientCommand {
+        .pauseSession(SessionCommand(
+            protocolVersion: 1, type: "pause_session", sessionID: sessionID
+        ))
+    }
+
+    static func endSession(sessionID: UUID) -> ClientCommand {
+        .endSession(SessionCommand(
+            protocolVersion: 1, type: "end_session", sessionID: sessionID
+        ))
+    }
+
+    static func setLanguage(sessionID: UUID, language: String) -> ClientCommand {
+        .setLanguage(SetLanguageCommand(
+            protocolVersion: 1, type: "set_language", sessionID: sessionID, language: language
+        ))
+    }
+
+    static func forceGenerate(sessionID: UUID, requestID: String) -> ClientCommand {
+        .forceGenerate(ForceGenerateCommand(
+            protocolVersion: 1, type: "force_generate", sessionID: sessionID, requestID: requestID
+        ))
+    }
+
+    static func resetAudioStream(
+        resetID: String,
+        sessionID: UUID,
+        droppedAfterSequence: UInt64?,
+        resumeFromSequence: UInt64,
+        reason: AudioResetReason
+    ) -> ClientCommand {
+        .resetAudioStream(ResetAudioStreamCommand(
+            protocolVersion: 1,
+            type: "reset_audio_stream",
+            resetID: resetID,
+            sessionID: sessionID,
+            droppedAfterSequence: droppedAfterSequence,
+            resumeFromSequence: resumeFromSequence,
+            reason: reason
+        ))
+    }
+
+    static func heartbeat(heartbeatID: String, clientMonotonicNanos: UInt64) -> ClientCommand {
+        .heartbeat(HeartbeatCommand(
+            protocolVersion: 1,
+            type: "heartbeat",
+            heartbeatID: heartbeatID,
+            clientMonotonicNanos: clientMonotonicNanos
+        ))
+    }
+}
