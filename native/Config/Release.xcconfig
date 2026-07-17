@@ -1,0 +1,2 @@
+#include "Base.xcconfig"
+ENABLE_HARDENED_RUNTIME = YES

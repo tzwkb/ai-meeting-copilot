@@ -1,0 +1,28 @@
+name: MeetingCopilot
+options:
+  bundleIdPrefix: com.tzwkb
+packages:
+  MeetingCopilotKit:
+    path: Packages/MeetingCopilotKit
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: 14.2
+    SWIFT_VERSION: 6.0
+targets:
+  MeetingCopilot:
+    type: application
+    platform: macOS
+    sources: [App]
+    dependencies:
+      - package: MeetingCopilotKit
+        product: CopilotCore
+    configFiles:
+      Debug: Config/Debug.xcconfig
+      Release: Config/Release.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tzwkb.meetingcopilot
+        CODE_SIGN_ENTITLEMENTS: Config/MeetingCopilot.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSAudioCaptureUsageDescription: Capture meeting audio for live suggestions.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Capture your microphone as meeting context.

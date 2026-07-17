@@ -6,6 +6,15 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+benchmarks/fixtures/private/
+benchmarks/reports/*
+!benchmarks/reports/.gitkeep
+artifacts/
+native/build/
+native/DerivedData/
+native/MeetingCopilot.xcodeproj/
+python-service/.venv/
+config/runtime-profile.json.tmp
 dist/
 build/
 *.log
