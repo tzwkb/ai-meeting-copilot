@@ -103,6 +103,7 @@ async def test_provider_can_explicitly_disable_deepseek_thinking() -> None:
     [
         ("deepseek", "deepseek-v4-flash", "disabled"),
         ("DEEPSEEK", "deepseek-v4-pro", "disabled"),
+        ("deepseek", "DEEPSEEK-V4-FLASH", "provider_default"),
         ("deepseek", "deepseek-chat", "provider_default"),
         ("compatible", "deepseek-v4-flash", "provider_default"),
     ],

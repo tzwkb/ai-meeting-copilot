@@ -26,5 +26,23 @@ Collection failed because `_first_draft_thinking_mode` and the typed
 - Explicit `thinking_mode="disabled"` adds
   `{"thinking":{"type":"disabled"}}` to the OpenAI-format request body.
 - `provider_default` emits no vendor-specific field.
-- Runtime composition selects `disabled` only for the DeepSeek V4 Flash/Pro
-  first-draft path.
+- Runtime composition selects `disabled` only for the exact DeepSeek V4
+  Flash/Pro first-draft path.
+- When adaptive quality is enabled, runtime composition creates a distinct
+  provider-default quality generator. The coordinator uses it only after the
+  fast generator completes, so the first draft stays non-thinking without
+  constraining the optional quality pass.
+
+## Review follow-up
+
+The first review rejected reuse of one disabled-thinking provider for both
+stages. The follow-up introduced separate fast and quality generators, retained
+case-sensitive exact model matching, and added:
+
+- a coordinator test proving one fast call and one distinct quality call;
+- a production-factory test proving `disabled` and `provider_default` configs
+  reach their respective generators;
+- an exact-model casing boundary test.
+
+Follow-up validation: 21 focused/relevant tests passed, Ruff passed, strict
+mypy passed across 93 source files, and `git diff --check` passed.

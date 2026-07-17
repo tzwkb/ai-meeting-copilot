@@ -77,7 +77,7 @@ def _first_draft_thinking_mode(
 ) -> Literal["provider_default", "disabled"]:
     if (
         provider_id.casefold() == "deepseek"
-        and model_id.casefold() in {"deepseek-v4-flash", "deepseek-v4-pro"}
+        and model_id in {"deepseek-v4-flash", "deepseek-v4-pro"}
     ):
         return "disabled"
     return "provider_default"
@@ -408,6 +408,10 @@ class SelectedRuntimeComponentFactory:
 
             if credentials.get(configuration.llm.credential_reference_id) is None:
                 raise RuntimeConfigurationError("credential_unavailable")
+            fast_thinking_mode = _first_draft_thinking_mode(
+                configuration.llm.provider_id,
+                configuration.llm.model_id,
+            )
             llm = OpenAICompatibleProvider(
                 OpenAICompatibleConfig(
                     provider_id=configuration.llm.provider_id,
@@ -418,10 +422,7 @@ class SelectedRuntimeComponentFactory:
                         configuration.llm.connect_timeout_ms / 1_000
                     ),
                     total_timeout_seconds=configuration.llm.total_timeout_ms / 1_000,
-                    thinking_mode=_first_draft_thinking_mode(
-                        configuration.llm.provider_id,
-                        configuration.llm.model_id,
-                    ),
+                    thinking_mode=fast_thinking_mode,
                 ),
                 credentials,
             )
@@ -432,6 +433,32 @@ class SelectedRuntimeComponentFactory:
                 first_sentence_deadline_seconds=min(1.0, total_deadline),
                 total_deadline_seconds=total_deadline,
             )
+            quality_generator = None
+            if (
+                configuration.adaptive_quality_enabled
+                and fast_thinking_mode == "disabled"
+            ):
+                quality_llm = OpenAICompatibleProvider(
+                    OpenAICompatibleConfig(
+                        provider_id=configuration.llm.provider_id,
+                        base_url=configuration.llm.base_url,
+                        model_id=configuration.llm.model_id,
+                        credential_reference_id=(
+                            configuration.llm.credential_reference_id
+                        ),
+                        connect_timeout_seconds=(
+                            configuration.llm.connect_timeout_ms / 1_000
+                        ),
+                        total_timeout_seconds=total_deadline,
+                    ),
+                    credentials,
+                )
+                resources.append(quality_llm)
+                quality_generator = AnswerGenerator(
+                    quality_llm,
+                    first_sentence_deadline_seconds=total_deadline,
+                    total_deadline_seconds=total_deadline,
+                )
             return RuntimeComponents(
                 speech=speech,
                 embedding_provider=indexer.embedding_queue,
@@ -440,6 +467,7 @@ class SelectedRuntimeComponentFactory:
                 indexer=knowledge,
                 clock=clock,
                 closeables=tuple(resources),
+                quality_generator=quality_generator,
             )
         except asyncio.CancelledError:
             await _close_reverse(resources)

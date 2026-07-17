@@ -57,6 +57,11 @@ class _Closeable:
         return None
 
 
+class _RecordedLLM(_Closeable):
+    def __init__(self, config, _credentials, recorded: list[object]) -> None:
+        recorded.append(config)
+
+
 @pytest.mark.asyncio
 async def test_benchmark_selected_sherpa_profile_serializes_and_reaches_factory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -158,15 +163,15 @@ async def test_benchmark_selected_sherpa_profile_serializes_and_reaches_factory(
         meeting_output_root=output_root,
         model_root=model_root,
         llm=LLMRuntimeSettings(
-            provider_id="test-llm",
-            base_url="https://example.invalid",
-            model_id="test-model",
+            provider_id="deepseek",
+            base_url="https://api.deepseek.com",
+            model_id="deepseek-v4-flash",
             context_window_tokens=8192,
             connect_timeout_ms=300,
             total_timeout_ms=1500,
-            credential_reference_id="test-llm",
+            credential_reference_id="deepseek",
         ),
-        adaptive_quality_enabled=False,
+        adaptive_quality_enabled=True,
         index_exclusions=ExclusionRules(meeting_output_directory=output_root),
     )
     monkeypatch.setattr(
@@ -177,10 +182,15 @@ async def test_benchmark_selected_sherpa_profile_serializes_and_reaches_factory(
     monkeypatch.setattr(runtime_factory, "VersionedVectorStore", lambda **_: _Closeable())
     monkeypatch.setattr(runtime_factory, "KnowledgeIndexer", lambda **_: _Indexer())
     monkeypatch.setattr(runtime_factory, "HybridRetriever", lambda **_: object())
-    monkeypatch.setattr(runtime_factory, "OpenAICompatibleProvider", lambda *_: _Closeable())
+    llm_configs: list[object] = []
+    monkeypatch.setattr(
+        runtime_factory,
+        "OpenAICompatibleProvider",
+        lambda config, credentials: _RecordedLLM(config, credentials, llm_configs),
+    )
     monkeypatch.setattr(runtime_factory, "AnswerGenerator", lambda *_, **__: object())
     credentials = CredentialVault()
-    credentials.install("test-llm", "test-key")
+    credentials.install("deepseek", "test-key")
 
     components = await runtime_factory.SelectedRuntimeComponentFactory().create(
         configuration, credentials, object()  # type: ignore[arg-type]
@@ -188,5 +198,10 @@ async def test_benchmark_selected_sherpa_profile_serializes_and_reaches_factory(
     try:
         assert isinstance(components.speech._provider, SherpaZipformerProvider)
         assert components.speech._provider.runtime_variant == "fp32"
+        assert [config.thinking_mode for config in llm_configs] == [
+            "disabled",
+            "provider_default",
+        ]
+        assert components.quality_generator is not None
     finally:
         await runtime_factory._close_reverse(components.closeables)
