@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "e5": {
+      "model_id": "intfloat/multilingual-e5-small",
+      "repository": "https://huggingface.co/intfloat/multilingual-e5-small",
+      "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+      "tokenizer_revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+      "files": [
+        {
+          "path": "model.onnx",
+          "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/model.onnx",
+          "size": 470268510,
+          "sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665"
+        },
+        {
+          "path": "tokenizer.json",
+          "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/tokenizer.json",
+          "size": 17082730,
+          "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+        }
+      ],
+      "license": {
+        "id": "MIT",
+        "text_sha256": "904dc4d8749877f1dba1cda48200d2462dccbeb7c134d5e4ef6fa75e0198c8fe",
+        "url": "https://raw.githubusercontent.com/microsoft/unilm/833df7e7832e5064a281131ee64a481afa8e5b95/LICENSE"
+      }
+    },
+    "ml_ane_transformers": {
+      "repository": "https://github.com/apple/ml-ane-transformers.git",
+      "revision": "da64000fa56cc85b0859bc17cb16a3d753b8304a",
+      "license": {
+        "id": "Apple-Sample-Code-License",
+        "text_sha256": "b9fa90793e5f064484378d70b25ce536fd3426c80be3d63eedfcb8831bf1c8fe",
+        "url": "https://raw.githubusercontent.com/apple/ml-ane-transformers/da64000fa56cc85b0859bc17cb16a3d753b8304a/LICENSE.md"
+      }
+    },
+    "sherpa_onnx": {
+      "repository": "https://github.com/k2-fsa/sherpa-onnx.git",
+      "revision": "142807252687d81b40d6315f23470a1512a00de3",
+      "version": "1.13.4",
+      "license": {
+        "id": "Apache-2.0",
+        "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "url": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.4/LICENSE"
+      }
+    },
+    "sherpa_zipformer_bilingual": {
+      "repository": "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+      "revision": "98590b7ed6443e77b714204da2757d75e1a642f4",
+      "license": {
+        "id": "Apache-2.0",
+        "text_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "url": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.13.4/LICENSE"
+      },
+      "files": {
+        "decoder_fp32": {
+          "path": "decoder-epoch-99-avg-1.onnx",
+          "size": 13876452,
+          "sha256": "2e3b5ec371f8899ee6acd829fd753ba45772df57a91bdf37cde3136354e7db7d"
+        },
+        "decoder_int8": {
+          "path": "decoder-epoch-99-avg-1.int8.onnx",
+          "size": 13091040,
+          "sha256": "1a70c593d71e53f023f5f55b0b4cfff5055abb786ee3992e5f63dc2e273cc4fa"
+        },
+        "encoder_fp32": {
+          "path": "encoder-epoch-99-avg-1.onnx",
+          "size": 330083505,
+          "sha256": "709f0ed53a734b7942f170127e7547b566cb29c4afc5e67719f314c3d63ccb10"
+        },
+        "encoder_int8": {
+          "path": "encoder-epoch-99-avg-1.int8.onnx",
+          "size": 181895032,
+          "sha256": "8fa764187a261844f859d7143ebaa563af5d10adfece4c18a8f414c88cba2a9b"
+        },
+        "joiner_fp32": {
+          "path": "joiner-epoch-99-avg-1.onnx",
+          "size": 12833618,
+          "sha256": "5f2adc585dd1bec6421c8bb8660d2a73fc8b9ceb24491ef51399ba2a2f0fc31b"
+        },
+        "joiner_int8": {
+          "path": "joiner-epoch-99-avg-1.int8.onnx",
+          "size": 3228404,
+          "sha256": "1ed689c5ed19dbaa725d9d191bb4822b5f4855a39e1ffd28cbc1f340d25b2ee0"
+        },
+        "tokens": {
+          "path": "tokens.txt",
+          "size": 56317,
+          "git_blob_sha1": "980dd6cd2d71532898b1eac4a4ac9a91302083b6"
+        }
+      }
+    },
+    "whisper_cpp": {
+      "repository": "https://github.com/ggml-org/whisper.cpp.git",
+      "revision": "a8d002cfd879315632a579e73f0148d06959de36",
+      "version": "1.7.6",
+      "license": {
+        "id": "MIT",
+        "text_sha256": "e562a2ddfaf8280537795ac5ecd34e3012b6582a147ef69ba6a6a5c08c84757d",
+        "url": "https://raw.githubusercontent.com/ggml-org/whisper.cpp/a8d002cfd879315632a579e73f0148d06959de36/LICENSE"
+      }
+    },
+    "whisper_large_v3_turbo_q5_0": {
+      "repository": "https://huggingface.co/ggerganov/whisper.cpp",
+      "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "license": {
+        "id": "MIT",
+        "text_sha256": "e562a2ddfaf8280537795ac5ecd34e3012b6582a147ef69ba6a6a5c08c84757d",
+        "url": "https://raw.githubusercontent.com/ggml-org/whisper.cpp/a8d002cfd879315632a579e73f0148d06959de36/LICENSE"
+      },
+      "file": {
+        "path": "ggml-large-v3-turbo-q5_0.bin",
+        "size": 574041195,
+        "sha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+      }
+    }
+  }
+}
