@@ -13,6 +13,7 @@ from copilot_service.bench.vector_store import (
     PreparedVectorStage,
     SyntheticVectorWorkload,
     VectorBenchmarkConfig,
+    benchmark_candidate,
     load_config,
     run_prepared,
 )
@@ -20,6 +21,7 @@ from copilot_service.vector.models import IndexSchema, SparseVector, VectorHit
 
 
 LICENSE = LicenseRecord("Apache-2.0", "a" * 64, "https://example.invalid/license")
+SECRET_PAYLOAD_TEXT = "private customer payload must not enter diagnostics"
 
 
 class MemoryStore:
@@ -52,6 +54,35 @@ class MemoryStore:
 
     async def aclose(self) -> None:
         pass
+
+
+class CountingMemoryStore(MemoryStore):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.upsert_calls = 0
+
+    async def upsert(self, version, points) -> None:
+        self.upsert_calls += 1
+        await super().upsert(version, points)
+
+
+class DiagnosticFailureStore(MemoryStore):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.dense_calls = 0
+        self.upsert_calls = 0
+
+    async def search_dense(self, version, vector, limit):
+        self.dense_calls += 1
+        if self.dense_calls > 1:
+            raise ValueError(SECRET_PAYLOAD_TEXT)
+        return await super().search_dense(version, vector, limit)
+
+    async def upsert(self, version, points) -> None:
+        self.upsert_calls += 1
+        if self.upsert_calls > 1:
+            raise RuntimeError(SECRET_PAYLOAD_TEXT)
+        await super().upsert(version, points)
 
 
 def runtime_distribution(tmp_path: Path) -> RuntimeDistribution:
@@ -95,6 +126,67 @@ def write_lock(repository: Path, distribution: RuntimeDistribution) -> None:
         ),
         encoding="utf-8",
     )
+
+
+@pytest.mark.asyncio
+async def test_query_only_control_uses_identical_queries_without_running_updates(
+    tmp_path: Path,
+) -> None:
+    store = CountingMemoryStore(tmp_path)
+    measurement = await benchmark_candidate(
+        name="qdrant-client-local",
+        store=store,
+        workload=SyntheticVectorWorkload(
+            IndexSchema("v1", 2, "test-embedding", "chunk-schema"),
+            document_count=10,
+            payload_text_bytes=100,
+        ),
+        config=VectorBenchmarkConfig(query_count=5, update_cycle_count=2, worker_count=2),
+        run_updates=False,
+    )
+
+    assert store.upsert_calls == 1
+    assert measurement.query_errors == 0
+    assert measurement.update_visibility_failures == 0
+    assert measurement.evaluated_sample_ids == tuple(
+        f"qdrant-client-local.q{index:04d}" for index in range(5)
+    )
+
+
+@pytest.mark.asyncio
+async def test_worker_failures_retain_safe_diagnostics_outside_release_report(
+    tmp_path: Path,
+) -> None:
+    measurement = await benchmark_candidate(
+        name="qdrant-client-local",
+        store=DiagnosticFailureStore(tmp_path),
+        workload=SyntheticVectorWorkload(
+            IndexSchema("v1", 2, "test-embedding", "chunk-schema"),
+            document_count=1,
+            payload_text_bytes=10,
+        ),
+        config=VectorBenchmarkConfig(query_count=1, update_cycle_count=1, worker_count=1),
+    )
+
+    assert measurement.query_errors == 1
+    assert measurement.update_visibility_failures == 1
+    diagnostics = {value.sample_id: value for value in measurement.failure_diagnostics}
+    assert set(diagnostics) == {"qdrant-client-local.q0000", "qdrant-client-local.u0000"}
+    assert diagnostics["qdrant-client-local.q0000"].exception_type == "builtins.ValueError"
+    assert diagnostics["qdrant-client-local.u0000"].exception_type == "builtins.RuntimeError"
+    for diagnostic in diagnostics.values():
+        assert diagnostic.traceback.startswith("Traceback (most recent call last):\n")
+        assert "test_vector_store_stage.py" in diagnostic.traceback
+        assert SECRET_PAYLOAD_TEXT not in diagnostic.traceback
+
+    failure_text = measurement.failure_diagnostic_text()
+    assert all(sample_id in failure_text for sample_id in diagnostics)
+    assert "builtins.ValueError" in failure_text
+    assert "builtins.RuntimeError" in failure_text
+    assert SECRET_PAYLOAD_TEXT not in failure_text
+    report_text = json.dumps(measurement.as_report_candidate(), sort_keys=True)
+    assert "failure_diagnostics" not in report_text
+    assert SECRET_PAYLOAD_TEXT not in report_text
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ import resource
 import sys
 import tempfile
 import time
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -114,6 +115,13 @@ class PreparedCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class CandidateFailureDiagnostic:
+    sample_id: str
+    exception_type: str
+    traceback: str
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateMeasurement:
     name: CandidateKind
     timings_ms: tuple[float, ...]
@@ -122,6 +130,7 @@ class CandidateMeasurement:
     rss_mb: float
     failing_sample_ids: tuple[str, ...]
     evaluated_sample_ids: tuple[str, ...]
+    failure_diagnostics: tuple[CandidateFailureDiagnostic, ...] = ()
 
     @property
     def gate_value(self) -> VectorStoreCandidate:
@@ -146,6 +155,13 @@ class CandidateMeasurement:
             "resource_metrics": {"rss_mb": self.rss_mb},
             "failing_sample_ids": list(self.failing_sample_ids),
         }
+
+    def failure_diagnostic_text(self) -> str:
+        return "\n\n".join(
+            f"sample_id={value.sample_id} exception_type={value.exception_type}\n"
+            f"{value.traceback.rstrip()}"
+            for value in self.failure_diagnostics
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,12 +364,18 @@ async def benchmark_candidate(
     store: Any,
     workload: SyntheticVectorWorkload,
     config: VectorBenchmarkConfig,
+    run_updates: bool = True,
 ) -> CandidateMeasurement:
     query_ids = tuple(f"{name}.q{index:04d}" for index in range(config.query_count))
-    update_ids = tuple(f"{name}.u{index:04d}" for index in range(config.update_cycle_count))
+    update_ids = (
+        tuple(f"{name}.u{index:04d}" for index in range(config.update_cycle_count))
+        if run_updates
+        else ()
+    )
     evaluated = (*query_ids, *update_ids)
     timings: list[float] = []
     failures: list[str] = []
+    diagnostics: list[CandidateFailureDiagnostic] = []
     query_errors = 0
     visibility_errors = 0
     try:
@@ -379,9 +401,10 @@ async def benchmark_candidate(
                 try:
                     await store.search_dense(workload.schema.index_version, dense, 20)
                     await store.search_sparse(workload.schema.index_version, sparse, 20)
-                except Exception:
+                except Exception as error:
                     query_errors += 1
                     failures.append(sample_id)
+                    diagnostics.append(_safe_failure_diagnostic(sample_id, error))
                 finally:
                     timings.append((time.perf_counter_ns() - started) / 1_000_000)
 
@@ -402,16 +425,18 @@ async def benchmark_candidate(
                     if {hit.chunk_id for hit in inserted} != {new_point.chunk_id} or removed:
                         visibility_errors += 1
                         failures.append(sample_id)
-                except Exception:
+                except Exception as error:
                     visibility_errors += 1
                     failures.append(sample_id)
+                    diagnostics.append(_safe_failure_diagnostic(sample_id, error))
 
-        workers = [asyncio.create_task(query_worker()) for _ in range(config.worker_count)]
-        updater = asyncio.create_task(update_worker())
-        await asyncio.gather(*workers, updater)
+        tasks = [asyncio.create_task(query_worker()) for _ in range(config.worker_count)]
+        if run_updates:
+            tasks.append(asyncio.create_task(update_worker()))
+        await asyncio.gather(*tasks)
     except Exception:
         query_errors = config.query_count
-        visibility_errors = config.update_cycle_count
+        visibility_errors = len(update_ids)
         failures = list(evaluated)
         if not timings:
             timings = [1_000_000.0] * config.query_count
@@ -428,6 +453,7 @@ async def benchmark_candidate(
         rss_mb=_rss_mb(),
         failing_sample_ids=tuple(sorted(set(failures))),
         evaluated_sample_ids=evaluated,
+        failure_diagnostics=tuple(diagnostics),
     )
 
 
@@ -478,6 +504,20 @@ def _point(
         index_version=workload.schema.index_version,
         dense=dense,
         sparse=sparse,
+    )
+
+
+def _safe_failure_diagnostic(
+    sample_id: str, error: Exception
+) -> CandidateFailureDiagnostic:
+    error_type = type(error)
+    return CandidateFailureDiagnostic(
+        sample_id=sample_id,
+        exception_type=f"{error_type.__module__}.{error_type.__qualname__}",
+        traceback=(
+            "Traceback (most recent call last):\n"
+            + "".join(traceback.format_tb(error.__traceback__))
+        ),
     )
 
 

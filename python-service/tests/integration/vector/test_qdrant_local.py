@@ -13,6 +13,18 @@ from copilot_service.vector.models import IndexSchema, SparseVector, VectorPoint
 from copilot_service.vector.qdrant_local import QdrantLocalStore
 
 
+STRESS_WORKLOAD = SyntheticVectorWorkload(
+    IndexSchema("stressv1", 384, "test-embedding", "chunk-schema"),
+    document_count=500,
+    payload_text_bytes=1024**2,
+)
+STRESS_CONFIG = VectorBenchmarkConfig(
+    query_count=1_000,
+    update_cycle_count=100,
+    worker_count=8,
+)
+
+
 def point(chunk: str, dense: tuple[float, ...]) -> VectorPoint:
     return VectorPoint(
         chunk_id=hashlib.sha256(chunk.encode()).hexdigest(),
@@ -64,24 +76,33 @@ async def test_local_store_persists_named_dense_and_sparse_vectors(tmp_path) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_local_store_serializes_concurrent_queries_and_updates(tmp_path) -> None:
-    measurement = await benchmark_candidate(
+async def test_local_store_update_contention_adds_at_most_twenty_ms(tmp_path) -> None:
+    # Both fresh stores get identical seed data and ten warmups; baseline-first is conservative.
+    query_only = await benchmark_candidate(
         name="qdrant-client-local",
-        store=QdrantLocalStore(tmp_path / "qdrant-stress"),
-        workload=SyntheticVectorWorkload(
-            IndexSchema("stressv1", 384, "test-embedding", "chunk-schema"),
-            document_count=500,
-            payload_text_bytes=1024**2,
-        ),
-        config=VectorBenchmarkConfig(
-            query_count=1_000,
-            update_cycle_count=100,
-            worker_count=8,
-        ),
+        store=QdrantLocalStore(tmp_path / "qdrant-query-only"),
+        workload=STRESS_WORKLOAD,
+        config=STRESS_CONFIG,
+        run_updates=False,
+    )
+    with_updates = await benchmark_candidate(
+        name="qdrant-client-local",
+        store=QdrantLocalStore(tmp_path / "qdrant-with-updates"),
+        workload=STRESS_WORKLOAD,
+        config=STRESS_CONFIG,
     )
 
-    assert {
-        "query_errors": measurement.query_errors,
-        "update_visibility_failures": measurement.update_visibility_failures,
-    } == {"query_errors": 0, "update_visibility_failures": 0}
-    assert measurement.gate_value.query_p95_ms <= 80.0
+    for label, measurement in (("query-only", query_only), ("with-updates", with_updates)):
+        diagnostics = measurement.failure_diagnostic_text() or "no exception diagnostics"
+        assert {
+            "query_errors": measurement.query_errors,
+            "update_visibility_failures": measurement.update_visibility_failures,
+        } == {"query_errors": 0, "update_visibility_failures": 0}, f"{label}\n{diagnostics}"
+        assert measurement.gate_value.query_p95_ms <= 80.0
+
+    query_only_p95 = query_only.gate_value.query_p95_ms
+    with_updates_p95 = with_updates.gate_value.query_p95_ms
+    assert with_updates_p95 - query_only_p95 <= 20.0, (
+        f"query-only p95={query_only_p95:.3f} ms, "
+        f"with-updates p95={with_updates_p95:.3f} ms"
+    )
