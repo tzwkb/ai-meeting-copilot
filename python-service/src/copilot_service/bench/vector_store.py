@@ -130,6 +130,8 @@ class CandidateMeasurement:
     rss_mb: float
     failing_sample_ids: tuple[str, ...]
     evaluated_sample_ids: tuple[str, ...]
+    update_cycles_completed: int = 0
+    update_cycles_completed_during_queries: int = 0
     failure_diagnostics: tuple[CandidateFailureDiagnostic, ...] = ()
 
     @property
@@ -162,6 +164,30 @@ class CandidateMeasurement:
             f"{value.traceback.rstrip()}"
             for value in self.failure_diagnostics
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateLatencyPair:
+    query_only_first: bool
+    query_only: CandidateMeasurement
+    with_updates: CandidateMeasurement
+
+    @property
+    def p95_increase_ms(self) -> float:
+        return (
+            self.with_updates.gate_value.query_p95_ms
+            - self.query_only.gate_value.query_p95_ms
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateLatencyComparison:
+    pairs: tuple[CandidateLatencyPair, ...]
+
+    @property
+    def conservative_p95_increase_ms(self) -> float:
+        """Return the maximum non-negative stress-minus-control paired increase."""
+        return max((max(0.0, pair.p95_increase_ms) for pair in self.pairs), default=0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,13 +404,15 @@ async def benchmark_candidate(
     diagnostics: list[CandidateFailureDiagnostic] = []
     query_errors = 0
     visibility_errors = 0
+    update_cycles_completed = 0
+    update_cycles_completed_during_queries = 0
+    query_started = asyncio.Event()
+    queries_complete = asyncio.Event()
+    remaining_query_workers = config.worker_count
     try:
         await store.ensure_version(workload.schema)
         await _seed_store(store, workload)
-        for index in range(min(10, config.query_count)):
-            dense, sparse = _query_vectors(index, workload.schema.dimension)
-            await store.search_dense(workload.schema.index_version, dense, 20)
-            await store.search_sparse(workload.schema.index_version, sparse, 20)
+        await _warm_query_workers(store, workload, config)
 
         queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue()
         for index, sample_id in enumerate(query_ids):
@@ -393,23 +421,31 @@ async def benchmark_candidate(
             queue.put_nowait(None)
 
         async def query_worker() -> None:
-            nonlocal query_errors
-            while (item := await queue.get()) is not None:
-                index, sample_id = item
-                dense, sparse = _query_vectors(index, workload.schema.dimension)
-                started = time.perf_counter_ns()
-                try:
-                    await store.search_dense(workload.schema.index_version, dense, 20)
-                    await store.search_sparse(workload.schema.index_version, sparse, 20)
-                except Exception as error:
-                    query_errors += 1
-                    failures.append(sample_id)
-                    diagnostics.append(_safe_failure_diagnostic(sample_id, error))
-                finally:
-                    timings.append((time.perf_counter_ns() - started) / 1_000_000)
+            nonlocal query_errors, remaining_query_workers
+            try:
+                while (item := await queue.get()) is not None:
+                    index, sample_id = item
+                    dense, sparse = _query_vectors(index, workload.schema.dimension)
+                    query_started.set()
+                    started = time.perf_counter_ns()
+                    try:
+                        await store.search_dense(workload.schema.index_version, dense, 20)
+                        await store.search_sparse(workload.schema.index_version, sparse, 20)
+                    except Exception as error:
+                        query_errors += 1
+                        failures.append(sample_id)
+                        diagnostics.append(_safe_failure_diagnostic(sample_id, error))
+                    finally:
+                        timings.append((time.perf_counter_ns() - started) / 1_000_000)
+            finally:
+                remaining_query_workers -= 1
+                if remaining_query_workers == 0:
+                    queries_complete.set()
 
         async def update_worker() -> None:
+            nonlocal update_cycles_completed, update_cycles_completed_during_queries
             nonlocal visibility_errors
+            await query_started.wait()
             for index, sample_id in enumerate(update_ids):
                 old_point = _point(index, "r1", workload)
                 new_point = _point(index, f"r{index + 2}", workload, updated=True)
@@ -422,6 +458,9 @@ async def benchmark_candidate(
                     removed = await store.retrieve(
                         workload.schema.index_version, (old_point.chunk_id,)
                     )
+                    update_cycles_completed += 1
+                    if not queries_complete.is_set():
+                        update_cycles_completed_during_queries += 1
                     if {hit.chunk_id for hit in inserted} != {new_point.chunk_id} or removed:
                         visibility_errors += 1
                         failures.append(sample_id)
@@ -430,9 +469,12 @@ async def benchmark_candidate(
                     failures.append(sample_id)
                     diagnostics.append(_safe_failure_diagnostic(sample_id, error))
 
-        tasks = [asyncio.create_task(query_worker()) for _ in range(config.worker_count)]
+        tasks: list[asyncio.Task[None]] = []
         if run_updates:
             tasks.append(asyncio.create_task(update_worker()))
+        tasks.extend(
+            asyncio.create_task(query_worker()) for _ in range(config.worker_count)
+        )
         await asyncio.gather(*tasks)
     except Exception:
         query_errors = config.query_count
@@ -453,7 +495,65 @@ async def benchmark_candidate(
         rss_mb=_rss_mb(),
         failing_sample_ids=tuple(sorted(set(failures))),
         evaluated_sample_ids=evaluated,
+        update_cycles_completed=update_cycles_completed,
+        update_cycles_completed_during_queries=update_cycles_completed_during_queries,
         failure_diagnostics=tuple(diagnostics),
+    )
+
+
+async def benchmark_latency_pairs(
+    *,
+    name: CandidateKind,
+    store_factory: StoreFactory,
+    root: Path,
+    workload: SyntheticVectorWorkload,
+    config: VectorBenchmarkConfig,
+    pair_count: int = 2,
+) -> CandidateLatencyComparison:
+    if pair_count < 2 or pair_count % 2:
+        raise ValueError("latency comparison requires a positive even pair count")
+    pairs: list[CandidateLatencyPair] = []
+    for pair_index in range(pair_count):
+        query_only_first = pair_index % 2 == 0
+        order = (False, True) if query_only_first else (True, False)
+        measurements: dict[bool, CandidateMeasurement] = {}
+        for run_updates in order:
+            label = "with-updates" if run_updates else "query-only"
+            measurements[run_updates] = await benchmark_candidate(
+                name=name,
+                store=store_factory(root / f"pair-{pair_index:02d}-{label}"),
+                workload=workload,
+                config=config,
+                run_updates=run_updates,
+            )
+        pairs.append(
+            CandidateLatencyPair(
+                query_only_first=query_only_first,
+                query_only=measurements[False],
+                with_updates=measurements[True],
+            )
+        )
+    return CandidateLatencyComparison(tuple(pairs))
+
+
+async def _warm_query_workers(
+    store: Any, workload: SyntheticVectorWorkload, config: VectorBenchmarkConfig
+) -> None:
+    warmup_count = min(max(10, config.worker_count), config.query_count)
+    queue: asyncio.Queue[int | None] = asyncio.Queue()
+    for index in range(warmup_count):
+        queue.put_nowait(index)
+    for _ in range(config.worker_count):
+        queue.put_nowait(None)
+
+    async def worker() -> None:
+        while (index := await queue.get()) is not None:
+            dense, sparse = _query_vectors(index, workload.schema.dimension)
+            await store.search_dense(workload.schema.index_version, dense, 20)
+            await store.search_sparse(workload.schema.index_version, sparse, 20)
+
+    await asyncio.gather(
+        *(asyncio.create_task(worker()) for _ in range(config.worker_count))
     )
 
 

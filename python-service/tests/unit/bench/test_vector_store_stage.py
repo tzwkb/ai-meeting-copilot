@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import zipfile
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import copilot_service.bench.vector_store as vector_store_module
 from copilot_service.bench.runtime_artifact import LicenseRecord, RuntimeDistribution
 from copilot_service.bench.vector_store import (
     PreparedCandidate,
@@ -85,6 +87,45 @@ class DiagnosticFailureStore(MemoryStore):
         await super().upsert(version, points)
 
 
+class WarmupShapeStore(MemoryStore):
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.dense_calls = 0
+        self.warmup_active = 0
+        self.max_warmup_active = 0
+
+    async def search_dense(self, version, vector, limit):
+        self.dense_calls += 1
+        if self.dense_calls <= 10:
+            self.warmup_active += 1
+            self.max_warmup_active = max(self.max_warmup_active, self.warmup_active)
+            await asyncio.sleep(0)
+            self.warmup_active -= 1
+        return await super().search_dense(version, vector, limit)
+
+
+class ProgressMemoryStore(MemoryStore):
+    async def upsert(self, version, points) -> None:
+        await asyncio.sleep(0)
+        await super().upsert(version, points)
+
+    async def delete(self, version, chunk_ids) -> None:
+        await asyncio.sleep(0)
+        await super().delete(version, chunk_ids)
+
+    async def retrieve(self, version, chunk_ids):
+        await asyncio.sleep(0)
+        return await super().retrieve(version, chunk_ids)
+
+    async def search_dense(self, version, vector, limit):
+        await asyncio.sleep(0)
+        return await super().search_dense(version, vector, limit)
+
+    async def search_sparse(self, version, vector, limit):
+        await asyncio.sleep(0)
+        return await super().search_sparse(version, vector, limit)
+
+
 def runtime_distribution(tmp_path: Path) -> RuntimeDistribution:
     root = tmp_path / "runtime"
     root.mkdir()
@@ -151,6 +192,87 @@ async def test_query_only_control_uses_identical_queries_without_running_updates
     assert measurement.evaluated_sample_ids == tuple(
         f"qdrant-client-local.q{index:04d}" for index in range(5)
     )
+
+
+@pytest.mark.asyncio
+async def test_benchmark_warms_the_configured_concurrent_query_shape(tmp_path: Path) -> None:
+    store = WarmupShapeStore(tmp_path)
+    await benchmark_candidate(
+        name="qdrant-client-local",
+        store=store,
+        workload=SyntheticVectorWorkload(
+            IndexSchema("v1", 2, "test-embedding", "chunk-schema"),
+            document_count=10,
+            payload_text_bytes=100,
+        ),
+        config=VectorBenchmarkConfig(query_count=10, update_cycle_count=1, worker_count=8),
+        run_updates=False,
+    )
+
+    assert store.max_warmup_active == 8
+
+
+@pytest.mark.asyncio
+async def test_stress_measurement_reports_update_progress_during_timed_queries(
+    tmp_path: Path,
+) -> None:
+    measurement = await benchmark_candidate(
+        name="qdrant-client-local",
+        store=ProgressMemoryStore(tmp_path),
+        workload=SyntheticVectorWorkload(
+            IndexSchema("v1", 2, "test-embedding", "chunk-schema"),
+            document_count=10,
+            payload_text_bytes=100,
+        ),
+        config=VectorBenchmarkConfig(query_count=20, update_cycle_count=3, worker_count=2),
+    )
+
+    assert measurement.query_errors == 0
+    assert measurement.update_visibility_failures == 0
+    assert measurement.update_cycles_completed == 3
+    assert 0 < measurement.update_cycles_completed_during_queries <= 3
+
+
+@pytest.mark.asyncio
+async def test_latency_pairs_balance_order_and_do_not_cancel_positive_increases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[Path, bool]] = []
+    p95_values = iter((30.0, 10.0, 31.0, 10.0))
+
+    async def fake_benchmark_candidate(
+        *, name, store, workload, config, run_updates=True
+    ):
+        calls.append((store, run_updates))
+        return vector_store_module.CandidateMeasurement(
+            name=name,
+            timings_ms=(next(p95_values),),
+            update_visibility_failures=0,
+            query_errors=0,
+            rss_mb=1.0,
+            failing_sample_ids=(),
+            evaluated_sample_ids=(),
+        )
+
+    monkeypatch.setattr(vector_store_module, "benchmark_candidate", fake_benchmark_candidate)
+    comparison = await vector_store_module.benchmark_latency_pairs(
+        name="qdrant-client-local",
+        store_factory=lambda path: path,
+        root=tmp_path,
+        workload=SyntheticVectorWorkload(
+            IndexSchema("v1", 2, "test-embedding", "chunk-schema"),
+            document_count=10,
+            payload_text_bytes=100,
+        ),
+        config=VectorBenchmarkConfig(query_count=10, update_cycle_count=3, worker_count=2),
+        pair_count=2,
+    )
+
+    assert [pair.query_only_first for pair in comparison.pairs] == [True, False]
+    assert [run_updates for _, run_updates in calls] == [False, True, True, False]
+    assert len({path for path, _ in calls}) == 4
+    assert [pair.p95_increase_ms for pair in comparison.pairs] == [-20.0, 21.0]
+    assert comparison.conservative_p95_increase_ms == 21.0
 
 
 @pytest.mark.asyncio

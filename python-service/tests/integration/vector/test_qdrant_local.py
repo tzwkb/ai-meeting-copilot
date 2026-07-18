@@ -7,7 +7,7 @@ import pytest
 from copilot_service.bench.vector_store import (
     SyntheticVectorWorkload,
     VectorBenchmarkConfig,
-    benchmark_candidate,
+    benchmark_latency_pairs,
 )
 from copilot_service.vector.models import IndexSchema, SparseVector, VectorPoint
 from copilot_service.vector.qdrant_local import QdrantLocalStore
@@ -76,33 +76,40 @@ async def test_local_store_persists_named_dense_and_sparse_vectors(tmp_path) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.integration
-async def test_local_store_update_contention_adds_at_most_twenty_ms(tmp_path) -> None:
-    # Both fresh stores get identical seed data and ten warmups; baseline-first is conservative.
-    query_only = await benchmark_candidate(
+async def test_local_store_balanced_update_contention_adds_at_most_twenty_ms(
+    tmp_path,
+) -> None:
+    comparison = await benchmark_latency_pairs(
         name="qdrant-client-local",
-        store=QdrantLocalStore(tmp_path / "qdrant-query-only"),
+        store_factory=QdrantLocalStore,
+        root=tmp_path / "qdrant-balanced-latency",
         workload=STRESS_WORKLOAD,
         config=STRESS_CONFIG,
-        run_updates=False,
-    )
-    with_updates = await benchmark_candidate(
-        name="qdrant-client-local",
-        store=QdrantLocalStore(tmp_path / "qdrant-with-updates"),
-        workload=STRESS_WORKLOAD,
-        config=STRESS_CONFIG,
+        pair_count=2,
     )
 
-    for label, measurement in (("query-only", query_only), ("with-updates", with_updates)):
-        diagnostics = measurement.failure_diagnostic_text() or "no exception diagnostics"
-        assert {
-            "query_errors": measurement.query_errors,
-            "update_visibility_failures": measurement.update_visibility_failures,
-        } == {"query_errors": 0, "update_visibility_failures": 0}, f"{label}\n{diagnostics}"
-        assert measurement.gate_value.query_p95_ms <= 80.0
+    assert [pair.query_only_first for pair in comparison.pairs] == [True, False]
+    for pair_index, pair in enumerate(comparison.pairs):
+        for label, measurement in (
+            ("query-only", pair.query_only),
+            ("with-updates", pair.with_updates),
+        ):
+            diagnostics = measurement.failure_diagnostic_text() or "no exception diagnostics"
+            assert {
+                "query_errors": measurement.query_errors,
+                "update_visibility_failures": measurement.update_visibility_failures,
+            } == {"query_errors": 0, "update_visibility_failures": 0}, (
+                f"pair={pair_index} mode={label}\n{diagnostics}"
+            )
+            assert measurement.gate_value.query_p95_ms <= 80.0
+        assert pair.with_updates.update_cycles_completed == 100
+        assert 0 < pair.with_updates.update_cycles_completed_during_queries <= 100, (
+            f"pair={pair_index} updates_during_queries="
+            f"{pair.with_updates.update_cycles_completed_during_queries}"
+        )
 
-    query_only_p95 = query_only.gate_value.query_p95_ms
-    with_updates_p95 = with_updates.gate_value.query_p95_ms
-    assert with_updates_p95 - query_only_p95 <= 20.0, (
-        f"query-only p95={query_only_p95:.3f} ms, "
-        f"with-updates p95={with_updates_p95:.3f} ms"
+    paired_values = ", ".join(
+        f"pair={index} delta={pair.p95_increase_ms:.3f}ms"
+        for index, pair in enumerate(comparison.pairs)
     )
+    assert comparison.conservative_p95_increase_ms <= 20.0, paired_values
