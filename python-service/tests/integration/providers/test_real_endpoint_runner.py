@@ -534,6 +534,30 @@ def test_native_failure_result_rejects_extra_or_non_allowlisted_content(tmp_path
     assert runner.read_native_failure_code(failure) == "native_driver_failed"
 
 
+@pytest.mark.parametrize(
+    "error_code",
+    ["credential_store_unavailable", "credential_store_invalid_result"],
+)
+def test_native_failure_result_accepts_fixed_credential_store_codes(
+    tmp_path: Path,
+    error_code: str,
+) -> None:
+    runner = load_runner()
+    failure = tmp_path / "failure.json"
+    failure.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "failed",
+                "error_code": error_code,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert runner.read_native_failure_code(failure) == error_code
+
+
 def test_main_rejects_cross_mode_report_with_fixed_content_free_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

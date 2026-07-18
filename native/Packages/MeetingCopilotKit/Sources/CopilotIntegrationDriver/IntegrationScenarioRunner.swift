@@ -470,6 +470,15 @@ public struct NativeIntegrationFailureReport: Codable, Sendable, Equatable {
     public init(error: any Error) {
         schemaVersion = 1
         status = "failed"
+        if let credentialError = error as? CredentialStoreError {
+            switch credentialError {
+            case .keychain:
+                errorCode = "credential_store_unavailable"
+            case .invalidResult:
+                errorCode = "credential_store_invalid_result"
+            }
+            return
+        }
         switch error as? IntegrationDriverError {
         case .realEndpointRuntimeUnavailable:
             errorCode = "real_endpoint_runtime_unavailable"

@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import CopilotPlatform
 import CopilotSupervisor
 @testable import CopilotIntegrationDriver
 
@@ -221,6 +222,18 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
         XCTAssertEqual(value["schema_version"] as? Int, 1)
         XCTAssertEqual(value["status"] as? String, "failed")
         XCTAssertEqual(value["error_code"] as? String, "real_endpoint_runtime_unavailable")
+    }
+
+    func testNativeFailureReportMapsCredentialStoreFailuresToFixedCodes() throws {
+        let keychain = NativeIntegrationFailureReport(
+            error: CredentialStoreError.keychain(errSecAuthFailed)
+        )
+        let invalid = NativeIntegrationFailureReport(
+            error: CredentialStoreError.invalidResult
+        )
+
+        XCTAssertEqual(keychain.errorCode, "credential_store_unavailable")
+        XCTAssertEqual(invalid.errorCode, "credential_store_invalid_result")
     }
 
     private var requiredCounts: [String: Int] {

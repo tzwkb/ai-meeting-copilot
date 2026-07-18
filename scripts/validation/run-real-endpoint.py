@@ -557,6 +557,8 @@ def write_failed_gate(
 _NATIVE_FAILURE_CODES = {
     "bundled_release_harness_unavailable",
     "credential_reference_required",
+    "credential_store_invalid_result",
+    "credential_store_unavailable",
     "invalid_arguments",
     "native_driver_failed",
     "real_endpoint_configuration_unavailable",
