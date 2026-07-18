@@ -33,6 +33,12 @@ _TOP_LEVEL_ALLOWED = {
     "fake",
     "timing_origin",
     "timingOrigin",
+    "launch_mode",
+    "launchMode",
+    "runtime_validation_status",
+    "runtimeValidationStatus",
+    "release_eligible",
+    "releaseEligible",
     "turn_count",
     "turnCount",
     "requests",
@@ -118,6 +124,26 @@ def validate_integration_report(
     timing_origin = _either(value, "timing_origin", "timingOrigin")
     if timing_origin != "swift_native":
         raise AcceptanceSchemaError("integration_report_timing_origin_invalid")
+    launch_mode = _either(value, "launch_mode", "launchMode")
+    runtime_validation_status = _either(
+        value, "runtime_validation_status", "runtimeValidationStatus"
+    )
+    release_eligible = _either(value, "release_eligible", "releaseEligible")
+    runtime_identity = (
+        launch_mode,
+        runtime_validation_status,
+        release_eligible,
+    )
+    allowed_runtime_identities = (
+        {("deterministic_fixture", "provisional_unvalidated", False)}
+        if fake
+        else {
+            ("source_debug", "provisional_unvalidated", False),
+            ("bundled_release", "final_validated", True),
+        }
+    )
+    if runtime_identity not in allowed_runtime_identities:
+        raise AcceptanceSchemaError("integration_report_runtime_identity_invalid")
     turn_count = _either(value, "turn_count", "turnCount")
     if turn_count != expected_requests:
         raise AcceptanceSchemaError("integration_report_turn_count_invalid")
@@ -144,6 +170,9 @@ def validate_integration_report(
         "provider_id": report_provider,
         "fake": fake,
         "timing_origin": timing_origin,
+        "launch_mode": launch_mode,
+        "runtime_validation_status": runtime_validation_status,
+        "release_eligible": release_eligible,
         "turn_count": turn_count,
         "fixture_manifest_sha256": fixture_manifest_sha256,
         "requests": normalized,

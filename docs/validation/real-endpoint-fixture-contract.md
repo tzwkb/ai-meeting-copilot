@@ -100,3 +100,24 @@ Every measured turn also audits the manifest's `no_evidence` gold flag against
 the actual trusted external SourceRefs: a positive-evidence turn with no
 SourceRef, or a no-evidence turn with one, is failed. Startup readiness and
 per-turn grounding therefore have independent content-free evidence.
+
+## Runtime evidence classes
+
+The committed `benchmarks/config/real-endpoint.yaml` selects `source_debug` for
+an authorized diagnostic run. It requires the repository `service_root`, the
+checked-in debug profile, and an isolated removable model root. It does not
+inspect or require the final runtime profile, packaged runtime, or installed
+release model set. Its supervisor-ready identity must be
+`provisional_unvalidated`; a clean run reports
+`passed_provisional_real_endpoint` and `release_eligible=false`. This proves a
+real provider call through the native/service pipeline, not release readiness.
+
+`bundled_release` forbids `service_root`, accepts only a final-validated endpoint,
+and is the sole mode that may report `passed_release_real_endpoint` with
+`release_eligible=true`. It cannot use a source fallback. Until a signed-app or
+attested packaged-service integration harness is available, this mode blocks
+with the fixed content-free code `bundled_release_harness_unavailable`.
+
+Native startup failures use a separate fixed-shape failure result containing
+only `schema_version`, `status`, and an allowlisted `error_code`. The Python gate
+never copies stderr, paths, fixture content, request content, or credentials.

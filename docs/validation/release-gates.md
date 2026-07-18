@@ -7,11 +7,18 @@ This document defines gates; it is not an execution report. A blank or `NOT_RUN`
 | Class | Permitted conclusion |
 |---|---|
 | Deterministic fake | Composition, recovery, fault handling, content safety, and reproducibility only |
-| Real endpoint | Release latency, completion rate, and citation integrity |
+| Source-debug real endpoint | Credentialed real-call execution, provisional latency, completion rate, and citation integrity; never release evidence |
+| Bundled-release real endpoint | Release latency, completion rate, citation integrity, and final runtime identity |
 | Target-machine soak | Resource stability and sustained queue/connection behavior |
 | Authorized manual | Platform/device compatibility and shadow-meeting usability |
 
-`fake=true` can never satisfy a release latency gate. Missing endpoint configuration, authorized fixture IDs, or the referenced Keychain item must produce `blocked_real_endpoint`; it must not select a fake substitute.
+`fake=true` can never satisfy a release latency gate. A `source_debug` real-endpoint
+run is also non-release evidence even though `fake=false`: it must report
+`launch_mode=source_debug`, `runtime_validation_status=provisional_unvalidated`,
+`release_eligible=false`, and can finish only as
+`passed_provisional_real_endpoint`. Missing endpoint configuration, authorized
+fixture IDs, or the referenced Keychain item must produce
+`blocked_real_endpoint`; it must not select a fake substitute.
 
 ## Automated gates
 
@@ -22,10 +29,19 @@ This document defines gates; it is not an execution report. A blank or `NOT_RUN`
 | Fault and persistence | `uv run --project python-service pytest python-service/tests/fault python-service/tests/e2e/test_checkpoint_under_load.py -q` | Approved visible fallback, bounded queues, checkpoint-first recovery, no duplicate final, no false citation, no stale update; checkpoint delta p95 ≤ 50 ms |
 | Sensitive artifacts | `uv run --project python-service python scripts/validation/scan-sensitive-artifacts.py` | Finding count is zero outside authorized meeting Markdown and derived Qdrant data |
 | Fake E2E | `uv run --project python-service python scripts/validation/run-e2e.py --config benchmarks/config/e2e.yaml --runs 100` | Deterministic jobs and evidence-detail contract pass; report remains `fake=true` and release-latency-ineligible |
-| Real endpoint | `uv run --project python-service python scripts/validation/run-real-endpoint.py --config benchmarks/config/real-endpoint.yaml --turns 100` | `fake=false`, ≥95% complete, p50 ≤1,000 ms, p95 ≤2,000 ms, zero fabricated citations, zero scanner findings |
+| Source-debug real endpoint diagnostic | `uv run --project python-service python scripts/validation/run-real-endpoint.py --config benchmarks/config/real-endpoint.yaml --turns 100` | `fake=false`, `passed_provisional_real_endpoint`, `release_eligible=false`, ≥95% complete, p50 ≤1,000 ms, p95 ≤2,000 ms, zero fabricated citations, zero scanner findings; proves real calls only |
+| Bundled-release real endpoint | Same runner with a separate `runtime_mode: bundled_release` config and no `service_root` | `fake=false`, `launch_mode=bundled_release`, `runtime_validation_status=final_validated`, `release_eligible=true`, `passed_release_real_endpoint`, and all quality/latency gates pass |
 | Soak | `uv run --project python-service python scripts/validation/run-soak.py --duration 2h` | No queue growth or orphan connection; RSS slope ≤1 MiB/min |
 
 The authoritative total latency origin is Swift native capture: `lastValidRemoteSampleNanos → firstCompleteSpeakableSentenceNanos`. Python clocks are diagnostic only. Real-endpoint distribution is 100 turns with at least 30 Chinese, 30 English, 30 mixed, and exactly 10 no-evidence turns after five warmups.
+
+Runtime mode is explicit end to end. YAML uses `source_debug` or
+`bundled_release`; the native CLI uses `--runtime-mode source-debug` or
+`--runtime-mode bundled-release`. Source mode requires `service_root` and is
+accepted only by a Debug driver. Bundled mode forbids `service_root` and may not
+fall back to source. The repository currently has no signed-app/packaged-service
+driver harness, so `bundled_release` is fixed fail-closed as
+`bundled_release_harness_unavailable` until that harness exists.
 
 The real gate uses the private, hash-bound audio and knowledge contract in
 `docs/validation/real-endpoint-fixture-contract.md`. Manifest labels alone are

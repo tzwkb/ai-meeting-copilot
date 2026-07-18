@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import CopilotSupervisor
 @testable import CopilotIntegrationDriver
 
 final class IntegrationScenarioRunnerTests: XCTestCase {
@@ -26,7 +27,104 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
         XCTAssertTrue(report.requests.allSatisfy {
             $0.correlationID.hasPrefix("execution-6-request-")
         })
+        XCTAssertEqual(report.launchMode, .sourceDebug)
+        XCTAssertEqual(report.runtimeValidationStatus, .provisionalUnvalidated)
+        XCTAssertFalse(report.releaseEligible)
     }
+
+    func testRealEndpointRuntimeModeRequiresCompatibleServiceRoot() throws {
+        let required = [
+            "--scenario", "real-endpoint",
+            "--fixture-manifest", "/tmp/fixture.json",
+            "--provider-id", "provider-reference",
+            "--keychain-service", "keychain-reference",
+            "--failure-report", "/tmp/native.failure.json",
+        ]
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse(
+            required + ["--runtime-mode", "source-debug"]
+        ))
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse(
+            required + [
+                "--runtime-mode", "bundled-release",
+                "--service-root", "/tmp/repository/python-service",
+            ]
+        ))
+#if DEBUG
+        let source = try IntegrationDriverOptions.parse(required + [
+            "--runtime-mode", "source-debug",
+            "--service-root", "/tmp/repository/python-service",
+        ])
+        XCTAssertEqual(source.runtimeMode, .sourceDebug)
+        XCTAssertEqual(source.repositoryRoot?.path, "/tmp/repository")
+#else
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse(required + [
+            "--runtime-mode", "source-debug",
+            "--service-root", "/tmp/repository/python-service",
+        ]))
+#endif
+        let bundled = try IntegrationDriverOptions.parse(
+            required + ["--runtime-mode", "bundled-release"]
+        )
+        XCTAssertEqual(bundled.runtimeMode, .bundledRelease)
+        XCTAssertNil(bundled.repositoryRoot)
+    }
+
+#if DEBUG
+    func testSourcePreflightIgnoresReleaseOnlyRuntimeAndInstalledModelState() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let profile = root.appendingPathComponent("config/debug-runtime-profile.json")
+        let sourceProfile = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("config/debug-runtime-profile.json")
+        try FileManager.default.createDirectory(
+            at: profile.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("python-service", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.copyItem(at: sourceProfile, to: profile)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missingApplicationSupport = root.appendingPathComponent(
+            "missing-application-support", isDirectory: true
+        )
+
+        XCTAssertNoThrow(try RealEndpointRuntimePreflight.validate(
+            mode: .sourceDebug,
+            repositoryRoot: root,
+            applicationSupportRoot: missingApplicationSupport
+        ))
+        XCTAssertThrowsError(try RealEndpointRuntimePreflight.validate(
+            mode: .bundledRelease,
+            repositoryRoot: nil,
+            applicationSupportRoot: missingApplicationSupport
+        ))
+    }
+
+    func testSourceWorkspaceUsesOwnedIsolatedModelRoot() throws {
+        let applicationSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let workspace = try DriverRuntimeWorkspace(
+            runtimeMode: .sourceDebug,
+            applicationSupportRoot: applicationSupport
+        )
+        let releaseRoot = applicationSupport
+            .appendingPathComponent("AI Meeting Copilot/models", isDirectory: true)
+
+        XCTAssertTrue(workspace.ownsModelRoot)
+        XCTAssertFalse(workspace.modelRoot.path.hasPrefix(releaseRoot.path + "/"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workspace.modelRoot.path))
+        workspace.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.modelRoot.path))
+    }
+#endif
 
     func testCLIRejectsLiteralSecretAndUnknownFlags() {
         XCTAssertThrowsError(try IntegrationDriverOptions.parse(["--api-key", "secret"]))
@@ -37,12 +135,19 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
         ]))
     }
 
-    func testPythonServicePathNormalizesToRepositoryRoot() throws {
+    func testPythonServicePathNormalizesToRepositoryRootOnlyInDebug() throws {
+#if DEBUG
         let options = try IntegrationDriverOptions.parse([
             "--service-root", "/tmp/repository/python-service",
             "--scenario", "handshake-config",
         ])
         XCTAssertEqual(options.repositoryRoot?.path, "/tmp/repository")
+#else
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse([
+            "--service-root", "/tmp/repository/python-service",
+            "--scenario", "handshake-config",
+        ]))
+#endif
     }
 
     func testNativeRequestRecordUsesReleaseTimingSchemaKeys() throws {
@@ -70,6 +175,52 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
             "fake", "status", "degraded", "fabricated_citation_count",
             "scanner_finding_count",
         ]))
+    }
+
+    func testRuntimeIdentityIsDerivedFromSupervisorEndpoint() throws {
+        let source = ServiceEndpoint(
+            url: URL(string: "ws://127.0.0.1:43125")!,
+            sessionToken: Data(repeating: 1, count: 32),
+            launchMode: .source,
+            runtimeValidationStatus: .provisionalUnvalidated
+        )
+        let bundled = ServiceEndpoint(
+            url: URL(string: "ws://127.0.0.1:43126")!,
+            sessionToken: Data(repeating: 2, count: 32),
+            launchMode: .bundled,
+            runtimeValidationStatus: .finalValidated
+        )
+
+        XCTAssertEqual(
+            try IntegrationRuntimeIdentity(endpoint: source),
+            IntegrationRuntimeIdentity(
+                launchMode: .sourceDebug,
+                runtimeValidationStatus: .provisionalUnvalidated,
+                releaseEligible: false
+            )
+        )
+        XCTAssertEqual(
+            try IntegrationRuntimeIdentity(endpoint: bundled),
+            IntegrationRuntimeIdentity(
+                launchMode: .bundledRelease,
+                runtimeValidationStatus: .finalValidated,
+                releaseEligible: true
+            )
+        )
+    }
+
+    func testNativeFailureReportContainsOnlyFixedContentFreeCode() throws {
+        let encoded = try JSONEncoder().encode(NativeIntegrationFailureReport(
+            error: IntegrationDriverError.realEndpointRuntimeUnavailable
+        ))
+        let value = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+
+        XCTAssertEqual(Set(value.keys), Set(["schema_version", "status", "error_code"]))
+        XCTAssertEqual(value["schema_version"] as? Int, 1)
+        XCTAssertEqual(value["status"] as? String, "failed")
+        XCTAssertEqual(value["error_code"] as? String, "real_endpoint_runtime_unavailable")
     }
 
     private var requiredCounts: [String: Int] {
@@ -126,7 +277,15 @@ private final class RecordingScenarioExecutor: IntegrationRequestScenarioExecuti
                 )
             }
             : []
-        return ScenarioExecutionResult(measurement: measurement, requests: requests)
+        return ScenarioExecutionResult(
+            measurement: measurement,
+            requests: requests,
+            runtimeIdentity: IntegrationRuntimeIdentity(
+                launchMode: .deterministicFixture,
+                runtimeValidationStatus: .provisionalUnvalidated,
+                releaseEligible: false
+            )
+        )
     }
 }
 
@@ -180,7 +339,12 @@ private final class WarmupRecordingScenarioExecutor:
                 readyMilliseconds: 10,
                 recoveryMilliseconds: 20
             ),
-            requests: requests
+            requests: requests,
+            runtimeIdentity: IntegrationRuntimeIdentity(
+                launchMode: .sourceDebug,
+                runtimeValidationStatus: .provisionalUnvalidated,
+                releaseEligible: false
+            )
         )
     }
 }

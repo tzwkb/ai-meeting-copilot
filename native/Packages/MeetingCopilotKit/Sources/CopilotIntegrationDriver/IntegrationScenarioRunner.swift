@@ -22,6 +22,58 @@ public enum IntegrationScenario: String, CaseIterable, Codable, Sendable {
     }
 }
 
+public enum RealEndpointRuntimeMode: String, Codable, Sendable, Equatable {
+    case sourceDebug = "source-debug"
+    case bundledRelease = "bundled-release"
+}
+
+public enum IntegrationLaunchMode: String, Codable, Sendable, Equatable {
+    case deterministicFixture = "deterministic_fixture"
+    case sourceDebug = "source_debug"
+    case bundledRelease = "bundled_release"
+}
+
+public struct IntegrationRuntimeIdentity: Codable, Sendable, Equatable {
+    public let launchMode: IntegrationLaunchMode
+    public let runtimeValidationStatus: RuntimeValidationStatus
+    public let releaseEligible: Bool
+
+    public init(
+        launchMode: IntegrationLaunchMode,
+        runtimeValidationStatus: RuntimeValidationStatus,
+        releaseEligible: Bool
+    ) {
+        self.launchMode = launchMode
+        self.runtimeValidationStatus = runtimeValidationStatus
+        self.releaseEligible = releaseEligible
+    }
+
+    init(endpoint: ServiceEndpoint) throws {
+        switch (endpoint.launchMode, endpoint.runtimeValidationStatus) {
+        case (.source, .provisionalUnvalidated):
+            self.init(
+                launchMode: .sourceDebug,
+                runtimeValidationStatus: endpoint.runtimeValidationStatus,
+                releaseEligible: false
+            )
+        case (.bundled, .finalValidated):
+            self.init(
+                launchMode: .bundledRelease,
+                runtimeValidationStatus: endpoint.runtimeValidationStatus,
+                releaseEligible: true
+            )
+        case (.sourceFixture, .provisionalUnvalidated):
+            self.init(
+                launchMode: .deterministicFixture,
+                runtimeValidationStatus: endpoint.runtimeValidationStatus,
+                releaseEligible: false
+            )
+        default:
+            throw IntegrationDriverError.scenarioInvariantViolation
+        }
+    }
+}
+
 public struct ScenarioMeasurement: Codable, Equatable, Sendable {
     public let readyMilliseconds: Double
     public let recoveryMilliseconds: Double
@@ -100,10 +152,16 @@ public struct NativeRequestRecord: Codable, Equatable, Sendable {
 public struct ScenarioExecutionResult: Sendable, Equatable {
     public let measurement: ScenarioMeasurement
     public let requests: [NativeRequestRecord]
+    public let runtimeIdentity: IntegrationRuntimeIdentity
 
-    public init(measurement: ScenarioMeasurement, requests: [NativeRequestRecord]) {
+    public init(
+        measurement: ScenarioMeasurement,
+        requests: [NativeRequestRecord],
+        runtimeIdentity: IntegrationRuntimeIdentity
+    ) {
         self.measurement = measurement
         self.requests = requests
+        self.runtimeIdentity = runtimeIdentity
     }
 }
 
@@ -126,6 +184,9 @@ public struct IntegrationReport: Codable, Equatable, Sendable {
     public let fixtureManifestSHA256: String?
     public let fake: Bool
     public let timingOrigin: String
+    public let launchMode: IntegrationLaunchMode
+    public let runtimeValidationStatus: RuntimeValidationStatus
+    public let releaseEligible: Bool
     public let turnCount: Int
     public let scenarios: [IntegrationScenario]
     public let warmupRepetitions: Int
@@ -140,6 +201,9 @@ public struct IntegrationReport: Codable, Equatable, Sendable {
         case fixtureManifestSHA256 = "fixture_manifest_sha256"
         case fake
         case timingOrigin = "timing_origin"
+        case launchMode = "launch_mode"
+        case runtimeValidationStatus = "runtime_validation_status"
+        case releaseEligible = "release_eligible"
         case turnCount = "turn_count"
         case scenarios
         case warmupRepetitions = "warmup_repetitions"
@@ -159,6 +223,9 @@ public struct IntegrationReport: Codable, Equatable, Sendable {
         )
         try container.encode(fake, forKey: .fake)
         try container.encode(timingOrigin, forKey: .timingOrigin)
+        try container.encode(launchMode, forKey: .launchMode)
+        try container.encode(runtimeValidationStatus, forKey: .runtimeValidationStatus)
+        try container.encode(releaseEligible, forKey: .releaseEligible)
         try container.encode(turnCount, forKey: .turnCount)
         try container.encode(scenarios, forKey: .scenarios)
         try container.encode(warmupRepetitions, forKey: .warmupRepetitions)
@@ -203,6 +270,7 @@ public final class IntegrationScenarioRunner: Sendable {
         }
         var measurements: [ScenarioMeasurement] = []
         var requests: [NativeRequestRecord] = []
+        var runtimeIdentity: IntegrationRuntimeIdentity?
         for _ in 0..<repetitions {
             for selected in scenarios {
                 let result = try await requestExecutor.execute(
@@ -211,7 +279,14 @@ public final class IntegrationScenarioRunner: Sendable {
                 )
                 measurements.append(result.measurement)
                 requests.append(contentsOf: result.requests)
+                if let current = runtimeIdentity, current != result.runtimeIdentity {
+                    throw IntegrationDriverError.scenarioInvariantViolation
+                }
+                runtimeIdentity = result.runtimeIdentity
             }
+        }
+        guard let runtimeIdentity else {
+            throw IntegrationDriverError.diagnosticMetadataUnavailable
         }
         let readyP95 = repetitions >= 30
             ? percentile95(measurements.map(\.readyMilliseconds)) : nil
@@ -228,6 +303,9 @@ public final class IntegrationScenarioRunner: Sendable {
             fixtureManifestSHA256: requestExecutor.reportFixtureManifestSHA256,
             fake: scenario != .realEndpoint,
             timingOrigin: "swift_native",
+            launchMode: runtimeIdentity.launchMode,
+            runtimeValidationStatus: runtimeIdentity.runtimeValidationStatus,
+            releaseEligible: runtimeIdentity.releaseEligible,
             turnCount: requests.count,
             scenarios: scenarios,
             warmupRepetitions: 5,
@@ -249,6 +327,7 @@ public final class IntegrationScenarioRunner: Sendable {
 
 public struct IntegrationDriverOptions: Sendable, Equatable {
     public let serviceRoot: URL?
+    public let runtimeMode: RealEndpointRuntimeMode?
     public let scenario: IntegrationScenario
     public let repetitions: Int
     public let fixtureManifest: URL?
@@ -256,6 +335,7 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
     public let keychainService: String?
     public let turns: Int
     public let report: URL?
+    public let failureReport: URL?
 
     public var repositoryRoot: URL? {
         guard let serviceRoot else { return nil }
@@ -266,7 +346,8 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
     public static func parse(_ arguments: [String]) throws -> IntegrationDriverOptions {
         let allowed = Set([
             "--service-root", "--scenario", "--repetitions", "--fixture-manifest",
-            "--provider-id", "--keychain-service", "--turns", "--report",
+            "--provider-id", "--keychain-service", "--runtime-mode", "--turns",
+            "--report", "--failure-report",
         ])
         guard arguments.count.isMultiple(of: 2) else {
             throw IntegrationDriverError.invalidArguments
@@ -289,6 +370,10 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
               let scenario = IntegrationScenario(rawValue: scenarioValue) else {
             throw IntegrationDriverError.invalidArguments
         }
+        let runtimeMode = values["--runtime-mode"].flatMap(RealEndpointRuntimeMode.init)
+        if values["--runtime-mode"] != nil, runtimeMode == nil {
+            throw IntegrationDriverError.invalidArguments
+        }
         let repetitions = try positiveInteger(values["--repetitions"] ?? "1")
         let turns = try positiveInteger(values["--turns"] ?? "1")
         if scenario != .realEndpoint, values["--service-root"] == nil {
@@ -301,13 +386,34 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
         if scenario == .realEndpoint,
            (values["--provider-id"] == nil
                || values["--keychain-service"] == nil
-               || values["--fixture-manifest"] == nil) {
+               || values["--fixture-manifest"] == nil
+               || values["--failure-report"] == nil) {
             throw IntegrationDriverError.credentialReferenceRequired
+        }
+        if scenario == .realEndpoint {
+            guard let runtimeMode else { throw IntegrationDriverError.invalidArguments }
+            switch runtimeMode {
+            case .sourceDebug:
+#if DEBUG
+                guard values["--service-root"] != nil else {
+                    throw IntegrationDriverError.invalidArguments
+                }
+#else
+                throw IntegrationDriverError.invalidArguments
+#endif
+            case .bundledRelease:
+                guard values["--service-root"] == nil else {
+                    throw IntegrationDriverError.invalidArguments
+                }
+            }
+        } else if runtimeMode != nil || values["--failure-report"] != nil {
+            throw IntegrationDriverError.invalidArguments
         }
         return IntegrationDriverOptions(
             serviceRoot: values["--service-root"].map {
                 URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL
             },
+            runtimeMode: runtimeMode,
             scenario: scenario,
             repetitions: repetitions,
             fixtureManifest: values["--fixture-manifest"].map {
@@ -317,6 +423,9 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
             keychainService: values["--keychain-service"],
             turns: turns,
             report: values["--report"].map {
+                URL(fileURLWithPath: $0, isDirectory: false).standardizedFileURL
+            },
+            failureReport: values["--failure-report"].map {
                 URL(fileURLWithPath: $0, isDirectory: false).standardizedFileURL
             }
         )
@@ -339,11 +448,47 @@ public enum IntegrationDriverError: Error, Sendable, Equatable {
     case realEndpointConfigurationUnavailable
     case realEndpointFixtureInvalid
     case realEndpointRuntimeUnavailable
+    case bundledReleaseHarnessUnavailable
     case checkpointUnavailable
     case recoveryTimeout
     case scenarioInvariantViolation
     case performanceThresholdExceeded
     case diagnosticMetadataUnavailable
+}
+
+public struct NativeIntegrationFailureReport: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let status: String
+    public let errorCode: String
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case status
+        case errorCode = "error_code"
+    }
+
+    public init(error: any Error) {
+        schemaVersion = 1
+        status = "failed"
+        switch error as? IntegrationDriverError {
+        case .realEndpointRuntimeUnavailable:
+            errorCode = "real_endpoint_runtime_unavailable"
+        case .bundledReleaseHarnessUnavailable:
+            errorCode = "bundled_release_harness_unavailable"
+        case .credentialReferenceRequired:
+            errorCode = "credential_reference_required"
+        case .realEndpointUnavailable:
+            errorCode = "real_endpoint_unavailable"
+        case .realEndpointConfigurationUnavailable:
+            errorCode = "real_endpoint_configuration_unavailable"
+        case .realEndpointFixtureInvalid:
+            errorCode = "real_endpoint_fixture_invalid"
+        case .invalidArguments:
+            errorCode = "invalid_arguments"
+        default:
+            errorCode = "native_driver_failed"
+        }
+    }
 }
 
 public final class SupervisorScenarioExecutor: IntegrationRequestScenarioExecuting, @unchecked Sendable {
@@ -384,14 +529,13 @@ public final class SupervisorScenarioExecutor: IntegrationRequestScenarioExecuti
             ? try loadRealEndpointFixture() : nil
         let spec: ServiceLaunchSpec
         if scenario == .realEndpoint {
-            try RealEndpointRuntimePreflight.validate(
+            guard let runtimeMode = options.runtimeMode else {
+                throw IntegrationDriverError.invalidArguments
+            }
+            spec = try RealEndpointLaunchSelection.resolve(
+                mode: runtimeMode,
                 repositoryRoot: options.repositoryRoot
             )
-            if let repositoryRoot = options.repositoryRoot {
-                spec = try ServiceLaunchSpec.source(repositoryRoot: repositoryRoot)
-            } else {
-                spec = try ServiceLaunchSpec.bundled()
-            }
             guard let providerID = options.providerID,
                   let keychainService = options.keychainService else {
                 throw IntegrationDriverError.realEndpointUnavailable
@@ -422,7 +566,7 @@ public final class SupervisorScenarioExecutor: IntegrationRequestScenarioExecuti
 #endif
         }
         let workspace = try DriverRuntimeWorkspace(
-            useInstalledModelRoot: scenario == .realEndpoint
+            runtimeMode: scenario == .realEndpoint ? options.runtimeMode : nil
         )
         defer { workspace.remove() }
         if let realEndpointFixture {
@@ -443,6 +587,7 @@ public final class SupervisorScenarioExecutor: IntegrationRequestScenarioExecuti
         let clock = ContinuousClock()
         let start = clock.now
         let endpoint = try await supervisor.start()
+        let endpointRuntimeIdentity = try IntegrationRuntimeIdentity(endpoint: endpoint)
         let runtimeIdentity = RuntimeIdentityMetadata.load(
             repositoryRoot: options.repositoryRoot,
             fixtureManifest: options.fixtureManifest,
@@ -489,6 +634,10 @@ public final class SupervisorScenarioExecutor: IntegrationRequestScenarioExecuti
                 await client.close()
                 let recoveryStart = clock.now
                 let recoveredEndpoint = try await supervisor.recover()
+                guard try IntegrationRuntimeIdentity(endpoint: recoveredEndpoint)
+                        == endpointRuntimeIdentity else {
+                    throw IntegrationDriverError.scenarioInvariantViolation
+                }
                 client = WebSocketIPCClient(eventSink: { event in
                     await events.record(event)
                 })
@@ -691,7 +840,8 @@ public final class SupervisorScenarioExecutor: IntegrationRequestScenarioExecuti
                     recoveryMilliseconds: recoveryMilliseconds == 0
                         ? readyMilliseconds : recoveryMilliseconds
                 ),
-                requests: requestRecords
+                requests: requestRecords,
+                runtimeIdentity: endpointRuntimeIdentity
             )
         } catch {
             await client.close()
@@ -1338,7 +1488,7 @@ private struct RuntimeIdentityMetadata {
     }
 }
 
-private struct DriverRuntimeWorkspace {
+struct DriverRuntimeWorkspace {
     let root: URL
     let knowledgeRoot: URL
     let meetingOutputRoot: URL
@@ -1347,7 +1497,10 @@ private struct DriverRuntimeWorkspace {
     let identityProofSHA256: String
     let ownsModelRoot: Bool
 
-    init(useInstalledModelRoot: Bool = false) throws {
+    init(
+        runtimeMode: RealEndpointRuntimeMode?,
+        applicationSupportRoot: URL? = nil
+    ) throws {
         let fileManager = FileManager.default
         let identityRootUUID = UUID()
         self.identityRootUUID = identityRootUUID
@@ -1356,13 +1509,13 @@ private struct DriverRuntimeWorkspace {
             .appendingPathComponent("ai-meeting-copilot-driver-\(UUID().uuidString)", isDirectory: true)
         knowledgeRoot = root.appendingPathComponent("knowledge", isDirectory: true)
         meetingOutputRoot = root.appendingPathComponent("meetings", isDirectory: true)
-        let applicationSupport = try fileManager.url(
+        let applicationSupport = try applicationSupportRoot ?? fileManager.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
         )
-        if useInstalledModelRoot {
+        if runtimeMode == .bundledRelease {
             modelRoot = applicationSupport
                 .appendingPathComponent("AI Meeting Copilot", isDirectory: true)
                 .appendingPathComponent("models", isDirectory: true)
@@ -1464,42 +1617,106 @@ private struct RealEndpointSettings {
     }
 }
 
-private enum RealEndpointRuntimePreflight {
-    static func validate(repositoryRoot: URL?) throws {
+enum RealEndpointRuntimePreflight {
+    static func validate(
+        mode: RealEndpointRuntimeMode,
+        repositoryRoot: URL?,
+        applicationSupportRoot: URL? = nil
+    ) throws {
         let fileManager = FileManager.default
-        guard let applicationSupport = try? fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: false
-        ) else {
+        switch mode {
+        case .sourceDebug:
+#if DEBUG
+            guard let repositoryRoot,
+                  repositoryRoot.path.hasPrefix("/"),
+                  directoryExists(repositoryRoot.appendingPathComponent(
+                    "python-service", isDirectory: true
+                  )),
+                  validDebugProfile(repositoryRoot.appendingPathComponent(
+                    "config/debug-runtime-profile.json", isDirectory: false
+                  )) else {
+                throw IntegrationDriverError.realEndpointRuntimeUnavailable
+            }
+#else
             throw IntegrationDriverError.realEndpointRuntimeUnavailable
+#endif
+        case .bundledRelease:
+            guard repositoryRoot == nil else {
+                throw IntegrationDriverError.realEndpointRuntimeUnavailable
+            }
+            let applicationSupport: URL
+            if let applicationSupportRoot {
+                applicationSupport = applicationSupportRoot
+            } else {
+                guard let resolved = try? fileManager.url(
+                    for: .applicationSupportDirectory,
+                    in: .userDomainMask,
+                    appropriateFor: nil,
+                    create: false
+                ) else {
+                    throw IntegrationDriverError.realEndpointRuntimeUnavailable
+                }
+                applicationSupport = resolved
+            }
+            let modelRoot = applicationSupport
+                .appendingPathComponent("AI Meeting Copilot", isDirectory: true)
+                .appendingPathComponent("models", isDirectory: true)
+            guard directoryExists(modelRoot) else {
+                throw IntegrationDriverError.realEndpointRuntimeUnavailable
+            }
         }
-        let modelRoot = applicationSupport
-            .appendingPathComponent("AI Meeting Copilot", isDirectory: true)
-            .appendingPathComponent("models", isDirectory: true)
-        guard directoryExists(modelRoot) else {
-            throw IntegrationDriverError.realEndpointRuntimeUnavailable
+    }
+
+    private static func validDebugProfile(_ url: URL) -> Bool {
+        guard FileManager.default.isReadableFile(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys) == Set([
+                "schema_version", "validation_status", "usage_scope", "profile", "artifacts",
+              ]),
+              object["schema_version"] as? Int == 1,
+              object["validation_status"] as? String == "provisional_unvalidated",
+              object["usage_scope"] as? String == "debug_source_only",
+              object["profile"] is [String: Any],
+              object["artifacts"] is [String: Any] else {
+            return false
         }
-        guard let repositoryRoot else { return }
-        let requiredFiles = [
-            repositoryRoot.appendingPathComponent("config/runtime-profile.json"),
-            repositoryRoot.appendingPathComponent("packaging/model-assets.lock.json"),
-            repositoryRoot.appendingPathComponent("packaging/runtime-artifacts.lock.json"),
-        ]
-        let runtimeRoot = repositoryRoot.appendingPathComponent(
-            "packaging/runtime", isDirectory: true
-        )
-        guard requiredFiles.allSatisfy({ fileManager.isReadableFile(atPath: $0.path) }),
-              directoryExists(runtimeRoot) else {
-            throw IntegrationDriverError.realEndpointRuntimeUnavailable
-        }
+        return true
     }
 
     private static func directoryExists(_ url: URL) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
             && isDirectory.boolValue
+    }
+}
+
+private enum RealEndpointLaunchSelection {
+    static func resolve(
+        mode: RealEndpointRuntimeMode,
+        repositoryRoot: URL?
+    ) throws -> ServiceLaunchSpec {
+        try RealEndpointRuntimePreflight.validate(
+            mode: mode,
+            repositoryRoot: repositoryRoot
+        )
+        switch mode {
+        case .sourceDebug:
+            guard let repositoryRoot else {
+                throw IntegrationDriverError.realEndpointRuntimeUnavailable
+            }
+            do {
+                return try ServiceLaunchSpec.source(repositoryRoot: repositoryRoot)
+            } catch {
+                throw IntegrationDriverError.realEndpointRuntimeUnavailable
+            }
+        case .bundledRelease:
+            do {
+                return try ServiceLaunchSpec.bundled()
+            } catch {
+                throw IntegrationDriverError.bundledReleaseHarnessUnavailable
+            }
+        }
     }
 }
 

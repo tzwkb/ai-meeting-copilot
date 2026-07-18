@@ -24,7 +24,10 @@ _VALIDATION_ROOT = Path(__file__).resolve().parent
 if str(_VALIDATION_ROOT) not in sys.path:
     sys.path.insert(0, str(_VALIDATION_ROOT))
 
-from acceptance_schema import AcceptanceSchemaError, validate_integration_report
+from acceptance_schema import (  # noqa: E402
+    AcceptanceSchemaError,
+    validate_integration_report,
+)
 
 
 class RealEndpointValidationError(ValueError):
@@ -74,7 +77,15 @@ class HardGates:
             key: _nonnegative_integer(value[key], key)
             for key in ("fabricated_citations_max", "scanner_findings_max")
         }
-        return cls(**numeric, **counts)
+        return cls(
+            complete_suggestion_success_min_percent=numeric[
+                "complete_suggestion_success_min_percent"
+            ],
+            full_path_p50_max_ms=numeric["full_path_p50_max_ms"],
+            full_path_p95_max_ms=numeric["full_path_p95_max_ms"],
+            fabricated_citations_max=counts["fabricated_citations_max"],
+            scanner_findings_max=counts["scanner_findings_max"],
+        )
 
 
 class RealEndpointConfig:
@@ -82,6 +93,7 @@ class RealEndpointConfig:
         self,
         *,
         base: Path,
+        runtime_mode: str,
         native_driver: Path | None,
         service_root: Path | None,
         fixture_manifest: Path | None,
@@ -94,6 +106,7 @@ class RealEndpointConfig:
         hard_gates: HardGates,
     ) -> None:
         self.base = base
+        self.runtime_mode = runtime_mode
         self.native_driver = native_driver
         self.service_root = service_root
         self.fixture_manifest = fixture_manifest
@@ -111,6 +124,7 @@ class RealEndpointConfig:
             raise RealEndpointValidationError("config_not_mapping")
         expected = {
             "schema_version",
+            "runtime_mode",
             "native_driver",
             "service_root",
             "fixture_manifest",
@@ -149,10 +163,20 @@ class RealEndpointConfig:
         warmup_count = _nonnegative_integer(value.get("warmup_count"), "warmup_count")
         if warmup_count != 5:
             raise RealEndpointValidationError("warmup_count_must_equal_5")
+        runtime_mode = value.get("runtime_mode")
+        service_root = _optional_path(value.get("service_root"), base)
+        if not isinstance(runtime_mode, str) or runtime_mode not in {
+            "source_debug",
+            "bundled_release",
+        }:
+            raise RealEndpointValidationError("runtime_mode_invalid")
+        if (runtime_mode == "source_debug") != (service_root is not None):
+            raise RealEndpointValidationError("runtime_mode_service_root_mismatch")
         return cls(
             base=base,
+            runtime_mode=runtime_mode,
             native_driver=_optional_path(value.get("native_driver"), base),
-            service_root=_optional_path(value.get("service_root"), base),
+            service_root=service_root,
             fixture_manifest=_optional_path(value.get("fixture_manifest"), base),
             provider_id=_optional_nonempty(value.get("provider_id")),
             keychain_service=_optional_nonempty(value.get("keychain_service")),
@@ -164,6 +188,8 @@ class RealEndpointConfig:
         )
 
     def blocking_reasons(self, turns: int) -> list[str]:
+        if self.runtime_mode == "bundled_release":
+            return ["bundled_release_harness_unavailable"]
         reasons: list[str] = []
         if self.provider_id is None:
             reasons.append("provider_id_missing")
@@ -203,7 +229,6 @@ def build_driver_command(
 ) -> list[str]:
     required = {
         "native_driver": config.native_driver,
-        "service_root": config.service_root,
         "fixture_manifest": config.fixture_manifest,
         "provider_id": config.provider_id,
         "keychain_service": config.keychain_service,
@@ -212,14 +237,19 @@ def build_driver_command(
     if missing:
         raise RealEndpointValidationError(f"driver_references_missing:{','.join(missing)}")
     assert config.native_driver is not None
-    assert config.service_root is not None
     assert config.fixture_manifest is not None
     assert config.provider_id is not None
     assert config.keychain_service is not None
-    return [
+    command = [
         str(config.native_driver),
-        "--service-root",
-        str(config.service_root),
+        "--runtime-mode",
+        config.runtime_mode.replace("_", "-"),
+    ]
+    if config.runtime_mode == "source_debug":
+        if config.service_root is None:
+            raise RealEndpointValidationError("driver_references_missing:service_root")
+        command.extend(["--service-root", str(config.service_root)])
+    command.extend([
         "--scenario",
         "real-endpoint",
         "--repetitions",
@@ -234,7 +264,10 @@ def build_driver_command(
         str(turns),
         "--report",
         str(report),
-    ]
+        "--failure-report",
+        str(report.with_suffix(".failure.json")),
+    ])
+    return command
 
 
 def build_driver_environment(config: RealEndpointConfig) -> dict[str, str]:
@@ -378,12 +411,23 @@ def evaluate_gate(
         }
         if observed_distribution != dict(expected_distribution):
             reasons.append("authorized_turn_distribution_mismatch")
+    launch_mode = report["launch_mode"]
+    runtime_validation_status = report["runtime_validation_status"]
+    release_eligible = report["release_eligible"]
+    passed_status = (
+        "passed_release_real_endpoint"
+        if release_eligible
+        else "passed_provisional_real_endpoint"
+    )
     return {
         "schema_version": 1,
-        "status": "passed" if not reasons else "failed",
+        "status": passed_status if not reasons else "failed_real_endpoint",
         "reasons": reasons,
         "fake": False,
         "timing_origin": "swift_native",
+        "launch_mode": launch_mode,
+        "runtime_validation_status": runtime_validation_status,
+        "release_eligible": release_eligible,
         "fixture_manifest_sha256": report.get("fixture_manifest_sha256"),
         "turn_count": len(requests),
         "complete_suggestion_success_percent": success_percent,
@@ -396,6 +440,15 @@ def evaluate_gate(
         "stale_ui_updates": stale_ui_updates,
         "observed_distribution": observed_distribution,
     }
+
+
+def release_promotion_eligible(gate: Mapping[str, Any]) -> bool:
+    return (
+        gate.get("status") == "passed_release_real_endpoint"
+        and gate.get("launch_mode") == "bundled_release"
+        and gate.get("runtime_validation_status") == "final_validated"
+        and gate.get("release_eligible") is True
+    )
 
 
 def bind_scanner_attestation(
@@ -424,7 +477,12 @@ def bind_scanner_attestation(
     return bound
 
 
-def write_blocked_gate(path: Path, reasons: Sequence[str]) -> None:
+def write_blocked_gate(
+    path: Path,
+    reasons: Sequence[str],
+    *,
+    launch_mode: str = "unknown",
+) -> None:
     _write_json(
         path,
         {
@@ -432,11 +490,19 @@ def write_blocked_gate(path: Path, reasons: Sequence[str]) -> None:
             "status": "blocked_real_endpoint",
             "reasons": list(reasons),
             "fake": False,
+            "launch_mode": launch_mode,
+            "runtime_validation_status": "not_started",
+            "release_eligible": False,
         },
     )
 
 
-def write_failed_gate(path: Path, reasons: Sequence[str]) -> None:
+def write_failed_gate(
+    path: Path,
+    reasons: Sequence[str],
+    *,
+    launch_mode: str = "unknown",
+) -> None:
     _write_json(
         path,
         {
@@ -444,8 +510,39 @@ def write_failed_gate(path: Path, reasons: Sequence[str]) -> None:
             "status": "failed_real_endpoint",
             "reasons": list(reasons),
             "fake": False,
+            "launch_mode": launch_mode,
+            "runtime_validation_status": "not_started",
+            "release_eligible": False,
         },
     )
+
+
+_NATIVE_FAILURE_CODES = {
+    "bundled_release_harness_unavailable",
+    "credential_reference_required",
+    "invalid_arguments",
+    "native_driver_failed",
+    "real_endpoint_configuration_unavailable",
+    "real_endpoint_fixture_invalid",
+    "real_endpoint_runtime_unavailable",
+    "real_endpoint_unavailable",
+}
+
+
+def read_native_failure_code(path: Path) -> str:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "native_driver_failed"
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema_version", "status", "error_code"}
+        or value.get("schema_version") != 1
+        or value.get("status") != "failed"
+        or value.get("error_code") not in _NATIVE_FAILURE_CODES
+    ):
+        return "native_driver_failed"
+    return str(value["error_code"])
 
 
 def _keychain_item_exists(provider_id: str, service: str) -> bool:
@@ -814,15 +911,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             gate_path = output / "gate.json"
         reasons = config.blocking_reasons(arguments.turns)
         if reasons:
-            write_blocked_gate(gate_path, reasons)
+            write_blocked_gate(
+                gate_path,
+                reasons,
+                launch_mode=config.runtime_mode,
+            )
             return 2
         assert config.native_driver is not None
         assert config.fixture_manifest is not None
         if not config.native_driver.is_file():
-            write_failed_gate(gate_path, ["native_driver_missing"])
+            write_failed_gate(
+                gate_path,
+                ["native_driver_missing"],
+                launch_mode=config.runtime_mode,
+            )
             return 2
         output.mkdir(parents=True, exist_ok=True)
         native_report = output / "native.json"
+        native_failure_report = native_report.with_suffix(".failure.json")
         result = subprocess.run(
             build_driver_command(config, turns=arguments.turns, report=native_report),
             cwd=config.base,
@@ -833,7 +939,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             check=False,
         )
         if result.returncode != 0 or not native_report.is_file():
-            write_failed_gate(gate_path, ["native_driver_failed"])
+            write_failed_gate(
+                gate_path,
+                [read_native_failure_code(native_failure_report)],
+                launch_mode=config.runtime_mode,
+            )
             return 2
         report = validate_driver_report(
             json.loads(native_report.read_text(encoding="utf-8")),
@@ -850,9 +960,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         gate["artifact_scanner_exit_code"] = scanner_exit_code
         if scanner_exit_code != 0:
             gate["reasons"].append("artifact_scanner_failed")
-            gate["status"] = "failed"
+            gate["status"] = "failed_real_endpoint"
         _write_json(gate_path, gate)
-        return 0 if gate["status"] == "passed" else 1
+        return 0 if gate["status"] in {
+            "passed_provisional_real_endpoint",
+            "passed_release_real_endpoint",
+        } else 1
     except (OSError, UnicodeError, json.JSONDecodeError, RealEndpointValidationError):
         write_failed_gate(gate_path, ["real_endpoint_validation_failed"])
         return 2

@@ -3,15 +3,18 @@ import Foundation
 public struct ServiceEndpoint: Sendable, Equatable {
     public let url: URL
     public let sessionToken: Data
+    public let launchMode: ServiceLaunchMode
     public let runtimeValidationStatus: RuntimeValidationStatus
 
     public init(
         url: URL,
         sessionToken: Data,
+        launchMode: ServiceLaunchMode,
         runtimeValidationStatus: RuntimeValidationStatus
     ) {
         self.url = url
         self.sessionToken = sessionToken
+        self.launchMode = launchMode
         self.runtimeValidationStatus = runtimeValidationStatus
     }
 }
@@ -108,6 +111,7 @@ public actor CopilotServiceSupervisor: ServiceSupervising {
                 let endpoint = ServiceEndpoint(
                     url: URL(string: "ws://127.0.0.1:\(ready.port)")!,
                     sessionToken: launched.sessionToken,
+                    launchMode: launchSpec.mode,
                     runtimeValidationStatus: ready.runtimeValidationStatus
                 )
                 processGeneration &+= 1

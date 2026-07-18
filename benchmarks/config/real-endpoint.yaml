@@ -1,4 +1,6 @@
 schema_version: 1
+# Diagnostic source run: proves real endpoint execution, never release eligibility.
+runtime_mode: source_debug
 native_driver: native/Packages/MeetingCopilotKit/.build/debug/NativeIntegrationDriver
 service_root: python-service
 fixture_manifest: benchmarks/fixtures/private/real-endpoint/manifest.json

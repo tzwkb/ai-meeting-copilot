@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 from types import ModuleType
 
 import pytest
@@ -22,6 +23,7 @@ def load_runner() -> ModuleType:
 def valid_config() -> dict[str, object]:
     return {
         "schema_version": 1,
+        "runtime_mode": "source_debug",
         "native_driver": "native-driver",
         "service_root": "python-service",
         "fixture_manifest": "authorized-ids-only.json",
@@ -102,6 +104,9 @@ def valid_report() -> dict[str, object]:
         "providerID": "provider-reference",
         "fake": False,
         "timingOrigin": "swift_native",
+        "launchMode": "source_debug",
+        "runtimeValidationStatus": "provisional_unvalidated",
+        "releaseEligible": False,
         "turnCount": 100,
         "requests": requests,
     }
@@ -115,6 +120,8 @@ def test_driver_command_uses_references_and_never_accepts_a_secret(tmp_path: Pat
 
     assert command == [
         str(tmp_path / "native-driver"),
+        "--runtime-mode",
+        "source-debug",
         "--service-root",
         str(tmp_path / "python-service"),
         "--scenario",
@@ -131,6 +138,8 @@ def test_driver_command_uses_references_and_never_accepts_a_secret(tmp_path: Pat
         "100",
         "--report",
         str(tmp_path / "native.json"),
+        "--failure-report",
+        str(tmp_path / "native.failure.json"),
     ]
     assert all("secret" not in argument.casefold() for argument in command)
 
@@ -151,6 +160,84 @@ def test_real_report_rejects_wrong_or_missing_release_identity(
     report = {**valid_report(), **mutation}
 
     with pytest.raises(runner.RealEndpointValidationError):
+        runner.validate_driver_report(report, provider_id="provider-reference", turns=100)
+
+
+@pytest.mark.parametrize(
+    ("runtime_mode", "service_root", "accepted"),
+    [
+        ("source_debug", "python-service", True),
+        ("source_debug", None, False),
+        ("bundled_release", None, True),
+        ("bundled_release", "python-service", False),
+    ],
+)
+def test_config_runtime_mode_service_root_matrix(
+    tmp_path: Path,
+    runtime_mode: str,
+    service_root: str | None,
+    accepted: bool,
+) -> None:
+    runner = load_runner()
+    value = {**valid_config(), "runtime_mode": runtime_mode, "service_root": service_root}
+
+    if accepted:
+        config = runner.RealEndpointConfig.from_mapping(value, tmp_path)
+        assert config.runtime_mode == runtime_mode
+    else:
+        with pytest.raises(runner.RealEndpointValidationError):
+            runner.RealEndpointConfig.from_mapping(value, tmp_path)
+
+
+def test_bundled_release_fails_closed_before_keychain_or_fixture_access(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_runner()
+    value = {**valid_config(), "runtime_mode": "bundled_release", "service_root": None}
+    config = runner.RealEndpointConfig.from_mapping(value, tmp_path)
+    monkeypatch.setattr(
+        runner,
+        "_keychain_item_exists",
+        lambda provider_id, service: pytest.fail("Keychain must not be inspected"),
+    )
+
+    assert config.blocking_reasons(100) == ["bundled_release_harness_unavailable"]
+
+
+@pytest.mark.parametrize(
+    ("launch_mode", "runtime_status", "release_eligible"),
+    [
+        ("source_debug", "final_validated", False),
+        ("source_debug", "provisional_unvalidated", True),
+        ("bundled_release", "provisional_unvalidated", True),
+        ("bundled_release", "final_validated", False),
+    ],
+)
+def test_real_report_rejects_mode_status_eligibility_cross_pairs(
+    launch_mode: str,
+    runtime_status: str,
+    release_eligible: bool,
+) -> None:
+    runner = load_runner()
+    report = {
+        **valid_report(),
+        "launchMode": launch_mode,
+        "runtimeValidationStatus": runtime_status,
+        "releaseEligible": release_eligible,
+    }
+
+    with pytest.raises(runner.RealEndpointValidationError):
+        runner.validate_driver_report(report, provider_id="provider-reference", turns=100)
+
+
+def test_real_report_requires_runtime_identity_fields() -> None:
+    runner = load_runner()
+    report = valid_report()
+    for key in ("launchMode", "runtimeValidationStatus", "releaseEligible"):
+        report.pop(key)
+
+    with pytest.raises(runner.RealEndpointValidationError, match="field_missing"):
         runner.validate_driver_report(report, provider_id="provider-reference", turns=100)
 
 
@@ -183,13 +270,40 @@ def test_gate_uses_only_swift_native_total_and_passes_at_thresholds() -> None:
         valid_config()["distribution"],
     )
 
-    assert gate["status"] == "passed"
+    assert gate["status"] == "passed_provisional_real_endpoint"
+    assert gate["launch_mode"] == "source_debug"
+    assert gate["runtime_validation_status"] == "provisional_unvalidated"
+    assert gate["release_eligible"] is False
+    assert runner.release_promotion_eligible(gate) is False
     assert gate["fake"] is False
     assert gate["timing_origin"] == "swift_native"
     assert gate["complete_suggestion_success_percent"] == 100.0
     assert gate["full_path_p50_ms"] == 500.0
     assert gate["full_path_p95_ms"] == 500.0
     assert gate["observed_distribution"] == valid_config()["distribution"]
+
+
+def test_only_bundled_final_report_can_pass_release_gate() -> None:
+    runner = load_runner()
+    report = valid_report()
+    report.update(
+        launchMode="bundled_release",
+        runtimeValidationStatus="final_validated",
+        releaseEligible=True,
+    )
+    validated = runner.validate_driver_report(
+        report, provider_id="provider-reference", turns=100
+    )
+
+    gate = runner.evaluate_gate(
+        validated,
+        runner.HardGates.from_mapping(valid_config()["hard_gates"]),
+        valid_config()["distribution"],
+    )
+
+    assert gate["status"] == "passed_release_real_endpoint"
+    assert gate["release_eligible"] is True
+    assert runner.release_promotion_eligible(gate) is True
 
 
 def test_gate_rejects_missing_per_request_citation_audit() -> None:
@@ -205,7 +319,7 @@ def test_gate_rejects_missing_per_request_citation_audit() -> None:
         valid_config()["distribution"],
     )
 
-    assert gate["status"] == "failed"
+    assert gate["status"] == "failed_real_endpoint"
     assert "citation_integrity_audit_missing" in gate["reasons"]
 
 
@@ -220,8 +334,72 @@ def test_missing_endpoint_or_keychain_writes_content_free_blocked_gate(
     value = json.loads(output.read_text(encoding="utf-8"))
     assert value == {
         "fake": False,
+        "launch_mode": "unknown",
         "reasons": ["endpoint_missing", "keychain_item_missing"],
+        "release_eligible": False,
+        "runtime_validation_status": "not_started",
         "schema_version": 1,
         "status": "blocked_real_endpoint",
     }
     assert "secret" not in output.read_text(encoding="utf-8").casefold()
+
+
+def test_native_preflight_failure_propagates_only_allowlisted_fixed_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_runner()
+    config = runner.RealEndpointConfig.from_mapping(valid_config(), tmp_path)
+    assert config.native_driver is not None
+    assert config.fixture_manifest is not None
+    config.native_driver.write_bytes(b"driver")
+    config.fixture_manifest.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "blocking_reasons", lambda turns: [])
+    monkeypatch.setattr(runner, "_load_config", lambda path: config)
+
+    def failed_driver(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        failure_path = Path(command[command.index("--failure-report") + 1])
+        failure_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "error_code": "real_endpoint_runtime_unavailable",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 2)
+
+    monkeypatch.setattr(runner.subprocess, "run", failed_driver)
+    output = tmp_path / "output"
+
+    assert runner.main(["--config", str(tmp_path / "config.yaml"), "--output", str(output)]) == 2
+
+    gate_path = output / "gate.json"
+    native_report = output / "native.json"
+    serialized = gate_path.read_text(encoding="utf-8")
+    gate = json.loads(serialized)
+    assert gate["reasons"] == ["real_endpoint_runtime_unavailable"]
+    assert not native_report.exists()
+    assert "stderr" not in serialized.casefold()
+    assert "credential" not in serialized.casefold()
+    assert str(tmp_path) not in serialized
+
+
+def test_native_failure_result_rejects_extra_or_non_allowlisted_content(tmp_path: Path) -> None:
+    runner = load_runner()
+    failure = tmp_path / "failure.json"
+    failure.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "failed",
+                "error_code": "real_endpoint_runtime_unavailable",
+                "stderr": "credential=/private/path",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert runner.read_native_failure_code(failure) == "native_driver_failed"

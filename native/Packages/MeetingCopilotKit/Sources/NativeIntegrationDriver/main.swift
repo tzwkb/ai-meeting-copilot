@@ -5,10 +5,12 @@ import Foundation
 @main
 enum NativeIntegrationDriver {
     static func main() async {
+        var failureReportURL: URL?
         do {
             let options = try IntegrationDriverOptions.parse(
                 Array(CommandLine.arguments.dropFirst())
             )
+            failureReportURL = options.failureReport
             let runner = IntegrationScenarioRunner(
                 executor: SupervisorScenarioExecutor(options: options)
             )
@@ -26,8 +28,18 @@ enum NativeIntegrationDriver {
                 try encoder.encode(report).write(to: reportURL, options: .atomic)
             }
         } catch {
-            let message = "NativeIntegrationDriver failed: \(error)\n"
-            FileHandle.standardError.write(Data(message.utf8))
+            if let failureReportURL {
+                try? FileManager.default.createDirectory(
+                    at: failureReportURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys]
+                try? encoder.encode(NativeIntegrationFailureReport(error: error)).write(
+                    to: failureReportURL,
+                    options: .atomic
+                )
+            }
             exit(2)
         }
     }

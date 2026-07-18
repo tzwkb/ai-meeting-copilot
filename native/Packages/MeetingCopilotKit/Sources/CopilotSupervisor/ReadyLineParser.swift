@@ -1,6 +1,6 @@
 import Foundation
 
-public enum RuntimeValidationStatus: String, Sendable, Equatable, Decodable {
+public enum RuntimeValidationStatus: String, Sendable, Equatable, Codable {
     case finalValidated = "final_validated"
     case provisionalUnvalidated = "provisional_unvalidated"
 }
