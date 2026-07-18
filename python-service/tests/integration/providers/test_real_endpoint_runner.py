@@ -160,7 +160,12 @@ def test_real_report_rejects_wrong_or_missing_release_identity(
     report = {**valid_report(), **mutation}
 
     with pytest.raises(runner.RealEndpointValidationError):
-        runner.validate_driver_report(report, provider_id="provider-reference", turns=100)
+        runner.validate_driver_report(
+            report,
+            provider_id="provider-reference",
+            turns=100,
+            expected_launch_mode="source_debug",
+        )
 
 
 @pytest.mark.parametrize(
@@ -228,7 +233,56 @@ def test_real_report_rejects_mode_status_eligibility_cross_pairs(
     }
 
     with pytest.raises(runner.RealEndpointValidationError):
-        runner.validate_driver_report(report, provider_id="provider-reference", turns=100)
+        runner.validate_driver_report(
+            report,
+            provider_id="provider-reference",
+            turns=100,
+            expected_launch_mode="source_debug",
+        )
+
+
+@pytest.mark.parametrize(
+    ("expected_launch_mode", "reported_launch_mode", "accepted"),
+    [
+        ("source_debug", "source_debug", True),
+        ("source_debug", "bundled_release", False),
+        ("bundled_release", "source_debug", False),
+        ("bundled_release", "bundled_release", True),
+    ],
+)
+def test_driver_report_is_bound_to_configured_runtime_mode(
+    expected_launch_mode: str,
+    reported_launch_mode: str,
+    accepted: bool,
+) -> None:
+    runner = load_runner()
+    report = valid_report()
+    if reported_launch_mode == "bundled_release":
+        report.update(
+            launchMode="bundled_release",
+            runtimeValidationStatus="final_validated",
+            releaseEligible=True,
+        )
+
+    if accepted:
+        validated = runner.validate_driver_report(
+            report,
+            provider_id="provider-reference",
+            turns=100,
+            expected_launch_mode=expected_launch_mode,
+        )
+        assert validated["launch_mode"] == expected_launch_mode
+    else:
+        with pytest.raises(
+            runner.RealEndpointValidationError,
+            match="^integration_report_runtime_mode_mismatch$",
+        ):
+            runner.validate_driver_report(
+                report,
+                provider_id="provider-reference",
+                turns=100,
+                expected_launch_mode=expected_launch_mode,
+            )
 
 
 def test_real_report_requires_runtime_identity_fields() -> None:
@@ -238,7 +292,12 @@ def test_real_report_requires_runtime_identity_fields() -> None:
         report.pop(key)
 
     with pytest.raises(runner.RealEndpointValidationError, match="field_missing"):
-        runner.validate_driver_report(report, provider_id="provider-reference", turns=100)
+        runner.validate_driver_report(
+            report,
+            provider_id="provider-reference",
+            turns=100,
+            expected_launch_mode="source_debug",
+        )
 
 
 def test_current_task17_report_is_rejected_as_missing_task19_timing_contract() -> None:
@@ -254,14 +313,20 @@ def test_current_task17_report_is_rejected_as_missing_task19_timing_contract() -
 
     with pytest.raises(runner.RealEndpointValidationError, match="provider|timing|fake"):
         runner.validate_driver_report(
-            task17_report, provider_id="provider-reference", turns=100
+            task17_report,
+            provider_id="provider-reference",
+            turns=100,
+            expected_launch_mode="source_debug",
         )
 
 
 def test_gate_uses_only_swift_native_total_and_passes_at_thresholds() -> None:
     runner = load_runner()
     report = runner.validate_driver_report(
-        valid_report(), provider_id="provider-reference", turns=100
+        valid_report(),
+        provider_id="provider-reference",
+        turns=100,
+        expected_launch_mode="source_debug",
     )
 
     gate = runner.evaluate_gate(
@@ -292,7 +357,10 @@ def test_only_bundled_final_report_can_pass_release_gate() -> None:
         releaseEligible=True,
     )
     validated = runner.validate_driver_report(
-        report, provider_id="provider-reference", turns=100
+        report,
+        provider_id="provider-reference",
+        turns=100,
+        expected_launch_mode="bundled_release",
     )
 
     gate = runner.evaluate_gate(
@@ -306,10 +374,71 @@ def test_only_bundled_final_report_can_pass_release_gate() -> None:
     assert runner.release_promotion_eligible(gate) is True
 
 
+@pytest.mark.parametrize(
+    ("launch_mode", "runtime_status", "release_eligible", "expected_status"),
+    [
+        (
+            "source_debug",
+            "provisional_unvalidated",
+            False,
+            "passed_provisional_real_endpoint",
+        ),
+        ("source_debug", "provisional_unvalidated", True, None),
+        ("source_debug", "final_validated", False, None),
+        ("source_debug", "final_validated", True, None),
+        ("bundled_release", "provisional_unvalidated", False, None),
+        ("bundled_release", "provisional_unvalidated", True, None),
+        ("bundled_release", "final_validated", False, None),
+        (
+            "bundled_release",
+            "final_validated",
+            True,
+            "passed_release_real_endpoint",
+        ),
+    ],
+)
+def test_gate_derives_status_only_from_complete_valid_runtime_identity(
+    launch_mode: str,
+    runtime_status: str,
+    release_eligible: bool,
+    expected_status: str | None,
+) -> None:
+    runner = load_runner()
+    report = runner.validate_integration_report(
+        valid_report(),
+        scenario="real-endpoint",
+        fake=False,
+        expected_requests=100,
+        provider_id="provider-reference",
+    )
+    report.update(
+        launch_mode=launch_mode,
+        runtime_validation_status=runtime_status,
+        release_eligible=release_eligible,
+    )
+
+    gate = runner.evaluate_gate(
+        report,
+        runner.HardGates.from_mapping(valid_config()["hard_gates"]),
+        valid_config()["distribution"],
+    )
+
+    if expected_status is not None:
+        assert gate["status"] == expected_status
+        assert "integration_report_runtime_identity_invalid" not in gate["reasons"]
+    else:
+        assert gate["status"] == "failed_real_endpoint"
+        assert gate["reasons"] == ["integration_report_runtime_identity_invalid"]
+        assert runner.release_promotion_eligible(gate) is False
+
+
 def test_gate_rejects_missing_per_request_citation_audit() -> None:
     runner = load_runner()
     report = runner.validate_driver_report(
-        valid_report(), provider_id="provider-reference", turns=100
+        valid_report(),
+        provider_id="provider-reference",
+        turns=100,
+        expected_launch_mode="source_debug",
     )
     report["requests"][0]["counts"]["citation_integrity_checks"] = 0
 
@@ -403,3 +532,53 @@ def test_native_failure_result_rejects_extra_or_non_allowlisted_content(tmp_path
     )
 
     assert runner.read_native_failure_code(failure) == "native_driver_failed"
+
+
+def test_main_rejects_cross_mode_report_with_fixed_content_free_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_runner()
+    config = runner.RealEndpointConfig.from_mapping(valid_config(), tmp_path)
+    assert config.native_driver is not None
+    assert config.fixture_manifest is not None
+    config.native_driver.write_bytes(b"driver")
+    config.fixture_manifest.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(config, "blocking_reasons", lambda turns: [])
+    monkeypatch.setattr(runner, "_load_config", lambda path: config)
+    monkeypatch.setattr(
+        runner,
+        "run_sensitive_scanner",
+        lambda root: pytest.fail("cross-mode report must fail before scanning"),
+    )
+    bundled_report = valid_report()
+    bundled_report.update(
+        launchMode="bundled_release",
+        runtimeValidationStatus="final_validated",
+        releaseEligible=True,
+    )
+
+    def completed_driver(
+        command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        report_path = Path(command[command.index("--report") + 1])
+        report_path.write_text(json.dumps(bundled_report), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(runner.subprocess, "run", completed_driver)
+    output = tmp_path / "output"
+
+    assert runner.main([
+        "--config",
+        str(tmp_path / "config.yaml"),
+        "--output",
+        str(output),
+    ]) == 2
+
+    serialized = (output / "gate.json").read_text(encoding="utf-8")
+    gate = json.loads(serialized)
+    assert gate["status"] == "failed_real_endpoint"
+    assert gate["reasons"] == ["integration_report_runtime_mode_mismatch"]
+    assert gate["launch_mode"] == "source_debug"
+    assert gate["release_eligible"] is False
+    assert str(tmp_path) not in serialized

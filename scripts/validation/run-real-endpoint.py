@@ -34,6 +34,31 @@ class RealEndpointValidationError(ValueError):
     pass
 
 
+_RUNTIME_MODE_MISMATCH = "integration_report_runtime_mode_mismatch"
+_RUNTIME_IDENTITY_INVALID = "integration_report_runtime_identity_invalid"
+_SAFE_GATE_VALIDATION_ERRORS = {_RUNTIME_MODE_MISMATCH}
+
+
+def _runtime_identity_pass_status(
+    launch_mode: object,
+    runtime_validation_status: object,
+    release_eligible: object,
+) -> str | None:
+    if (
+        launch_mode == "source_debug"
+        and runtime_validation_status == "provisional_unvalidated"
+        and release_eligible is False
+    ):
+        return "passed_provisional_real_endpoint"
+    if (
+        launch_mode == "bundled_release"
+        and runtime_validation_status == "final_validated"
+        and release_eligible is True
+    ):
+        return "passed_release_real_endpoint"
+    return None
+
+
 class HardGates:
     def __init__(
         self,
@@ -294,6 +319,7 @@ def validate_driver_report(
     *,
     provider_id: str,
     turns: int,
+    expected_launch_mode: str,
     fixture_manifest_sha256: str | None = None,
 ) -> dict[str, Any]:
     try:
@@ -304,6 +330,17 @@ def validate_driver_report(
             expected_requests=turns,
             provider_id=provider_id,
         )
+        expected_status = {
+            "source_debug": "passed_provisional_real_endpoint",
+            "bundled_release": "passed_release_real_endpoint",
+        }.get(expected_launch_mode)
+        observed_status = _runtime_identity_pass_status(
+            report.get("launch_mode"),
+            report.get("runtime_validation_status"),
+            report.get("release_eligible"),
+        )
+        if expected_status is None or observed_status != expected_status:
+            raise RealEndpointValidationError(_RUNTIME_MODE_MISMATCH)
         if (
             fixture_manifest_sha256 is not None
             and report.get("fixture_manifest_sha256") != fixture_manifest_sha256
@@ -319,6 +356,14 @@ def evaluate_gate(
     gates: HardGates,
     expected_distribution: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
+    launch_mode = report.get("launch_mode")
+    runtime_validation_status = report.get("runtime_validation_status")
+    release_eligible = report.get("release_eligible")
+    passed_status = _runtime_identity_pass_status(
+        launch_mode,
+        runtime_validation_status,
+        release_eligible,
+    )
     requests = report["requests"]
     assert isinstance(requests, Sequence)
     totals_ms = [
@@ -335,7 +380,7 @@ def evaluate_gate(
     scanner_findings = sum(item["scanner_finding_count"] for item in requests)
     p50 = _percentile(totals_ms, 0.50)
     p95 = _percentile(totals_ms, 0.95)
-    reasons: list[str] = []
+    reasons: list[str] = [] if passed_status is not None else [_RUNTIME_IDENTITY_INVALID]
     if success_percent < gates.complete_suggestion_success_min_percent:
         reasons.append("complete_suggestion_success_below_gate")
     if p50 > gates.full_path_p50_max_ms:
@@ -411,14 +456,6 @@ def evaluate_gate(
         }
         if observed_distribution != dict(expected_distribution):
             reasons.append("authorized_turn_distribution_mismatch")
-    launch_mode = report["launch_mode"]
-    runtime_validation_status = report["runtime_validation_status"]
-    release_eligible = report["release_eligible"]
-    passed_status = (
-        "passed_release_real_endpoint"
-        if release_eligible
-        else "passed_provisional_real_endpoint"
-    )
     return {
         "schema_version": 1,
         "status": passed_status if not reasons else "failed_real_endpoint",
@@ -898,6 +935,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     output = arguments.output
     gate_path = (output or Path("benchmarks/reports")) / "gate.json"
+    config: RealEndpointConfig | None = None
     try:
         config = _load_config(arguments.config)
         if output is None:
@@ -949,6 +987,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             json.loads(native_report.read_text(encoding="utf-8")),
             provider_id=config.provider_id or "",
             turns=arguments.turns,
+            expected_launch_mode=config.runtime_mode,
             fixture_manifest_sha256=_sha256_file(config.fixture_manifest),
         )
         scanner_exit_code = run_sensitive_scanner(config.base)
@@ -966,8 +1005,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             "passed_provisional_real_endpoint",
             "passed_release_real_endpoint",
         } else 1
-    except (OSError, UnicodeError, json.JSONDecodeError, RealEndpointValidationError):
-        write_failed_gate(gate_path, ["real_endpoint_validation_failed"])
+    except RealEndpointValidationError as error:
+        error_code = str(error)
+        reason = (
+            error_code
+            if error_code in _SAFE_GATE_VALIDATION_ERRORS
+            else "real_endpoint_validation_failed"
+        )
+        write_failed_gate(
+            gate_path,
+            [reason],
+            launch_mode=config.runtime_mode if config is not None else "unknown",
+        )
+        return 2
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        write_failed_gate(
+            gate_path,
+            ["real_endpoint_validation_failed"],
+            launch_mode=config.runtime_mode if config is not None else "unknown",
+        )
         return 2
 
 
