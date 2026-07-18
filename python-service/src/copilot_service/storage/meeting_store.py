@@ -370,6 +370,7 @@ class MeetingStore:
     ) -> bool:
         origin_meeting_id = self._meeting_id
         async with self._operation_lock:
+            self._ensure_started()
             if origin_meeting_id != self._meeting_id:
                 return False
             return await self._append_suggestion_locked(
@@ -462,6 +463,7 @@ class MeetingStore:
     ) -> bool:
         origin_meeting_id = self._meeting_id
         async with self._operation_lock:
+            self._ensure_started()
             if origin_meeting_id != self._meeting_id:
                 return False
             return await self._update_memory_snapshot_locked(

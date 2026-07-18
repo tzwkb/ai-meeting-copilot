@@ -633,6 +633,75 @@ async def test_cancelled_rollover_with_failed_rollback_poison_store_and_queued_s
 
 
 @pytest.mark.asyncio
+async def test_failed_rollback_restart_poison_precedes_stale_segment_discards(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+    await store.append_transcript(me_final(text="segment one"))
+    assert await store.checkpoint(force=True) is True
+    original_writer = store.atomic_writer
+    original_start = store.autosave.start
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    writes = 0
+    starts = 0
+
+    async def staged_writer(path: Path, data: str) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            entered.set()
+            await release.wait()
+        path.write_text(data, encoding="utf-8")
+
+    async def failing_rollback_start() -> None:
+        nonlocal starts
+        starts += 1
+        if starts == 2:
+            raise OSError("injected rollback restart failure")
+        await original_start()
+
+    store.atomic_writer = staged_writer
+    store.autosave.start = failing_rollback_start  # type: ignore[method-assign]
+    rollover = asyncio.create_task(
+        store.continue_segment(
+            meeting_id=SECOND_ID,
+            reason="meeting_memory_limit",
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    assert store.meeting_id == SECOND_ID
+    queued_suggestion = asyncio.create_task(store.append_suggestion(suggestion_final()))
+    queued_memory = asyncio.create_task(
+        store.update_memory_snapshot(
+            MeetingMemorySnapshotV1(ledger_generation=store.ledger_generation),
+            store.ledger_generation,
+        )
+    )
+    await asyncio.sleep(0)
+    rollover.cancel()
+    release.set()
+
+    try:
+        with pytest.raises(StorageCheckpointError) as raised:
+            await asyncio.wait_for(rollover, timeout=2)
+        assert raised.value.code == "storage_continuation_rollback_failed"
+        assert raised.value.retryable is False
+        for queued in (queued_suggestion, queued_memory):
+            with pytest.raises(StorageCheckpointError) as poisoned:
+                await asyncio.wait_for(queued, timeout=1)
+            assert poisoned.value.code == "storage_continuation_rollback_failed"
+            assert poisoned.value.retryable is False
+        assert writes == 2
+    finally:
+        store.atomic_writer = original_writer
+        store.autosave.start = original_start  # type: ignore[method-assign]
+        with contextlib.suppress(StorageCheckpointError):
+            await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
 async def test_recovered_current_segment_preserves_series_and_can_continue_again(
     tmp_path: Path,
 ) -> None:
