@@ -679,6 +679,7 @@ async def test_failed_rollback_restart_poison_precedes_stale_segment_discards(
             store.ledger_generation,
         )
     )
+    queued_final_stop = asyncio.create_task(store.stop(final_checkpoint=True))
     await asyncio.sleep(0)
     rollover.cancel()
     release.set()
@@ -688,7 +689,7 @@ async def test_failed_rollback_restart_poison_precedes_stale_segment_discards(
             await asyncio.wait_for(rollover, timeout=2)
         assert raised.value.code == "storage_continuation_rollback_failed"
         assert raised.value.retryable is False
-        for queued in (queued_suggestion, queued_memory):
+        for queued in (queued_suggestion, queued_memory, queued_final_stop):
             with pytest.raises(StorageCheckpointError) as poisoned:
                 await asyncio.wait_for(queued, timeout=1)
             assert poisoned.value.code == "storage_continuation_rollback_failed"

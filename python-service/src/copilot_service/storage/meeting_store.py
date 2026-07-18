@@ -560,6 +560,8 @@ class MeetingStore:
             await self._stop_locked(final_checkpoint)
 
     async def _stop_locked(self, final_checkpoint: bool) -> None:
+        if final_checkpoint:
+            self._ensure_not_poisoned()
         if not self._started or not self._autosave.running:
             return
         if final_checkpoint:
@@ -965,13 +967,16 @@ class MeetingStore:
         )
 
     def _ensure_started(self) -> None:
+        self._ensure_not_poisoned()
+        if not self._started:
+            raise RuntimeError("meeting store has not started")
+
+    def _ensure_not_poisoned(self) -> None:
         if self._fatal_error_code is not None:
             raise StorageCheckpointError(
                 self._fatal_error_code,
                 retryable=False,
             )
-        if not self._started:
-            raise RuntimeError("meeting store has not started")
 
     @staticmethod
     def _rename_and_fsync(source: Path, destination: Path) -> None:
