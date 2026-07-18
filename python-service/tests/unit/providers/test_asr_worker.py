@@ -38,9 +38,7 @@ class BlockingBackend:
     def warmup(self) -> None:
         self.calls.append(("warmup", 0))
 
-    def push_audio(
-        self, header: AudioFrameHeader, pcm_s16le: bytes
-    ) -> Sequence[TranscriptEvent]:
+    def push_audio(self, header: AudioFrameHeader, pcm_s16le: bytes) -> Sequence[TranscriptEvent]:
         assert len(pcm_s16le) == 640
         self.started.set()
         self.release.wait(timeout=1)
@@ -115,6 +113,24 @@ async def test_remote_only_saturation_reports_backpressure_without_evicting_remo
         await worker.push_audio(frame(AudioChannel.REMOTE, 3), PCM)
     backend.release.set()
     await asyncio.gather(active, queued)
+    await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_current_queue_depth_reports_pending_not_historical_maximum() -> None:
+    backend = BlockingBackend()
+    backend.release.clear()
+    worker = AsrWorker(backend, capacity=3)
+    active = asyncio.create_task(worker.push_audio(frame(AudioChannel.REMOTE, 1), PCM))
+    await asyncio.to_thread(backend.started.wait, 1)
+    queued = asyncio.create_task(worker.push_audio(frame(AudioChannel.REMOTE, 2), PCM))
+    await asyncio.sleep(0)
+
+    assert worker.current_queue_depth == 1
+    backend.release.set()
+    await asyncio.gather(active, queued)
+    assert worker.current_queue_depth == 0
+    assert worker.max_queue_depth >= 1
     await worker.aclose()
 
 

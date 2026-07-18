@@ -143,9 +143,7 @@ class _SherpaOnnxBinding:
         self._endpoint_silence_ms = endpoint_silence_ms
         self._recognizer: Any = None
         self._streams: dict[AudioChannel, Any] = {}
-        self._input = {
-            channel: array("f", [0.0]) * 320 for channel in AudioChannel
-        }
+        self._input = {channel: array("f", [0.0]) * 320 for channel in AudioChannel}
 
     def warmup(self) -> None:
         if self._recognizer is not None:
@@ -166,9 +164,7 @@ class _SherpaOnnxBinding:
             rule2_min_trailing_silence=self._endpoint_silence_ms / 1_000,
             rule3_min_utterance_length=20.0,
         )
-        self._streams = {
-            channel: self._recognizer.create_stream() for channel in AudioChannel
-        }
+        self._streams = {channel: self._recognizer.create_stream() for channel in AudioChannel}
 
     def accept(self, channel: AudioChannel, pcm_s16le: bytes) -> SherpaHypothesis:
         if self._recognizer is None:
@@ -201,9 +197,7 @@ class _SherpaOnnxBinding:
 
     def reset(self) -> None:
         if self._recognizer is not None:
-            self._streams = {
-                channel: self._recognizer.create_stream() for channel in AudioChannel
-            }
+            self._streams = {channel: self._recognizer.create_stream() for channel in AudioChannel}
 
     def close(self) -> None:
         self._streams.clear()
@@ -248,9 +242,7 @@ class _SherpaBackend:
     def warmup(self) -> None:
         self._binding.warmup()
 
-    def push_audio(
-        self, header: AudioFrameHeader, pcm_s16le: bytes
-    ) -> Sequence[TranscriptEvent]:
+    def push_audio(self, header: AudioFrameHeader, pcm_s16le: bytes) -> Sequence[TranscriptEvent]:
         _validate_frame(header, pcm_s16le)
         state = self._states[header.channel]
         speech = _peak_s16le(pcm_s16le) > self._silence_peak_threshold
@@ -325,8 +317,7 @@ class _SherpaBackend:
             type="transcript_final" if final else "transcript_partial",
             session_id=self._session_id,
             utterance_id=(
-                f"{channel.value}:{state.first_header.sequence}:"
-                f"{state.last_speech_header.sequence}"
+                f"{channel.value}:{state.first_header.sequence}:{state.last_speech_header.sequence}"
             ),
             revision=state.revision,
             request_id=None,
@@ -395,6 +386,10 @@ class SherpaZipformerProvider:
     @property
     def max_queue_depth(self) -> int:
         return self._worker.max_queue_depth
+
+    @property
+    def current_queue_depth(self) -> int:
+        return self._worker.current_queue_depth
 
     async def warmup(self) -> None:
         await self._worker.warmup()

@@ -35,8 +35,11 @@ from copilot_service.ipc.audio_frame import AudioFrameHeader
 from copilot_service.ipc.gateway import IngressAudioFrame
 from copilot_service.metrics.logger import MetricsLogger
 from copilot_service.orchestration.coordinator import (
+    EmbeddingAnswerSemanticComparator,
     CoordinatorStatus,
     Generator,
+    LoadSnapshot,
+    QualityAdmission,
     RealtimeCoordinator,
     Retriever,
 )
@@ -48,6 +51,7 @@ from copilot_service.storage.meeting_store import MeetingStore
 
 
 EventPublisher = Callable[[ServerEvent], Awaitable[bool]]
+IngressPendingProbe = Callable[[], int | None]
 
 
 class SpeechRuntime(Protocol):
@@ -62,6 +66,24 @@ class SpeechRuntime(Protocol):
     async def reset_audio_stream(self, session_id: UUID | str, reason: str) -> None: ...
 
     async def aclose(self) -> None: ...
+
+
+class _RuntimeLoadProbe:
+    def __init__(
+        self,
+        ingress_probe: IngressPendingProbe | None,
+        speech: object,
+    ) -> None:
+        self._ingress_probe = ingress_probe
+        self._speech = speech
+
+    async def snapshot(self) -> LoadSnapshot:
+        ingress = self._ingress_probe() if self._ingress_probe is not None else None
+        asr = getattr(self._speech, "current_queue_depth", None)
+        return LoadSnapshot(
+            ingress_pending=_pending_depth(ingress),
+            asr_pending=_pending_depth(asr),
+        )
 
 
 class KnowledgeIndexRuntime(Protocol):
@@ -138,6 +160,8 @@ class RuntimeManager:
         component_factory: RuntimeComponentFactory | None = None,
         checkpoint_interval_seconds: float = 5.0,
         meeting_id_factory: Callable[[], str] | None = None,
+        quality_fast_latency_budget_ms: float = 2_000.0,
+        quality_material_change_threshold: float = 0.92,
     ) -> None:
         if checkpoint_interval_seconds <= 0:
             raise ValueError("checkpoint interval must be positive")
@@ -146,9 +170,14 @@ class RuntimeManager:
         self._metrics = metrics
         self._component_factory = component_factory or MissingRuntimeComponentFactory()
         self._checkpoint_interval_seconds = checkpoint_interval_seconds
-        self._meeting_id_factory = meeting_id_factory or (
-            lambda: f"meeting-{uuid4().hex}"
+        self._meeting_id_factory = meeting_id_factory or (lambda: f"meeting-{uuid4().hex}")
+        self._quality_admission = QualityAdmission(
+            fast_latency_budget_ms=quality_fast_latency_budget_ms
         )
+        if not 0 <= quality_material_change_threshold <= 1:
+            raise ValueError("quality material-change threshold must be between zero and one")
+        self._quality_material_change_threshold = quality_material_change_threshold
+        self._ingress_pending_probe: IngressPendingProbe | None = None
         self._issued_meeting_ids: set[str] = set()
         self._configuration: RuntimeConfiguration | None = None
         self._components: RuntimeComponents | None = None
@@ -162,6 +191,11 @@ class RuntimeManager:
         if self._publisher is not None:
             raise RuntimeError("runtime publisher is already attached")
         self._publisher = publisher
+
+    def attach_audio_ingress_probe(self, probe: IngressPendingProbe) -> None:
+        if self._ingress_pending_probe is not None:
+            raise RuntimeError("runtime audio ingress probe is already attached")
+        self._ingress_pending_probe = probe
 
     async def on_configuration(self, configuration: RuntimeConfiguration) -> None:
         self._require_open()
@@ -239,8 +273,7 @@ class RuntimeManager:
             if (
                 self._session.restored
                 and self._session.store.meeting_id == recovered.meeting_id
-                and self._session.store.ledger_generation
-                == recovered.ledger_generation
+                and self._session.store.ledger_generation == recovered.ledger_generation
             ):
                 return
             raise RuntimeConfigurationError("session_already_active")
@@ -453,8 +486,7 @@ class RuntimeManager:
             answer_language=language,
             knowledge_index_version=components.indexer.index_version,
             asr_model=(
-                f"{configuration.profile.asr.model_id}@"
-                f"{configuration.profile.asr.revision}"
+                f"{configuration.profile.asr.model_id}@{configuration.profile.asr.revision}"
             ),
             llm_model=configuration.llm.model_id,
         )
@@ -482,6 +514,14 @@ class RuntimeManager:
             clock=components.clock,
             language=language,
             adaptive_quality_enabled=configuration.adaptive_quality_enabled,
+            material_change_threshold=self._quality_material_change_threshold,
+            quality_admission=self._quality_admission,
+            load_probe=_RuntimeLoadProbe(
+                self._ingress_pending_probe,
+                components.speech,
+            ),
+            semantic_comparator=EmbeddingAnswerSemanticComparator(components.embedding_provider),
+            metrics=self._metrics,
         )
 
     def _make_memory(
@@ -519,9 +559,7 @@ class RuntimeManager:
             return candidate
         raise RuntimeConfigurationError("meeting_id_unavailable")
 
-    async def _publish_coordinator(
-        self, event: SuggestionEvent | CoordinatorStatus
-    ) -> None:
+    async def _publish_coordinator(self, event: SuggestionEvent | CoordinatorStatus) -> None:
         if isinstance(event, SuggestionEvent):
             await self._publish(event)
         elif event.status in {"started", "complete", "unavailable"} and event.request_id:
@@ -684,9 +722,7 @@ class RuntimeManager:
                 )
             )
 
-    async def _close_session(
-        self, session: _MeetingSession, *, checkpoint: bool
-    ) -> None:
+    async def _close_session(self, session: _MeetingSession, *, checkpoint: bool) -> None:
         if session.coordinator_tick_task is not None:
             session.coordinator_tick_task.cancel()
             await asyncio.gather(
@@ -741,6 +777,12 @@ class RuntimeManager:
 def _last_session_id(recovered: RecoveredMeeting) -> UUID | None:
     entry = recovered.ledger.entries[-1] if recovered.ledger.entries else None
     return entry.session_id if entry is not None else None
+
+
+def _pending_depth(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def _last_remote_final(recovered: RecoveredMeeting) -> TranscriptEvent | None:

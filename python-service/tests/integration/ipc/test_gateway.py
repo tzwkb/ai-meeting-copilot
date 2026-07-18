@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,6 +51,7 @@ class FakeGatewayApplication(GatewayApplication):
     audio_frames: asyncio.Queue[IngressAudioFrame] = field(default_factory=asyncio.Queue)
     restored: asyncio.Queue[RecoveredMeeting] = field(default_factory=asyncio.Queue)
     reset_calls: list[tuple[UUID, str]] = field(default_factory=list)
+    ingress_probe: Callable[[], int | None] | None = None
     command_events: dict[str, tuple[ServerEvent, ...]] = field(default_factory=dict)
     audio_gate: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -74,6 +75,9 @@ class FakeGatewayApplication(GatewayApplication):
 
     async def reset_audio(self, session_id: UUID, reason: str) -> None:
         self.reset_calls.append((session_id, reason))
+
+    def attach_audio_ingress_probe(self, probe: Callable[[], int | None]) -> None:
+        self.ingress_probe = probe
 
 
 @dataclass(slots=True)
@@ -384,12 +388,16 @@ async def test_lifecycle_checkpoint_requires_exact_command_operation_id(
                 operation_id=expected,
             ),
         )
-        await connection.send(json.dumps({
-            "protocol_version": 1,
-            "type": "pause_session",
-            "session_id": str(SESSION_ID),
-            "operation_id": expected,
-        }))
+        await connection.send(
+            json.dumps(
+                {
+                    "protocol_version": 1,
+                    "type": "pause_session",
+                    "session_id": str(SESSION_ID),
+                    "operation_id": expected,
+                }
+            )
+        )
         correlated = await _receive(connection)
         assert correlated.type == "checkpoint"
         assert correlated.operation_id == expected
@@ -403,25 +411,32 @@ async def test_lifecycle_checkpoint_requires_exact_command_operation_id(
                 operation_id="stale-operation",
             ),
         )
-        await connection.send(json.dumps({
-            "protocol_version": 1,
-            "type": "pause_session",
-            "session_id": str(SESSION_ID),
-            "operation_id": "new-operation",
-        }))
+        await connection.send(
+            json.dumps(
+                {
+                    "protocol_version": 1,
+                    "type": "pause_session",
+                    "session_id": str(SESSION_ID),
+                    "operation_id": "new-operation",
+                }
+            )
+        )
         mismatch = await _receive(connection)
         assert mismatch.type == "error"
         assert mismatch.code == "checkpoint_operation_mismatch"
 
-        assert await running_gateway.gateway.publish(
-            CheckpointEvent(
-                protocol_version=1,
-                type="checkpoint",
-                meeting_id="meeting-gateway-correlation",
-                ledger_generation=3,
-                operation_id="unsolicited-operation",
+        assert (
+            await running_gateway.gateway.publish(
+                CheckpointEvent(
+                    protocol_version=1,
+                    type="checkpoint",
+                    meeting_id="meeting-gateway-correlation",
+                    ledger_generation=3,
+                    operation_id="unsolicited-operation",
+                )
             )
-        ) is False
+            is False
+        )
 
 
 @pytest.mark.parametrize(
@@ -538,6 +553,9 @@ async def test_bounded_ingress_withholds_ack_until_frame_enters_queue(
             await running.application.audio_frames.get()
             await connection.send(_audio(1))
             assert (await _receive(connection)).acknowledged.sequence == 1
+            assert running.gateway.current_audio_ingress_pending() == 1
+            assert running.application.ingress_probe is not None
+            assert running.application.ingress_probe() == 1
             await connection.send(_audio(2))
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(connection.recv(), timeout=0.05)

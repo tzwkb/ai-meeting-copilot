@@ -135,9 +135,7 @@ class _CtypesWhisperBinding:
 
 @dataclass(slots=True)
 class _WhisperChannelState:
-    buffer: bytearray = field(
-        default_factory=lambda: bytearray(_DEFAULT_MAX_WINDOW_SAMPLES * 2)
-    )
+    buffer: bytearray = field(default_factory=lambda: bytearray(_DEFAULT_MAX_WINDOW_SAMPLES * 2))
     used_bytes: int = 0
     first_header: AudioFrameHeader | None = None
     last_speech_header: AudioFrameHeader | None = None
@@ -184,9 +182,7 @@ class _WhisperBackend:
     def warmup(self) -> None:
         self._binding.warmup()
 
-    def push_audio(
-        self, header: AudioFrameHeader, pcm_s16le: bytes
-    ) -> Sequence[TranscriptEvent]:
+    def push_audio(self, header: AudioFrameHeader, pcm_s16le: bytes) -> Sequence[TranscriptEvent]:
         _validate_frame(header, pcm_s16le)
         state = self._states[header.channel]
         speech = _peak_s16le(pcm_s16le) > self._silence_peak_threshold
@@ -277,8 +273,7 @@ class _WhisperBackend:
             type="transcript_final" if final else "transcript_partial",
             session_id=self._session_id,
             utterance_id=(
-                f"{channel.value}:{state.first_header.sequence}:"
-                f"{state.last_speech_header.sequence}"
+                f"{channel.value}:{state.first_header.sequence}:{state.last_speech_header.sequence}"
             ),
             revision=state.revision,
             request_id=None,
@@ -327,9 +322,7 @@ class WhisperCppProvider:
             Path(library_path),
             Path(model_path),
             use_coreml=runtime_variant == "coreml-metal",
-            coreml_model_path=(
-                Path(coreml_model_path) if coreml_model_path is not None else None
-            ),
+            coreml_model_path=(Path(coreml_model_path) if coreml_model_path is not None else None),
         )
         backend = _WhisperBackend(
             native,
@@ -352,6 +345,10 @@ class WhisperCppProvider:
     @property
     def max_queue_depth(self) -> int:
         return self._worker.max_queue_depth
+
+    @property
+    def current_queue_depth(self) -> int:
+        return self._worker.current_queue_depth
 
     async def warmup(self) -> None:
         await self._worker.warmup()

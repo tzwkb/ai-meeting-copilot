@@ -520,9 +520,7 @@ class _ConnectionContext:
             except asyncio.CancelledError:
                 raise
             except Exception:
-                self.gateway._record(
-                    "audio_process", "failed", "audio_processing_failed"
-                )
+                self.gateway._record("audio_process", "failed", "audio_processing_failed")
                 try:
                     await self.emit(
                         _error_event(
@@ -611,6 +609,13 @@ class IPCGateway:
         self._expected_token = expected_token
         self._configurator = configurator
         self.application: GatewayApplication = application or NullGatewayApplication()
+        attach_ingress_probe = getattr(
+            self.application,
+            "attach_audio_ingress_probe",
+            None,
+        )
+        if callable(attach_ingress_probe):
+            attach_ingress_probe(self.current_audio_ingress_pending)
         self._meeting_restorer = meeting_restorer
         self._metrics = metrics
         self.audio_queue_capacity = audio_queue_capacity
@@ -620,6 +625,12 @@ class IPCGateway:
         self._logger = logging.getLogger(f"copilot_service.ipc.{id(self)}")
         self._logger.handlers = [logging.NullHandler()]
         self._logger.propagate = False
+
+    def current_audio_ingress_pending(self) -> int | None:
+        connection = self._connection
+        if connection is None:
+            return None
+        return connection.audio_queue.qsize()
 
     async def serve(self, host: str = "127.0.0.1", port: int = 0) -> GatewayServer:
         if host != "127.0.0.1":
@@ -758,9 +769,7 @@ class IPCGateway:
             await self._dispatch_command(context, command)
         except RuntimeConfigurationError as error:
             self._record("ipc_command", "rejected", error.code)
-            await context.emit(
-                _error_event(error.code, "Command was rejected.", retryable=False)
-            )
+            await context.emit(_error_event(error.code, "Command was rejected.", retryable=False))
         except Exception:
             self._record("ipc_command", "failed", "command_failed")
             await context.emit(
@@ -900,9 +909,7 @@ class IPCGateway:
             restored, active_session_id = restore_checkpoint_state(command, recovered)
             await self.application.on_restore(recovered)
             if active_session_id is not None:
-                await self.application.reset_audio(
-                    active_session_id, "checkpoint_restore"
-                )
+                await self.application.reset_audio(active_session_id, "checkpoint_restore")
             context.active_session_id = active_session_id
             context.last_audio_ack = restored.last_audio_ack
             context.latest_silence = restored.latest_silence
@@ -1050,9 +1057,7 @@ class IPCGateway:
         for event in events:
             if isinstance(event, CheckpointEvent):
                 if event.operation_id != lifecycle_operation_id:
-                    raise RuntimeConfigurationError(
-                        "checkpoint_operation_mismatch"
-                    )
+                    raise RuntimeConfigurationError("checkpoint_operation_mismatch")
                 event = _checkpoint_with_connection_state(context, event)
             if isinstance(event, SuggestionEvent) and event.type == "suggestion_final":
                 context.replay_guard.mark_completed(

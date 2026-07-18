@@ -42,11 +42,27 @@ from copilot_service.knowledge.root_identity import (
     canonical_path_sha256,
 )
 from copilot_service.metrics.logger import MetricsLogger
+from copilot_service.orchestration.coordinator import LoadSnapshot
 from copilot_service.providers.protocols import EmbeddedQuery
-from copilot_service.runtime import RuntimeComponents, RuntimeManager
+from copilot_service.runtime import RuntimeComponents, RuntimeManager, _RuntimeLoadProbe
 from copilot_service.speech.echo import EchoClassification
 from copilot_service.speech.pipeline import ProcessedTranscript
 from copilot_service.vector.models import SourceRef
+
+
+@pytest.mark.asyncio
+async def test_runtime_load_probe_combines_live_ingress_and_asr_pending() -> None:
+    speech = ScriptedSpeech()
+    speech.current_queue_depth = 2
+    probe = _RuntimeLoadProbe(lambda: 1, speech)
+
+    assert await probe.snapshot() == LoadSnapshot(ingress_pending=1, asr_pending=2)
+
+    unknown = _RuntimeLoadProbe(lambda: None, object())
+    assert await unknown.snapshot() == LoadSnapshot(
+        ingress_pending=None,
+        asr_pending=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -81,9 +97,7 @@ async def test_runtime_wires_audio_suggestion_checkpoint_pause_resume_and_finali
     remote = await manager.on_audio(audio_frame(session_id, AudioChannel.REMOTE, 0))
     assert [event.type for event in remote] == ["transcript_final"]
     await wait_until(lambda: any(isinstance(event, SuggestionEvent) for event in published))
-    suggestions_before_mic = sum(
-        isinstance(event, SuggestionEvent) for event in published
-    )
+    suggestions_before_mic = sum(isinstance(event, SuggestionEvent) for event in published)
 
     microphone = await manager.on_audio(audio_frame(session_id, AudioChannel.ME, 1))
     assert [event.channel for event in microphone] == [AudioChannel.ME]
@@ -92,33 +106,24 @@ async def test_runtime_wires_audio_suggestion_checkpoint_pause_resume_and_finali
         suggestions_before_mic
     )
 
-    pause_events = await manager.on_command(
-        pause_command(session_id, "pause-runtime-test")
-    )
-    pause_checkpoint = next(
-        event for event in pause_events if isinstance(event, CheckpointEvent)
-    )
+    pause_events = await manager.on_command(pause_command(session_id, "pause-runtime-test"))
+    pause_checkpoint = next(event for event in pause_events if isinstance(event, CheckpointEvent))
     assert pause_checkpoint.operation_id == "pause-runtime-test"
     inprogress = tuple(configuration.meeting_output_root.rglob("*.inprogress.md"))
     assert len(inprogress) == 1
 
-    assert await manager.on_command(
-        pause_command(session_id, "resume-runtime-test")
-    ) == ()
+    assert await manager.on_command(pause_command(session_id, "resume-runtime-test")) == ()
     await manager.on_command(language_command(session_id, "zh"))
     await manager.on_command(force_command(session_id, "native-force-7"))
     await wait_until(
         lambda: any(
-            isinstance(event, SuggestionEvent)
-            and event.request_id == "native-force-7"
+            isinstance(event, SuggestionEvent) and event.request_id == "native-force-7"
             for event in published
         )
     )
 
     end_events = await manager.on_command(end_command(session_id, "end-runtime-test"))
-    end_checkpoint = next(
-        event for event in end_events if isinstance(event, CheckpointEvent)
-    )
+    end_checkpoint = next(event for event in end_events if isinstance(event, CheckpointEvent))
     assert end_checkpoint.operation_id == "end-runtime-test"
     archived = tuple(configuration.meeting_output_root.rglob("*.md"))
     assert len(archived) == 1
@@ -265,9 +270,7 @@ class FakeEmbedding:
     def count_document_tokens(self, text: str) -> int:
         return len(text.split())
 
-    async def embed_documents(
-        self, texts: Sequence[str]
-    ) -> Sequence[tuple[float, ...]]:
+    async def embed_documents(self, texts: Sequence[str]) -> Sequence[tuple[float, ...]]:
         return tuple((1.0, 0.0) for _ in texts)
 
     async def embed_query(self, text: str) -> EmbeddedQuery:
@@ -465,9 +468,7 @@ def force_command(session_id: UUID, request_id: str) -> ForceGenerateCommand:
     )
 
 
-def audio_frame(
-    session_id: UUID, channel: AudioChannel, sequence: int
-) -> IngressAudioFrame:
+def audio_frame(session_id: UUID, channel: AudioChannel, sequence: int) -> IngressAudioFrame:
     flags = int(AudioFrameFlag.NO_TRIGGER) if channel is AudioChannel.ME else 0
     return IngressAudioFrame(
         session_id=session_id,

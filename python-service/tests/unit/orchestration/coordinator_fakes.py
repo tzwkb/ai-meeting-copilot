@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
 from copilot_service.domain.cancellation import CancellationToken
+from copilot_service.domain.meeting_memory import TranscriptLedgerStateV1
 from copilot_service.domain.models import SuggestionEvent, TranscriptEvent
 from copilot_service.generation.models import (
     GenerationDelta,
     GenerationRequest,
     ProviderContextLimits,
 )
+from copilot_service.metrics.schema import MetricRecord
 from copilot_service.orchestration.coordinator import CoordinatorStatus, RealtimeCoordinator
 from copilot_service.orchestration.meeting_memory import (
     MeetingAppendReservation,
@@ -86,32 +89,173 @@ class RecordingSink:
 
 
 class ImmediateGenerator:
-    def __init__(self, text: str = "Fast answer.") -> None:
+    def __init__(
+        self,
+        text: str = "Fast answer.",
+        *,
+        source_ids: tuple[str, ...] = (),
+        final_only: bool = False,
+    ) -> None:
         self.text = text
+        self.source_ids = source_ids
+        self.final_only = final_only
         self.requests: list[GenerationRequest] = []
 
     async def stream(
         self, request: GenerationRequest, _cancellation: CancellationToken
     ) -> AsyncIterator[GenerationDelta]:
         self.requests.append(request)
-        yield GenerationDelta(
-            type="delta",
-            request_id=request.request_id,
-            text=self.text,
-            knowledge_source_ids=(),
-            meeting_ref_ids=(),
-            degraded=False,
-            status="ok",
-        )
+        if not self.final_only:
+            yield GenerationDelta(
+                type="delta",
+                request_id=request.request_id,
+                text=self.text,
+                knowledge_source_ids=self.source_ids,
+                meeting_ref_ids=(),
+                degraded=False,
+                status="ok",
+            )
         yield GenerationDelta(
             type="final",
             request_id=request.request_id,
             text=self.text,
-            knowledge_source_ids=(),
+            knowledge_source_ids=self.source_ids,
             meeting_ref_ids=(),
             degraded=False,
             status="ok",
         )
+
+
+class GatedGenerator:
+    def __init__(self, text: str, *, source_ids: tuple[str, ...] = ()) -> None:
+        self.text = text
+        self.source_ids = source_ids
+        self.requests: list[GenerationRequest] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = False
+
+    async def stream(
+        self, request: GenerationRequest, cancellation: CancellationToken
+    ) -> AsyncIterator[GenerationDelta]:
+        self.requests.append(request)
+        self.started.set()
+        try:
+            yield GenerationDelta(
+                type="delta",
+                request_id=request.request_id,
+                text=f"{self.text} draft",
+                knowledge_source_ids=self.source_ids,
+                meeting_ref_ids=(),
+                degraded=False,
+                status="ok",
+            )
+            await self.release.wait()
+            yield GenerationDelta(
+                type="final",
+                request_id=request.request_id,
+                text=self.text,
+                knowledge_source_ids=self.source_ids,
+                meeting_ref_ids=(),
+                degraded=False,
+                status="ok",
+            )
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        finally:
+            self.cancelled = self.cancelled or cancellation.cancelled
+
+
+@dataclass(frozen=True, slots=True)
+class LoadSnapshot:
+    ingress_pending: int | None
+    asr_pending: int | None
+
+
+class StaticLoadProbe:
+    def __init__(
+        self,
+        *,
+        ingress_pending: int | None = 0,
+        asr_pending: int | None = 0,
+    ) -> None:
+        self.value = LoadSnapshot(ingress_pending, asr_pending)
+        self.calls = 0
+
+    async def snapshot(self) -> LoadSnapshot:
+        self.calls += 1
+        return self.value
+
+
+class GatedLoadProbe(StaticLoadProbe):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def snapshot(self) -> LoadSnapshot:
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return self.value
+
+
+class FixedSemanticComparator:
+    version = "test-answer-cosine-v1"
+
+    def __init__(self, similarity: float) -> None:
+        self.similarity = similarity
+        self.calls: list[tuple[str, str]] = []
+
+    async def compare(self, left: str, right: str) -> float:
+        self.calls.append((left, right))
+        return self.similarity
+
+
+class RecordingMetricSink:
+    def __init__(self) -> None:
+        self.records: list[MetricRecord] = []
+
+    def record_nowait(self, record: MetricRecord) -> bool:
+        self.records.append(record)
+        return True
+
+
+class RecordingMeetingStore:
+    def __init__(self) -> None:
+        self._generation = 0
+        self.suggestions: list[SuggestionEvent] = []
+
+    @property
+    def ledger_generation(self) -> int:
+        return self._generation
+
+    @property
+    def ledger(self) -> TranscriptLedgerStateV1:
+        return TranscriptLedgerStateV1(
+            ledger_generation=self._generation,
+            last_final_revision_cursor=None,
+            completed_suggestion_cursor=None,
+            entries=(),
+        )
+
+    async def requires_continuation(self, _event: TranscriptEvent) -> bool:
+        return False
+
+    async def append_transcript(self, _event: TranscriptEvent) -> bool:
+        self._generation += 1
+        return True
+
+    async def append_suggestion(self, event: SuggestionEvent, *, source_refs=()) -> bool:
+        del source_refs
+        self.suggestions.append(event)
+        self._generation += 1
+        return True
+
+    async def update_memory_snapshot(self, snapshot, ledger_generation: int) -> bool:
+        del snapshot, ledger_generation
+        return True
 
 
 class ControlledGenerator:
@@ -158,8 +302,14 @@ def coordinator_with(
     retriever: RecordingRetriever | None = None,
     quality_generator=None,
     adaptive_quality_enabled: bool = False,
+    load_probe=None,
+    semantic_comparator=None,
+    metrics=None,
+    material_change_threshold: float = 0.92,
+    fast_latency_budget_ms: float = 2_000.0,
+    meeting_store=None,
 ):
-    selected_clock = clock or FakeClock()
+    selected_clock = clock or FakeClock(start_monotonic_ns=1_100_000_000)
     selected_embedding = embedding or FakeEmbeddingProvider()
     selected_retriever = retriever or RecordingRetriever()
     sink = RecordingSink()
@@ -169,10 +319,15 @@ def coordinator_with(
         meeting_memory=InMemoryMeetingMemory(),
         generator=generator,
         quality_generator=quality_generator,
-        meeting_store=None,
+        meeting_store=meeting_store,
         event_sink=sink,
         context_limits=ProviderContextLimits(8192),
         clock=selected_clock,
         adaptive_quality_enabled=adaptive_quality_enabled,
+        load_probe=load_probe,
+        semantic_comparator=semantic_comparator,
+        metrics=metrics,
+        material_change_threshold=material_change_threshold,
+        fast_latency_budget_ms=fast_latency_budget_ms,
     )
     return coordinator, sink, selected_retriever

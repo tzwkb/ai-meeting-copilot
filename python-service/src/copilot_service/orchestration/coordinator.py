@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import re
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -28,6 +29,7 @@ from copilot_service.generation.models import (
     LanguageMode,
     ProviderContextLimits,
 )
+from copilot_service.metrics.schema import MetricRecord
 from copilot_service.orchestration.meeting_memory import (
     MeetingAppendReservation,
     MeetingRecallSet,
@@ -50,6 +52,82 @@ class Generator(Protocol):
     def stream(
         self, request: GenerationRequest, cancellation: CancellationToken
     ) -> AsyncIterator[GenerationDelta]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class LoadSnapshot:
+    ingress_pending: int | None
+    asr_pending: int | None
+
+
+class LoadProbe(Protocol):
+    async def snapshot(self) -> LoadSnapshot: ...
+
+
+class AnswerSemanticComparator(Protocol):
+    @property
+    def version(self) -> str: ...
+
+    async def compare(self, left: str, right: str) -> float: ...
+
+
+class MetricSink(Protocol):
+    def record_nowait(self, record: MetricRecord) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class QualityAdmission:
+    fast_latency_budget_ms: float = 2_000.0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.fast_latency_budget_ms) or self.fast_latency_budget_ms <= 0:
+            raise ValueError("fast latency budget must be finite and positive")
+
+    def permits(
+        self,
+        load: LoadSnapshot,
+        fast_first_sentence_latency_ms: float | None,
+    ) -> bool:
+        depths = (load.ingress_pending, load.asr_pending)
+        if any(
+            value is None or isinstance(value, bool) or not isinstance(value, int) or value != 0
+            for value in depths
+        ):
+            return False
+        return (
+            fast_first_sentence_latency_ms is not None
+            and math.isfinite(fast_first_sentence_latency_ms)
+            and 0 <= fast_first_sentence_latency_ms <= self.fast_latency_budget_ms
+        )
+
+
+class EmbeddingAnswerSemanticComparator:
+    _SCHEMA_VERSION = "normalized_answer_cosine_v1"
+
+    def __init__(self, embedding_provider: EmbeddingProvider) -> None:
+        self._embedding_provider = embedding_provider
+
+    @property
+    def version(self) -> str:
+        return f"{self._SCHEMA_VERSION}:{self._embedding_provider.provider_id}"
+
+    async def compare(self, left: str, right: str) -> float:
+        rows = tuple(
+            await self._embedding_provider.embed_documents((_normalize(left), _normalize(right)))
+        )
+        if len(rows) != 2 or len(rows[0]) != len(rows[1]) or not rows[0]:
+            raise ValueError("semantic comparator received invalid embeddings")
+        left_norm = math.sqrt(sum(value * value for value in rows[0]))
+        right_norm = math.sqrt(sum(value * value for value in rows[1]))
+        if left_norm <= 0 or right_norm <= 0:
+            raise ValueError("semantic comparator received zero-norm embeddings")
+        similarity = sum(
+            left_value * right_value
+            for left_value, right_value in zip(rows[0], rows[1], strict=True)
+        ) / (left_norm * right_norm)
+        if not math.isfinite(similarity):
+            raise ValueError("semantic comparator produced non-finite similarity")
+        return max(-1.0, min(1.0, similarity))
 
 
 class MeetingStore(Protocol):
@@ -91,9 +169,7 @@ class MeetingMemoryProvider(Protocol):
 
     def rebase_generation(self, ledger_generation: int) -> None: ...
 
-    async def recall(
-        self, query: EmbeddedQuery, token_budget: int
-    ) -> MeetingRecallSet: ...
+    async def recall(self, query: EmbeddedQuery, token_budget: int) -> MeetingRecallSet: ...
 
     async def compact_if_idle(self) -> MeetingMemorySnapshotV1 | None: ...
 
@@ -140,11 +216,18 @@ class RealtimeCoordinator:
         language: str = "auto",
         adaptive_quality_enabled: bool = False,
         material_change_threshold: float = 0.92,
+        fast_latency_budget_ms: float = 2_000.0,
+        quality_admission: QualityAdmission | None = None,
+        load_probe: LoadProbe | None = None,
+        semantic_comparator: AnswerSemanticComparator | None = None,
+        metrics: MetricSink | None = None,
     ) -> None:
         if language not in {"auto", "zh", "en"}:
             raise ValueError("unsupported answer language")
         if not 0 <= material_change_threshold <= 1:
             raise ValueError("material-change threshold must be between zero and one")
+        if adaptive_quality_enabled and metrics is None:
+            raise ValueError("adaptive quality requires a metric sink")
         self._embedding_provider = embedding_provider
         self._retriever = retriever
         self._meeting_memory = meeting_memory
@@ -157,6 +240,12 @@ class RealtimeCoordinator:
         self._language = language
         self._adaptive_quality_enabled = adaptive_quality_enabled
         self._material_change_threshold = material_change_threshold
+        self._quality_admission = quality_admission or QualityAdmission(
+            fast_latency_budget_ms=fast_latency_budget_ms
+        )
+        self._load_probe = load_probe
+        self._semantic_comparator = semantic_comparator
+        self._metrics = metrics
         self._request_sequence = 0
         self._latest_request_id: str | None = None
         self._latest_trigger: tuple[object, str, int] | None = None
@@ -167,10 +256,13 @@ class RealtimeCoordinator:
         self._prefetch: _Prefetch | None = None
         self._last_prefetch_ns = -300_000_000
         self._last_remote_final: TranscriptEvent | None = None
-        self._last_generation_context: tuple[
-            tuple[object, str, int], _PreparedContext
-        ] | None = None
+        self._last_generation_context: tuple[tuple[object, str, int], _PreparedContext] | None = (
+            None
+        )
         self._speech_epoch = 0
+        self._last_speech_marker: dict[AudioChannel, tuple[object, ...]] = {}
+        self._quality_token: CancellationToken | None = None
+        self._quality_task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
@@ -178,9 +270,7 @@ class RealtimeCoordinator:
     def latest_request_id(self) -> str | None:
         return self._latest_request_id
 
-    async def on_transcript(
-        self, value: TranscriptEvent | ProcessedTranscript
-    ) -> None:
+    async def on_transcript(self, value: TranscriptEvent | ProcessedTranscript) -> None:
         self._require_open()
         if isinstance(value, ProcessedTranscript):
             processed: ProcessedTranscript | None = value
@@ -188,8 +278,8 @@ class RealtimeCoordinator:
         else:
             processed = None
             event = value
+        self._observe_speech(event)
         if event.channel is AudioChannel.REMOTE:
-            self._speech_epoch += 1
             identity = (event.session_id, event.utterance_id, event.revision)
             if self._latest_trigger is not None and identity != self._latest_trigger:
                 self._invalidate_active()
@@ -222,9 +312,7 @@ class RealtimeCoordinator:
                 reservation=reservation,
             )
         if self._meeting_store is not None:
-            self._meeting_memory.rebase_generation(
-                self._meeting_store.ledger_generation
-            )
+            self._meeting_memory.rebase_generation(self._meeting_store.ledger_generation)
         if event.channel is AudioChannel.ME:
             return
         self._last_remote_final = event
@@ -383,8 +471,7 @@ class RealtimeCoordinator:
         recent = tuple(
             turn
             for turn in context.memory.recent_turns
-            if (turn.session_id, turn.utterance_id)
-            != (event.session_id, event.utterance_id)
+            if (turn.session_id, turn.utterance_id) != (event.session_id, event.utterance_id)
         )
         snapshot = context.memory.memory_snapshot
         ledger = None
@@ -405,80 +492,130 @@ class RealtimeCoordinator:
             memory_snapshot=snapshot,
         )
         final_event: SuggestionEvent | None = None
+        first_sentence_latency_ms: float | None = None
         async for delta in self._generator.stream(request, token):
             if not self._is_current(request_id, token):
                 return
             suggestion = self._suggestion(event, delta, context.memory)
+            if first_sentence_latency_ms is None:
+                first_sentence_latency_ms = _fast_latency_ms(event, suggestion)
             await self._emit(suggestion)
             if delta.type == "final":
                 final_event = suggestion
         if final_event is None or not self._is_current(request_id, token):
             return
-        if self._meeting_store is not None and event.type == "transcript_final":
-            cited = tuple(
-                source
-                for identifier in final_event.knowledge_source_ids
-                for source in context.sources
-                if source.source_id == identifier
-            )
-            await self._meeting_store.append_suggestion(
-                final_event, source_refs=cited
-            )
-            self._meeting_memory.rebase_generation(
-                self._meeting_store.ledger_generation
-            )
+        if not self._adaptive_quality_enabled:
+            await self._persist_suggestion(event, final_event, request)
         snapshot = await self._meeting_memory.compact_if_idle()
         if snapshot is not None and self._meeting_store is not None:
             await self._meeting_store.update_memory_snapshot(
                 snapshot, self._meeting_store.ledger_generation
             )
         if self._adaptive_quality_enabled and self._is_current(request_id, token):
+            quality_token = CancellationToken()
             task = asyncio.create_task(
                 self._run_quality_pass(
-                    event, final_event, request_id, token, speech_epoch
+                    event,
+                    final_event,
+                    request,
+                    request_id,
+                    token,
+                    quality_token,
+                    speech_epoch,
+                    first_sentence_latency_ms,
                 ),
                 name=f"quality-{request_id}",
             )
+            self._quality_token = quality_token
+            self._quality_task = task
             self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(self._quality_finished)
 
     async def _run_quality_pass(
         self,
         event: TranscriptEvent,
         fast: SuggestionEvent,
+        request: GenerationRequest,
         request_id: str,
-        token: CancellationToken,
+        generation_token: CancellationToken,
+        quality_token: CancellationToken,
         speech_epoch: int,
+        fast_first_sentence_latency_ms: float | None,
     ) -> None:
-        await asyncio.sleep(0)
-        if speech_epoch != self._speech_epoch or not self._is_current(request_id, token):
-            return
-        context = await self._prepare_context(event.text)
-        if speech_epoch != self._speech_epoch or not self._is_current(request_id, token):
-            return
-        request = GenerationRequest(
-            request_id=request_id,
-            current_utterance=event,
-            recent_turns=context.memory.recent_turns,
-            meeting_recalls=context.memory.recalls,
-            sources=context.sources,
-            language=cast(LanguageMode, self._language),
-            limits=self._context_limits,
-        )
-        quality: SuggestionEvent | None = None
-        async for delta in self._quality_generator.stream(request, token):
-            if delta.type == "final":
-                quality = self._suggestion(event, delta, context.memory)
-        if quality is None or not self._is_current(request_id, token):
-            return
-        similarity = SequenceMatcher(
-            None, _normalize(fast.text), _normalize(quality.text), autojunk=False
-        ).ratio()
-        if (
-            quality.knowledge_source_ids != fast.knowledge_source_ids
-            or similarity < self._material_change_threshold
-        ):
+        outcome = "skipped_load"
+        persisted = fast
+        try:
+            await asyncio.sleep(0)
+            if not self._quality_is_current(
+                request_id, generation_token, quality_token, speech_epoch
+            ):
+                outcome = "skipped_new_speech"
+                return
+            if self._load_probe is None or self._semantic_comparator is None:
+                return
+            load = await self._load_probe.snapshot()
+            if not self._quality_is_current(
+                request_id, generation_token, quality_token, speech_epoch
+            ):
+                outcome = "skipped_new_speech"
+                return
+            if not self._quality_admission.permits(load, fast_first_sentence_latency_ms):
+                return
+            if not self._quality_is_current(
+                request_id, generation_token, quality_token, speech_epoch
+            ):
+                outcome = "skipped_new_speech"
+                return
+            quality: SuggestionEvent | None = None
+            async for delta in self._quality_generator.stream(request, quality_token):
+                if not self._quality_is_current(
+                    request_id, generation_token, quality_token, speech_epoch
+                ):
+                    outcome = "skipped_new_speech"
+                    return
+                if delta.type == "final":
+                    quality = self._suggestion(
+                        event,
+                        delta,
+                        MeetingRecallSet(
+                            request.recent_turns,
+                            request.meeting_recalls,
+                            request.memory_snapshot,
+                        ),
+                    )
+            if quality is None:
+                outcome = "no_material_change"
+                return
+            source_set_changed = set(quality.knowledge_source_ids) != set(fast.knowledge_source_ids)
+            materially_changed = source_set_changed
+            if not source_set_changed:
+                similarity = await self._semantic_comparator.compare(
+                    _normalize(fast.text), _normalize(quality.text)
+                )
+                materially_changed = similarity < self._material_change_threshold
+            if not self._quality_is_current(
+                request_id, generation_token, quality_token, speech_epoch
+            ):
+                outcome = "skipped_new_speech"
+                return
+            if not materially_changed:
+                outcome = "no_material_change"
+                return
             await self._emit(quality)
+            persisted = quality
+            outcome = "applied"
+        except asyncio.CancelledError:
+            if speech_epoch != self._speech_epoch:
+                outcome = "skipped_new_speech"
+            raise
+        except Exception:
+            outcome = "skipped_load"
+        finally:
+            try:
+                await asyncio.shield(self._persist_suggestion(event, persisted, request))
+            except Exception:
+                pass
+            self._record_quality_outcome(request_id, outcome)
 
     async def _context_for_final(self, event: TranscriptEvent) -> _PreparedContext:
         prefetch = self._prefetch
@@ -518,9 +655,7 @@ class RealtimeCoordinator:
                 ref_id=identifier,
                 session_id=refs_by_id[identifier].session_id,
                 utterance_id=refs_by_id[identifier].utterance_id,
-                capture_end_monotonic_ns=refs_by_id[
-                    identifier
-                ].capture_end_monotonic_ns,
+                capture_end_monotonic_ns=refs_by_id[identifier].capture_end_monotonic_ns,
                 channel=refs_by_id[identifier].channel,
             )
             for identifier in delta.meeting_ref_ids
@@ -554,6 +689,7 @@ class RealtimeCoordinator:
         )
 
     def _invalidate_active(self) -> None:
+        self._cancel_quality()
         if self._active_token is not None:
             self._active_token.cancel()
         if self._active_task is not None and self._active_task is not asyncio.current_task():
@@ -567,6 +703,76 @@ class RealtimeCoordinator:
         self._tasks.discard(task)
         if self._active_task is task:
             self._active_task = None
+
+    def _quality_finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if self._quality_task is task:
+            self._quality_task = None
+            self._quality_token = None
+
+    def _observe_speech(self, event: TranscriptEvent) -> None:
+        marker = (
+            event.session_id,
+            event.utterance_id,
+            event.revision,
+            event.type,
+            event.capture_end_monotonic_ns,
+            event.text,
+        )
+        if self._last_speech_marker.get(event.channel) == marker:
+            return
+        self._last_speech_marker[event.channel] = marker
+        self._speech_epoch += 1
+        self._cancel_quality()
+
+    def _cancel_quality(self) -> None:
+        if self._quality_token is not None:
+            self._quality_token.cancel()
+        if self._quality_task is not None and self._quality_task is not asyncio.current_task():
+            self._quality_task.cancel()
+
+    def _quality_is_current(
+        self,
+        request_id: str,
+        generation_token: CancellationToken,
+        quality_token: CancellationToken,
+        speech_epoch: int,
+    ) -> bool:
+        return (
+            speech_epoch == self._speech_epoch
+            and not quality_token.cancelled
+            and self._is_current(request_id, generation_token)
+        )
+
+    async def _persist_suggestion(
+        self,
+        event: TranscriptEvent,
+        suggestion: SuggestionEvent,
+        request: GenerationRequest,
+    ) -> None:
+        if self._meeting_store is None or event.type != "transcript_final":
+            return
+        cited = tuple(
+            source
+            for identifier in suggestion.knowledge_source_ids
+            for source in request.sources
+            if source.source_id == identifier
+        )
+        await self._meeting_store.append_suggestion(suggestion, source_refs=cited)
+        self._meeting_memory.rebase_generation(self._meeting_store.ledger_generation)
+
+    def _record_quality_outcome(self, request_id: str, outcome: str) -> None:
+        metrics = self._metrics
+        if metrics is None:
+            return
+        metrics.record_nowait(
+            MetricRecord(
+                request_id=request_id,
+                stage="quality_pass",
+                monotonic_ns=self._clock.monotonic_ns(),
+                status=outcome,
+            )
+        )
 
     def _is_current(self, request_id: str, token: CancellationToken) -> bool:
         return (
@@ -604,4 +810,20 @@ def _prefetch_matches(partial: TranscriptEvent, final: TranscriptEvent) -> bool:
     return set(_SPECIAL.findall(left)) == set(_SPECIAL.findall(right))
 
 
-__all__ = ["CoordinatorStatus", "RealtimeCoordinator"]
+def _fast_latency_ms(event: TranscriptEvent, suggestion: SuggestionEvent) -> float | None:
+    capture_end = event.capture_end_monotonic_ns
+    emitted = suggestion.service_emitted_monotonic_ns
+    if capture_end <= 0 or emitted < capture_end:
+        return None
+    return (emitted - capture_end) / 1_000_000
+
+
+__all__ = [
+    "AnswerSemanticComparator",
+    "CoordinatorStatus",
+    "EmbeddingAnswerSemanticComparator",
+    "LoadProbe",
+    "LoadSnapshot",
+    "QualityAdmission",
+    "RealtimeCoordinator",
+]

@@ -74,6 +74,13 @@ class SpeechPipeline:
         self._require_open()
         await self._provider.warmup()
 
+    @property
+    def current_queue_depth(self) -> int | None:
+        value = getattr(self._provider, "current_queue_depth", None)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
     def attach_status_sink(self, sink: StatusSink) -> None:
         self._require_open()
         if self._status_sink is not None:
@@ -93,9 +100,7 @@ class SpeechPipeline:
                     force_no_trigger=bool(header.flags & AudioFrameFlag.NO_TRIGGER),
                 )
             )
-            started = self._segment_start.setdefault(
-                header.channel, header.capture_monotonic_ns
-            )
+            started = self._segment_start.setdefault(header.channel, header.capture_monotonic_ns)
             if header.capture_monotonic_ns - started >= self._maximum_segment_ns:
                 processed.extend(await self.flush(header.channel))
                 self._segment_start.pop(header.channel, None)
@@ -139,9 +144,7 @@ class SpeechPipeline:
         result: list[ProcessedTranscript] = []
         for event in events:
             if len(event.text.encode("utf-8")) > self._maximum_transcript_bytes:
-                await self._emit_status(
-                    "transcript_too_long", event.channel, event.end_sequence
-                )
+                await self._emit_status("transcript_too_long", event.channel, event.end_sequence)
                 await self._provider.reset(str(event.session_id), "transcript_too_long")
                 self._revision_policy.clear_session(event.session_id)
                 self._segment_start.pop(event.channel, None)
@@ -160,14 +163,11 @@ class SpeechPipeline:
                 force_no_trigger
                 or event.end_sequence
                 <= self._no_trigger_until.get((event.channel, event.session_id), -1)
-                or event.end_sequence
-                <= self._no_trigger_until.get((event.channel, None), -1)
+                or event.end_sequence <= self._no_trigger_until.get((event.channel, None), -1)
             )
             processed = ProcessedTranscript(
                 event=event,
-                should_generate=self._trigger_filter.should_generate(
-                    event, no_trigger=no_trigger
-                ),
+                should_generate=self._trigger_filter.should_generate(event, no_trigger=no_trigger),
                 context_eligible=context_eligible,
                 echo=echo,
             )
@@ -189,9 +189,7 @@ class SpeechPipeline:
             rms = math.sqrt(energy) / 32768.0
         else:
             rms = 0.0
-        self._envelopes[header.channel].append(
-            (header.sequence, header.capture_monotonic_ns, rms)
-        )
+        self._envelopes[header.channel].append((header.sequence, header.capture_monotonic_ns, rms))
 
     def _event_envelope(self, event: TranscriptEvent) -> tuple[float, ...]:
         return tuple(

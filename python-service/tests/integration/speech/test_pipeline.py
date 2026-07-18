@@ -65,6 +65,15 @@ class ScriptedProvider:
         self.closed = True
 
 
+def test_pipeline_exposes_real_provider_queue_depth_or_unknown() -> None:
+    provider = ScriptedProvider(())
+    pipeline = SpeechPipeline(provider)
+    assert pipeline.current_queue_depth is None
+
+    provider.current_queue_depth = 3
+    assert pipeline.current_queue_depth == 3
+
+
 @pytest.mark.asyncio
 async def test_remote_final_triggers_once_and_microphone_only_supplies_context() -> None:
     provider = ScriptedProvider(
@@ -90,9 +99,7 @@ async def test_duplicate_replay_and_no_trigger_frame_do_not_generate() -> None:
     provider = ScriptedProvider(((final,), (final,)))
     pipeline = SpeechPipeline(provider)
     replay_flags = int(AudioFrameFlag.REPLAY | AudioFrameFlag.NO_TRIGGER)
-    first = await pipeline.push_audio(
-        frame(AudioChannel.REMOTE, 1, flags=replay_flags), PCM
-    )
+    first = await pipeline.push_audio(frame(AudioChannel.REMOTE, 1, flags=replay_flags), PCM)
     second = await pipeline.push_audio(frame(AudioChannel.REMOTE, 2), PCM)
     assert len(first) == 1 and not first[0].should_generate
     assert second == ()

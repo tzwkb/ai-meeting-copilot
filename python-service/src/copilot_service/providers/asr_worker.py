@@ -81,6 +81,11 @@ class AsrWorker:
         with self._condition:
             return self._max_queue_depth
 
+    @property
+    def current_queue_depth(self) -> int:
+        with self._condition:
+            return len(self._commands)
+
     async def warmup(self) -> None:
         await self._submit(self._new_command("warmup"))
 
@@ -120,9 +125,7 @@ class AsrWorker:
         return cast(Sequence[TranscriptEvent], await command.future)
 
     async def flush(self, channel: AudioChannel) -> Sequence[TranscriptEvent]:
-        result = await self._submit(
-            self._new_command("flush", channel=channel)
-        )
+        result = await self._submit(self._new_command("flush", channel=channel))
         return cast(Sequence[TranscriptEvent], result)
 
     async def reset(self, session_id: str, reason: str) -> None:
