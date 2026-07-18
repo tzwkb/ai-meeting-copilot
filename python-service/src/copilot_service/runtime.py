@@ -255,7 +255,17 @@ class RuntimeManager:
             meeting_id=recovered.meeting_id,
             language=recovered.answer_language,
         )
-        self._issued_meeting_ids.add(recovered.meeting_id)
+        self._issued_meeting_ids.update(recovered.known_segment_ids)
+        self._issued_meeting_ids.update(
+            identifier
+            for identifier in (
+                recovered.series_id,
+                recovered.previous_segment_id,
+                recovered.meeting_id,
+                recovered.next_segment_id,
+            )
+            if identifier is not None
+        )
         memory = self._make_memory(components, store)
         coordinator = self._make_coordinator(
             configuration,

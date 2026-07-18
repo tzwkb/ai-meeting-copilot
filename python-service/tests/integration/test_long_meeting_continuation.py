@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
 import copilot_service.runtime as runtime_module
+from copilot_service.config import RecoveryCatalog
+from copilot_service.domain.meeting_memory import MeetingMemorySnapshotV1
 from copilot_service.ipc.credential_pipe import CredentialVault
 from copilot_service.metrics.logger import MetricsLogger
 from copilot_service.orchestration.coordinator import RealtimeCoordinator
 from copilot_service.orchestration.meeting_memory import MeetingMemory
 from copilot_service.runtime import RuntimeManager
-from copilot_service.storage.meeting_store import MeetingStore, StorageCheckpointError
-from tests.factories import me_final
+from copilot_service.storage.meeting_store import (
+    MeetingRecoveryError,
+    MeetingStore,
+    StorageCheckpointError,
+)
+from copilot_service.speech.echo import EchoClassification
+from copilot_service.speech.pipeline import ProcessedTranscript
+from tests.factories import me_final, remote_final, source_ref, suggestion_final
 from tests.integration.test_runtime_composition import (
     FakeComponentFactory,
     FakeEmbedding,
@@ -30,9 +39,16 @@ from tests.unit.storage.helpers import fixed_clock
 FIRST_ID = "meeting-series-0001"
 SECOND_ID = "meeting-series-0002"
 THIRD_ID = "meeting-series-0003"
+FOURTH_ID = "meeting-series-0004"
 
 
-def make_store(root: Path, meeting_id: str) -> MeetingStore:
+def make_store(
+    root: Path,
+    meeting_id: str,
+    *,
+    maximum_events: int = 10_000,
+    maximum_transcript_bytes: int = 16 * 1024 * 1024,
+) -> MeetingStore:
     return MeetingStore(
         output_root=root,
         clock=fixed_clock(),
@@ -41,6 +57,8 @@ def make_store(root: Path, meeting_id: str) -> MeetingStore:
         knowledge_index_version="knowledge-v1",
         asr_model="asr-v1",
         llm_model="llm-v1",
+        maximum_events=maximum_events,
+        maximum_transcript_bytes=maximum_transcript_bytes,
     )
 
 
@@ -52,6 +70,43 @@ def second_final():
         capture_start_monotonic_ns=1_100_000_000,
         capture_end_monotonic_ns=2_000_000_000,
     )
+
+
+def make_coordinator(store: MeetingStore, memory: MeetingMemory) -> RealtimeCoordinator:
+    return RealtimeCoordinator(
+        embedding_provider=FakeEmbeddingProvider(),
+        retriever=FakeRetriever(),
+        meeting_memory=memory,
+        generator=FakeGenerator(),
+        meeting_store=store,
+        event_sink=RecordingSink(),
+        context_limits=runtime_module.ProviderContextLimits(8192),
+        clock=fixed_clock(),
+    )
+
+
+async def start_blocked_rollover(
+    store: MeetingStore,
+    *,
+    next_id: str = SECOND_ID,
+) -> tuple[asyncio.Task[Path], asyncio.Event]:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def writer(path: Path, data: str) -> None:
+        entered.set()
+        await release.wait()
+        path.write_text(data, encoding="utf-8")
+
+    store.atomic_writer = writer
+    task = asyncio.create_task(
+        store.continue_segment(
+            meeting_id=next_id,
+            reason="meeting_memory_limit",
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    return task, release
 
 
 @pytest.mark.asyncio
@@ -102,6 +157,222 @@ async def test_boundary_final_is_persisted_only_after_linked_segment_rollover(
         [path for path in tmp_path.rglob("*.md") if not path.name.endswith(".inprogress.md")]
     ) == 1
 
+    await coordinator.aclose()
+    await memory.aclose()
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_late_transcript_waits_for_rollover_and_is_persisted_in_new_segment(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+    first = me_final(text="first")
+    late = second_final()
+    await store.append_transcript(first)
+    assert await store.checkpoint(force=True) is True
+    rollover, release = await start_blocked_rollover(store)
+
+    late_append = asyncio.create_task(store.append_transcript(late))
+    await asyncio.sleep(0)
+    release.set()
+    assert await asyncio.wait_for(late_append, timeout=1) is True
+    await asyncio.wait_for(rollover, timeout=1)
+    assert await store.checkpoint(force=True) is True
+
+    old = await store.restore(FIRST_ID)
+    current = await store.restore(SECOND_ID)
+    assert [entry.text for entry in old.ledger.entries] == [first.text]
+    assert [entry.text for entry in current.ledger.entries] == [late.text]
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_late_suggestion_is_not_acknowledged_then_lost_during_rollover(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+    await store.append_transcript(remote_final())
+    assert await store.checkpoint(force=True) is True
+    rollover, release = await start_blocked_rollover(store)
+
+    late_append = asyncio.create_task(
+        store.append_suggestion(suggestion_final(), source_refs=(source_ref(),))
+    )
+    await asyncio.sleep(0)
+    release.set()
+    accepted = await asyncio.wait_for(late_append, timeout=1)
+    await asyncio.wait_for(rollover, timeout=1)
+
+    assert accepted is False
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_late_memory_snapshot_is_not_acknowledged_then_lost_during_rollover(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+    await store.append_transcript(remote_final())
+    assert await store.checkpoint(force=True) is True
+    snapshot = MeetingMemorySnapshotV1(ledger_generation=store.ledger_generation)
+    rollover, release = await start_blocked_rollover(store)
+
+    late_update = asyncio.create_task(
+        store.update_memory_snapshot(snapshot, store.ledger_generation)
+    )
+    await asyncio.sleep(0)
+    release.set()
+    accepted = await asyncio.wait_for(late_update, timeout=1)
+    await asyncio.wait_for(rollover, timeout=1)
+
+    assert accepted is False
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_external_checkpoint_waits_for_rollover_and_never_recreates_old_path(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+    await store.append_transcript(remote_final())
+    assert await store.checkpoint(force=True) is True
+    old_path = store.inprogress_path
+    assert old_path is not None
+    calls: list[Path] = []
+    entered = (asyncio.Event(), asyncio.Event())
+    release = (asyncio.Event(), asyncio.Event())
+
+    async def writer(path: Path, data: str) -> None:
+        index = len(calls)
+        calls.append(path)
+        if index < 2:
+            entered[index].set()
+            await release[index].wait()
+        path.write_text(data, encoding="utf-8")
+
+    store.atomic_writer = writer
+    rollover = asyncio.create_task(
+        store.continue_segment(
+            meeting_id=SECOND_ID,
+            reason="meeting_memory_limit",
+        )
+    )
+    await asyncio.wait_for(entered[0].wait(), timeout=1)
+    checkpoint = asyncio.create_task(store.checkpoint(force=True))
+    await asyncio.sleep(0)
+    release[0].set()
+    await asyncio.wait_for(entered[1].wait(), timeout=1)
+    release[1].set()
+    await asyncio.wait_for(asyncio.gather(rollover, checkpoint), timeout=1)
+
+    assert calls[1:]
+    assert all(path != old_path for path in calls[1:])
+    assert calls[-1] == store.inprogress_path
+    assert not old_path.exists()
+    assert len(tuple(tmp_path.rglob("*.inprogress.md"))) == 1
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_rollovers_cannot_reuse_the_same_segment_id(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+    await store.append_transcript(remote_final())
+    assert await store.checkpoint(force=True) is True
+    rollover, release = await start_blocked_rollover(store)
+
+    duplicate = asyncio.create_task(
+        store.continue_segment(
+            meeting_id=SECOND_ID,
+            reason="meeting_memory_limit",
+        )
+    )
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(rollover, timeout=1)
+    with pytest.raises(ValueError, match="meeting_id must be unique"):
+        await asyncio.wait_for(duplicate, timeout=1)
+
+    assert store.meeting_id == SECOND_ID
+    assert store.segment_number == 2
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_oversized_final_rolls_once_and_store_and_memory_stay_aligned(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID, maximum_transcript_bytes=3)
+    await store.start("Long Review")
+    ids = iter((SECOND_ID, THIRD_ID))
+
+    async def continue_segment(reason: str) -> None:
+        await store.continue_segment(meeting_id=next(ids), reason=reason)
+
+    memory = MeetingMemory(
+        FakeEmbeddingProvider(),
+        maximum_transcript_bytes=3,
+        continuation_handler=continue_segment,
+    )
+    coordinator = make_coordinator(store, memory)
+    first = me_final(text="a")
+    oversized = second_final().model_copy(update={"text": "1234"})
+
+    await coordinator.on_transcript(first)
+    await coordinator.on_transcript(oversized)
+    assert await store.checkpoint(force=True) is True
+
+    assert store.meeting_id == SECOND_ID
+    assert store.segment_number == memory.segment_number == 2
+    assert memory.event_count == 1
+    assert memory.transcript_bytes == 4
+    current = await store.restore(SECOND_ID)
+    assert [entry.text for entry in current.ledger.entries] == ["1234"]
+    await coordinator.aclose()
+    await memory.aclose()
+    await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_context_ineligible_final_still_rolls_persisted_store_boundary(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID, maximum_events=1)
+    await store.start("Long Review")
+
+    async def continue_segment(reason: str) -> None:
+        await store.continue_segment(meeting_id=SECOND_ID, reason=reason)
+
+    memory = MeetingMemory(
+        FakeEmbeddingProvider(), continuation_handler=continue_segment
+    )
+    coordinator = make_coordinator(store, memory)
+    first = me_final(text="ineligible one")
+    boundary = second_final()
+
+    for event in (first, boundary):
+        await coordinator.on_transcript(
+            ProcessedTranscript(
+                event=event,
+                should_generate=False,
+                context_eligible=False,
+                echo=EchoClassification.DUPLICATE,
+            )
+        )
+    assert await store.checkpoint(force=True) is True
+
+    old = await store.restore(FIRST_ID)
+    current = await store.restore(SECOND_ID)
+    assert [entry.text for entry in old.ledger.entries] == [first.text]
+    assert [entry.text for entry in current.ledger.entries] == [boundary.text]
+    assert memory.event_count == 0
     await coordinator.aclose()
     await memory.aclose()
     await store.stop(final_checkpoint=False)
@@ -188,7 +459,104 @@ async def test_recovered_current_segment_preserves_series_and_can_continue_again
     assert third.series_id == FIRST_ID
     assert third.segment_number == 3
     assert third.previous_segment_id == SECOND_ID
+    assert third.known_segment_ids == (FIRST_ID, SECOND_ID, THIRD_ID)
     await resumed.stop(final_checkpoint=False)
+
+
+async def create_three_segment_chain(root: Path):
+    store = make_store(root, FIRST_ID)
+    await store.start("Long Review")
+    await store.append_transcript(me_final(text="segment one"))
+    assert await store.checkpoint(force=True) is True
+    await store.continue_segment(
+        meeting_id=SECOND_ID,
+        reason="meeting_memory_limit",
+    )
+    await store.append_transcript(second_final())
+    assert await store.checkpoint(force=True) is True
+    await store.continue_segment(
+        meeting_id=THIRD_ID,
+        reason="meeting_memory_limit",
+    )
+    third = me_final(
+        utterance_id="me:521:620",
+        text="segment three",
+        end_sequence=620,
+        capture_start_monotonic_ns=2_100_000_000,
+        capture_end_monotonic_ns=3_000_000_000,
+    )
+    await store.append_transcript(third)
+    assert await store.checkpoint(force=True) is True
+    recovered = await store.restore(THIRD_ID)
+    await store.stop(final_checkpoint=False)
+    return recovered
+
+
+@pytest.mark.asyncio
+async def test_recovery_rejects_duplicate_current_segment_documents(
+    tmp_path: Path,
+) -> None:
+    recovered = await create_three_segment_chain(tmp_path)
+    duplicate = recovered.path.with_name("duplicate-current.inprogress.md")
+    duplicate.write_text(recovered.path.read_text(encoding="utf-8"), encoding="utf-8")
+    store = make_store(tmp_path, THIRD_ID)
+
+    with pytest.raises(
+        MeetingRecoveryError,
+        match="meeting_continuation_chain_invalid",
+    ):
+        await store.restore(THIRD_ID)
+
+
+@pytest.mark.asyncio
+async def test_production_recovery_catalog_preserves_the_full_segment_chain(
+    tmp_path: Path,
+) -> None:
+    await create_three_segment_chain(tmp_path)
+
+    recovered = RecoveryCatalog(tmp_path).restore(THIRD_ID)
+
+    assert recovered.known_segment_ids == (FIRST_ID, SECOND_ID, THIRD_ID)
+
+
+@pytest.mark.asyncio
+async def test_runtime_recovery_reserves_every_historical_segment_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configuration = runtime_configuration(tmp_path)
+    await create_three_segment_chain(configuration.meeting_output_root)
+    recovered = RecoveryCatalog(configuration.meeting_output_root).restore(THIRD_ID)
+    handlers: list[object] = []
+
+    class TrackingMeetingMemory(MeetingMemory):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            handlers.append(kwargs.get("continuation_handler"))
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(runtime_module, "MeetingMemory", TrackingMeetingMemory)
+    metrics = MetricsLogger(tmp_path / "metrics-chain.jsonl")
+    manager = RuntimeManager(
+        configuration.profile,
+        CredentialVault(),
+        metrics,
+        component_factory=FakeComponentFactory(
+            ScriptedSpeech(), FakeEmbedding(), FakeIndexer()
+        ),
+        meeting_id_factory=iter((FIRST_ID, FOURTH_ID)).__next__,
+    )
+    await manager.on_configuration(configuration)
+    await manager.on_restore(recovered)
+    handler = handlers[0]
+    assert callable(handler)
+
+    await handler("meeting_memory_limit")
+
+    session = manager._session
+    assert session is not None
+    assert session.store.meeting_id == FOURTH_ID
+    await manager.aclose()
+    metrics.close()
 
 
 @pytest.mark.asyncio

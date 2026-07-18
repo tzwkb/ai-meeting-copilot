@@ -11,7 +11,10 @@ from copilot_service.generation.models import (
     ProviderContextLimits,
 )
 from copilot_service.orchestration.coordinator import CoordinatorStatus, RealtimeCoordinator
-from copilot_service.orchestration.meeting_memory import MeetingRecallSet
+from copilot_service.orchestration.meeting_memory import (
+    MeetingAppendReservation,
+    MeetingRecallSet,
+)
 from copilot_service.providers.protocols import EmbeddedQuery
 from tests.fakes.clock import FakeClock
 from tests.unit.orchestration.fakes import FakeEmbeddingProvider
@@ -31,10 +34,27 @@ class InMemoryMeetingMemory:
         self.events: list[TranscriptEvent] = []
         self.generation = 0
 
-    async def prepare_append(self, event: TranscriptEvent) -> None:
-        del event
+    async def prepare_append(
+        self,
+        event: TranscriptEvent,
+        *,
+        force_continuation: bool = False,
+    ) -> MeetingAppendReservation:
+        del force_continuation
+        return MeetingAppendReservation(
+            event.session_id,
+            event.utterance_id,
+            event.revision,
+            1,
+        )
 
-    async def append_final(self, event: TranscriptEvent) -> None:
+    async def append_final(
+        self,
+        event: TranscriptEvent,
+        *,
+        reservation: MeetingAppendReservation | None = None,
+    ) -> None:
+        del reservation
         self.events.append(event)
         self.generation += 1
 

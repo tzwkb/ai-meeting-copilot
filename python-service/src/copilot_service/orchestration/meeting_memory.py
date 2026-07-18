@@ -34,6 +34,7 @@ _QUERY_TERM = re.compile(r"[A-Za-z0-9_]{2,}|[\u3400-\u9fff]{2,}")
 class RecoveredMeetingLike(Protocol):
     ledger: TranscriptLedgerStateV1
     memory_snapshot: MeetingMemorySnapshotV1 | None
+    segment_number: int
 
 
 class MeetingSegmentLimitReached(RuntimeError):
@@ -45,6 +46,14 @@ class MeetingRecallSet:
     recent_turns: tuple[RecentTurn, ...]
     recalls: tuple[MeetingRecall, ...]
     memory_snapshot: MeetingMemorySnapshotV1 | None
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingAppendReservation:
+    session_id: UUID
+    utterance_id: str
+    revision: int
+    segment_number: int
 
 
 ContinuationHandler = Callable[[str], Awaitable[None]]
@@ -74,7 +83,7 @@ class MeetingMemory:
         self._maximum_transcript_bytes = maximum_transcript_bytes
         self._connection = _memory_connection()
         self._events: list[TranscriptEvent] = []
-        self._identities: set[tuple[object, str, int]] = set()
+        self._identities: set[tuple[UUID, str, int]] = set()
         self._rows: dict[int, TranscriptEvent] = {}
         self._vectors: dict[int, NDArray[np.float32]] = {}
         self._next_row_id = 1
@@ -111,14 +120,54 @@ class MeetingMemory:
     def transcript_bytes(self) -> int:
         return self._transcript_bytes
 
-    async def append_final(self, event: TranscriptEvent) -> None:
+    async def append_final(
+        self,
+        event: TranscriptEvent,
+        *,
+        reservation: MeetingAppendReservation | None = None,
+    ) -> None:
         self._require_open()
         if event.type != "transcript_final":
             raise ValueError("meeting memory accepts final transcripts only")
         identity = (event.session_id, event.utterance_id, event.revision)
         if identity in self._identities:
             return
-        await self.prepare_append(event)
+        selected = reservation or await self.prepare_append(event)
+        if (
+            (selected.session_id, selected.utterance_id, selected.revision) != identity
+            or selected.segment_number != self._segment_number
+        ):
+            raise ValueError("meeting memory reservation is stale or mismatched")
+        self._insert_final(event)
+
+    async def prepare_append(
+        self,
+        event: TranscriptEvent,
+        *,
+        force_continuation: bool = False,
+    ) -> MeetingAppendReservation:
+        self._require_open()
+        if event.type != "transcript_final":
+            raise ValueError("meeting memory accepts final transcripts only")
+        identity = (event.session_id, event.utterance_id, event.revision)
+        if identity not in self._identities:
+            encoded_size = len(event.text.encode("utf-8"))
+            exceeds_bound = (
+                len(self._events) + 1 > self._maximum_events
+                or self._transcript_bytes + encoded_size
+                > self._maximum_transcript_bytes
+            )
+            if force_continuation or (self._events and exceeds_bound):
+                await self._continue_segment("meeting_memory_limit")
+        return MeetingAppendReservation(
+            session_id=event.session_id,
+            utterance_id=event.utterance_id,
+            revision=event.revision,
+            segment_number=self._segment_number,
+        )
+
+    def _insert_final(self, event: TranscriptEvent) -> None:
+        identity = (event.session_id, event.utterance_id, event.revision)
         encoded_size = len(event.text.encode("utf-8"))
         if self._compaction_token is not None:
             self._compaction_token.cancel()
@@ -141,20 +190,6 @@ class MeetingMemory:
             )
         except asyncio.QueueFull:
             pass
-
-    async def prepare_append(self, event: TranscriptEvent) -> None:
-        self._require_open()
-        if event.type != "transcript_final":
-            raise ValueError("meeting memory accepts final transcripts only")
-        identity = (event.session_id, event.utterance_id, event.revision)
-        if identity in self._identities:
-            return
-        encoded_size = len(event.text.encode("utf-8"))
-        if (
-            len(self._events) + 1 > self._maximum_events
-            or self._transcript_bytes + encoded_size > self._maximum_transcript_bytes
-        ):
-            await self._continue_segment("meeting_memory_limit")
 
     async def recall(
         self, query: EmbeddedQuery, token_budget: int
@@ -253,7 +288,7 @@ class MeetingMemory:
             raise TypeError("meeting recovery requires typed transcript state")
         await self.clear()
         for entry in recovered.ledger.entries:
-            await self.append_final(
+            self._insert_final(
                 TranscriptEvent(
                     protocol_version=1,
                     type="transcript_final",
@@ -269,11 +304,13 @@ class MeetingMemory:
                     capture_end_monotonic_ns=entry.capture_end_monotonic_ns,
                     text=entry.text,
                     language=entry.language,
-                    confidence=entry.confidence if entry.confidence is not None else 1.0,
+                    confidence=(
+                        entry.confidence if entry.confidence is not None else 1.0
+                    ),
                 )
             )
         self._ledger_generation = recovered.ledger.ledger_generation
-        self._segment_number = int(getattr(recovered, "segment_number", 1))
+        self._segment_number = recovered.segment_number
         if recovered.memory_snapshot is not None:
             validate_memory_snapshot(recovered.memory_snapshot, recovered.ledger)
             self._snapshot = recovered.memory_snapshot
@@ -414,6 +451,7 @@ def _memory_connection() -> sqlite3.Connection:
 
 __all__ = [
     "MeetingMemory",
+    "MeetingAppendReservation",
     "MeetingRecallSet",
     "MeetingSegmentLimitReached",
     "RecoveredMeetingLike",

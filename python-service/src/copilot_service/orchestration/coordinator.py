@@ -28,7 +28,10 @@ from copilot_service.generation.models import (
     LanguageMode,
     ProviderContextLimits,
 )
-from copilot_service.orchestration.meeting_memory import MeetingRecallSet
+from copilot_service.orchestration.meeting_memory import (
+    MeetingAppendReservation,
+    MeetingRecallSet,
+)
 from copilot_service.providers.protocols import EmbeddedQuery, EmbeddingProvider
 from copilot_service.speech.pipeline import ProcessedTranscript
 from copilot_service.vector.models import SourceRef
@@ -56,6 +59,8 @@ class MeetingStore(Protocol):
     @property
     def ledger(self) -> TranscriptLedgerStateV1: ...
 
+    async def requires_continuation(self, event: TranscriptEvent) -> bool: ...
+
     async def append_transcript(self, event: TranscriptEvent) -> bool: ...
 
     async def append_suggestion(
@@ -70,9 +75,19 @@ class MeetingStore(Protocol):
 
 
 class MeetingMemoryProvider(Protocol):
-    async def prepare_append(self, event: TranscriptEvent) -> None: ...
+    async def prepare_append(
+        self,
+        event: TranscriptEvent,
+        *,
+        force_continuation: bool = False,
+    ) -> MeetingAppendReservation: ...
 
-    async def append_final(self, event: TranscriptEvent) -> None: ...
+    async def append_final(
+        self,
+        event: TranscriptEvent,
+        *,
+        reservation: MeetingAppendReservation | None = None,
+    ) -> None: ...
 
     def rebase_generation(self, ledger_generation: int) -> None: ...
 
@@ -186,15 +201,26 @@ class RealtimeCoordinator:
             return
 
         context_eligible = processed is None or processed.context_eligible
-        if context_eligible:
-            await self._meeting_memory.prepare_append(event)
+        store_requires_continuation = (
+            self._meeting_store is not None
+            and await self._meeting_store.requires_continuation(event)
+        )
+        reservation: MeetingAppendReservation | None = None
+        if context_eligible or store_requires_continuation:
+            reservation = await self._meeting_memory.prepare_append(
+                event,
+                force_continuation=store_requires_continuation,
+            )
         persisted = True
         if self._meeting_store is not None:
             persisted = await self._meeting_store.append_transcript(event)
         if not persisted:
             return
         if context_eligible:
-            await self._meeting_memory.append_final(event)
+            await self._meeting_memory.append_final(
+                event,
+                reservation=reservation,
+            )
         if self._meeting_store is not None:
             self._meeting_memory.rebase_generation(
                 self._meeting_store.ledger_generation

@@ -33,6 +33,7 @@ from copilot_service.storage.meeting_markdown import (
     RecoveredMeeting,
     meeting_id_from_markdown,
     parse_meeting_markdown,
+    resolve_continuation_chain,
 )
 
 
@@ -652,13 +653,32 @@ class RecoveryCatalog:
         entry = self._resolve(meeting_id)
         try:
             markdown = entry.path.read_text(encoding="utf-8")
-            return parse_meeting_markdown(
+            recovered = parse_meeting_markdown(
                 entry.path,
                 markdown,
                 expected_meeting_id=entry.meeting.meeting_id,
             )
+            return resolve_continuation_chain(
+                recovered,
+                self._continuation_documents(),
+            )
         except (OSError, UnicodeError, MarkdownStateError) as error:
             raise RuntimeConfigurationError("recovery_state_unavailable") from error
+
+    def _continuation_documents(self) -> tuple[tuple[Path, str], ...]:
+        meetings_root = (self._root / "meetings").resolve()
+        documents: list[tuple[Path, str]] = []
+        for candidate in sorted(meetings_root.rglob("*.md")):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            try:
+                resolved = candidate.resolve(strict=True)
+                resolved.relative_to(meetings_root)
+                markdown = resolved.read_text(encoding="utf-8")
+            except (OSError, UnicodeError, ValueError):
+                continue
+            documents.append((resolved, markdown))
+        return tuple(documents)
 
     def archive(self, meeting_id: str) -> Path:
         entry = self._resolve(meeting_id)

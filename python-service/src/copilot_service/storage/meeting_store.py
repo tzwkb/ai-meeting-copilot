@@ -39,6 +39,7 @@ from copilot_service.storage.meeting_markdown import (
     meeting_id_from_markdown,
     parse_meeting_markdown,
     render_meeting_markdown,
+    resolve_continuation_chain,
 )
 from copilot_service.vector.models import SourceRef
 
@@ -78,6 +79,8 @@ class _SegmentState:
     suggestions: tuple[PersistedSuggestionV1, ...]
     sources: tuple[PersistedSourceRefV1, ...]
     memory_snapshot: MeetingMemorySnapshotV1
+    transcript_bytes: int
+    known_segment_ids: tuple[str, ...]
 
 
 async def _default_atomic_writer(path: Path, data: str) -> None:
@@ -155,9 +158,15 @@ class MeetingStore:
         llm_model: str,
         atomic_writer: AtomicWriter | None = None,
         finalize_timeout_seconds: float = 1.0,
+        maximum_events: int = 10_000,
+        maximum_transcript_bytes: int = 16 * 1024 * 1024,
     ) -> None:
-        if finalize_timeout_seconds <= 0:
-            raise ValueError("finalize timeout must be positive")
+        if (
+            finalize_timeout_seconds <= 0
+            or maximum_events <= 0
+            or maximum_transcript_bytes <= 0
+        ):
+            raise ValueError("meeting store bounds and timeout must be positive")
         self._output_root = Path(output_root).resolve()
         self._clock = clock
         self._meeting_id = _validate_meeting_id(meeting_id)
@@ -166,14 +175,17 @@ class MeetingStore:
         self._previous_segment_id: str | None = None
         self._next_segment_id: str | None = None
         self._continuation_reason: ContinuationReason | None = None
+        self._known_segment_ids = {self._meeting_id}
         self._answer_language = answer_language
         self._knowledge_index_version = knowledge_index_version
         self._asr_model = asr_model
         self._llm_model = llm_model
         self._finalize_timeout_seconds = finalize_timeout_seconds
+        self._maximum_events = maximum_events
+        self._maximum_transcript_bytes = maximum_transcript_bytes
         self.atomic_writer: AtomicWriter = atomic_writer or _default_atomic_writer
         self._state_lock = asyncio.Lock()
-        self._continuation_lock = asyncio.Lock()
+        self._operation_lock = asyncio.Lock()
         self._started = False
         self._finalized = False
         self._title = ""
@@ -185,6 +197,7 @@ class MeetingStore:
         self._suggestions: tuple[PersistedSuggestionV1, ...] = ()
         self._sources: tuple[PersistedSourceRefV1, ...] = ()
         self._memory_snapshot = MeetingMemorySnapshotV1(ledger_generation=0)
+        self._transcript_bytes = 0
         self._autosave = AutosaveScheduler(clock=clock, save=self._write_checkpoint)
 
     @property
@@ -244,20 +257,36 @@ class MeetingStore:
     async def continue_segment(self, *, meeting_id: str, reason: str) -> Path:
         self._ensure_started()
         next_id = _validate_meeting_id(meeting_id)
-        if next_id == self._meeting_id:
-            raise ValueError("continued meeting_id must be unique")
         if reason not in _CONTINUATION_REASONS:
             raise ValueError("unsupported continuation reason")
-        async with self._continuation_lock:
+        async with self._operation_lock:
+            if next_id in self._known_segment_ids:
+                raise ValueError("continued meeting_id must be unique")
             return await self._continue_segment_locked(
                 next_id,
                 cast(ContinuationReason, reason),
             )
 
+    async def requires_continuation(self, event: TranscriptEvent) -> bool:
+        self._ensure_started()
+        if event.type != "transcript_final":
+            raise ValueError("only final transcript events may be persisted")
+        async with self._operation_lock:
+            return self._requires_continuation_locked(event)
+
     async def append_transcript(self, event: TranscriptEvent) -> bool:
         self._ensure_started()
         if event.type != "transcript_final":
             raise ValueError("only final transcript events may be persisted")
+        async with self._operation_lock:
+            return await self._append_transcript_locked(event)
+
+    async def _append_transcript_locked(self, event: TranscriptEvent) -> bool:
+        self._ensure_started()
+        if event.type != "transcript_final":
+            raise ValueError("only final transcript events may be persisted")
+        if self._requires_continuation_locked(event):
+            raise StorageCheckpointError("meeting_segment_limit")
         identity = (event.session_id, event.utterance_id, event.revision)
         async with self._state_lock:
             for existing in self._ledger.entries:
@@ -296,10 +325,26 @@ class MeetingStore:
             )
             self._ledger = ledger
             self._memory_snapshot = self._rebased_memory(ledger)
+            self._transcript_bytes += len(text.encode("utf-8"))
         self._autosave.mark_dirty()
         return True
 
     async def append_suggestion(
+        self,
+        event: SuggestionEvent,
+        *,
+        source_refs: Sequence[SourceRef] = (),
+    ) -> bool:
+        origin_meeting_id = self._meeting_id
+        async with self._operation_lock:
+            if origin_meeting_id != self._meeting_id:
+                return False
+            return await self._append_suggestion_locked(
+                event,
+                source_refs=source_refs,
+            )
+
+    async def _append_suggestion_locked(
         self,
         event: SuggestionEvent,
         *,
@@ -382,6 +427,20 @@ class MeetingStore:
         snapshot: MeetingMemorySnapshotV1,
         ledger_generation: int,
     ) -> bool:
+        origin_meeting_id = self._meeting_id
+        async with self._operation_lock:
+            if origin_meeting_id != self._meeting_id:
+                return False
+            return await self._update_memory_snapshot_locked(
+                snapshot,
+                ledger_generation,
+            )
+
+    async def _update_memory_snapshot_locked(
+        self,
+        snapshot: MeetingMemorySnapshotV1,
+        ledger_generation: int,
+    ) -> bool:
         self._ensure_started()
         async with self._state_lock:
             if (
@@ -395,6 +454,10 @@ class MeetingStore:
         return True
 
     async def set_answer_language(self, language: str) -> None:
+        async with self._operation_lock:
+            await self._set_answer_language_locked(language)
+
+    async def _set_answer_language_locked(self, language: str) -> None:
         self._ensure_started()
         if language not in {"auto", "zh", "en"}:
             raise ValueError("unsupported answer language")
@@ -405,16 +468,25 @@ class MeetingStore:
         self._autosave.mark_dirty()
 
     async def checkpoint(self, force: bool = False) -> bool:
+        async with self._operation_lock:
+            return await self._checkpoint_locked(force)
+
+    async def _checkpoint_locked(self, force: bool = False) -> bool:
         self._ensure_started()
         if not force and not self._autosave.dirty:
             return True
         return await self._autosave.force("forced_checkpoint" if force else "checkpoint")
 
     async def pause(self) -> bool:
-        self._ensure_started()
-        return await self._autosave.force("pause")
+        async with self._operation_lock:
+            self._ensure_started()
+            return await self._autosave.force("pause")
 
     async def finalize(self) -> Path:
+        async with self._operation_lock:
+            return await self._finalize_locked()
+
+    async def _finalize_locked(self) -> Path:
         self._ensure_started()
         if self._finalized:
             if self._archive_path is None:
@@ -449,6 +521,10 @@ class MeetingStore:
         return archive
 
     async def stop(self, final_checkpoint: bool) -> None:
+        async with self._operation_lock:
+            await self._stop_locked(final_checkpoint)
+
+    async def _stop_locked(self, final_checkpoint: bool) -> None:
         if not self._started or not self._autosave.running:
             return
         if final_checkpoint:
@@ -484,14 +560,42 @@ class MeetingStore:
             if candidate_id != target_id:
                 continue
             try:
-                return parse_meeting_markdown(
+                recovered = parse_meeting_markdown(
                     candidate,
                     markdown,
                     expected_meeting_id=target_id,
                 )
             except MarkdownStateError as error:
                 raise MeetingRecoveryError(error.code) from error
+            return await self._resolve_continuation_chain(
+                recovered,
+                candidates,
+                meetings_root,
+            )
         raise MeetingRecoveryError("meeting_not_found")
+
+    async def _resolve_continuation_chain(
+        self,
+        recovered: RecoveredMeeting,
+        candidates: Sequence[Path],
+        meetings_root: Path,
+    ) -> RecoveredMeeting:
+        documents: list[tuple[Path, str]] = []
+        for candidate in candidates:
+            if not self._safe_candidate(candidate, meetings_root):
+                continue
+            try:
+                markdown = await asyncio.to_thread(
+                    candidate.read_text,
+                    encoding="utf-8",
+                )
+            except (OSError, UnicodeDecodeError):
+                continue
+            documents.append((candidate, markdown))
+        try:
+            return resolve_continuation_chain(recovered, documents)
+        except MarkdownStateError as error:
+            raise MeetingRecoveryError(error.code) from error
 
     async def resume(self, recovered: RecoveredMeeting) -> None:
         if self._started:
@@ -515,6 +619,7 @@ class MeetingStore:
         self._previous_segment_id = recovered.previous_segment_id
         self._next_segment_id = recovered.next_segment_id
         self._continuation_reason = recovered.continuation_reason
+        self._known_segment_ids = set(recovered.known_segment_ids)
         self._started_at = recovered.started_at
         self._ended_at = recovered.ended_at
         self._answer_language = recovered.answer_language
@@ -530,6 +635,9 @@ class MeetingStore:
         self._sources = recovered.sources
         self._memory_snapshot = recovered.memory_snapshot or MeetingMemorySnapshotV1(
             ledger_generation=recovered.ledger_generation
+        )
+        self._transcript_bytes = sum(
+            len(entry.text.encode("utf-8")) for entry in recovered.ledger.entries
         )
         self._started = True
         await self._autosave.start()
@@ -590,6 +698,7 @@ class MeetingStore:
         async with self._state_lock:
             generation = old.ledger.ledger_generation
             self._meeting_id = next_id
+            self._known_segment_ids.add(next_id)
             self._segment_number = old.segment_number + 1
             self._previous_segment_id = old.meeting_id
             self._next_segment_id = None
@@ -604,6 +713,7 @@ class MeetingStore:
             self._memory_snapshot = MeetingMemorySnapshotV1(
                 ledger_generation=generation
             )
+            self._transcript_bytes = 0
             self._finalized = False
             self._autosave.mark_dirty()
         await self._autosave.start()
@@ -676,6 +786,8 @@ class MeetingStore:
             suggestions=self._suggestions,
             sources=self._sources,
             memory_snapshot=self._memory_snapshot,
+            transcript_bytes=self._transcript_bytes,
+            known_segment_ids=tuple(sorted(self._known_segment_ids)),
         )
 
     def _restore_segment_state(self, state: _SegmentState) -> None:
@@ -694,6 +806,8 @@ class MeetingStore:
         self._suggestions = state.suggestions
         self._sources = state.sources
         self._memory_snapshot = state.memory_snapshot
+        self._transcript_bytes = state.transcript_bytes
+        self._known_segment_ids = set(state.known_segment_ids)
         self._finalized = False
 
     async def _write_checkpoint(self) -> None:
@@ -766,6 +880,22 @@ class MeetingStore:
         except ValueError:
             return MeetingMemorySnapshotV1(ledger_generation=ledger.ledger_generation)
         return candidate
+
+    def _requires_continuation_locked(self, event: TranscriptEvent) -> bool:
+        identity = (event.session_id, event.utterance_id, event.revision)
+        if any(
+            (entry.session_id, entry.utterance_id, entry.revision) == identity
+            for entry in self._ledger.entries
+        ):
+            return False
+        if not self._ledger.entries:
+            return False
+        encoded_size = len(normalize_final_text(event.text).encode("utf-8"))
+        return (
+            len(self._ledger.entries) + 1 > self._maximum_events
+            or self._transcript_bytes + encoded_size
+            > self._maximum_transcript_bytes
+        )
 
     def _ensure_started(self) -> None:
         if not self._started:

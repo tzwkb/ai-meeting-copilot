@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -217,6 +217,9 @@ class RecoveredMeeting(_StorageModel):
         Annotated[str, Field(min_length=1, max_length=256)] | None
     ) = None
     continuation_reason: ContinuationReason | None = None
+    known_segment_ids: tuple[
+        Annotated[str, Field(min_length=1, max_length=256)], ...
+    ] = ()
     title: str
     started_at: datetime
     ended_at: datetime | None
@@ -235,6 +238,10 @@ class RecoveredMeeting(_StorageModel):
 
     @model_validator(mode="after")
     def validate_recovered_state(self) -> RecoveredMeeting:
+        if len(self.known_segment_ids) != len(set(self.known_segment_ids)):
+            raise ValueError("known segment IDs must be unique")
+        if self.meeting_id not in self.known_segment_ids:
+            raise ValueError("known segment IDs must include the recovered segment")
         if (
             self.previous_segment_id == self.meeting_id
             or self.next_segment_id == self.meeting_id
@@ -544,6 +551,7 @@ def parse_meeting_markdown(
                 "previous_segment_id": metadata.get("previous_segment_id"),
                 "next_segment_id": metadata.get("next_segment_id"),
                 "continuation_reason": metadata.get("continuation_reason"),
+                "known_segment_ids": (expected_meeting_id,),
                 "title": metadata["title"],
                 "started_at": metadata["started_at"],
                 "ended_at": metadata.get("ended_at"),
@@ -563,3 +571,80 @@ def parse_meeting_markdown(
         )
     except (KeyError, TypeError, ValueError) as error:
         raise MarkdownStateError("transcript_state_unavailable") from error
+
+
+def resolve_continuation_chain(
+    recovered: RecoveredMeeting,
+    candidates: Sequence[tuple[Path, str]],
+) -> RecoveredMeeting:
+    documents: dict[str, list[tuple[Path, str]]] = {}
+    for path, markdown in candidates:
+        try:
+            identifier = meeting_id_from_markdown(markdown)
+        except MarkdownStateError:
+            continue
+        documents.setdefault(identifier, []).append((path, markdown))
+
+    def invalid_chain() -> MarkdownStateError:
+        return MarkdownStateError("meeting_continuation_chain_invalid")
+
+    def load(identifier: str) -> RecoveredMeeting:
+        matches = documents.get(identifier, ())
+        if len(matches) != 1:
+            raise invalid_chain()
+        path, markdown = matches[0]
+        try:
+            return parse_meeting_markdown(
+                path,
+                markdown,
+                expected_meeting_id=identifier,
+            )
+        except MarkdownStateError as error:
+            raise invalid_chain() from error
+
+    if len(documents.get(recovered.meeting_id, ())) != 1:
+        raise invalid_chain()
+    resolved = {recovered.meeting_id: recovered}
+    cursor = recovered
+    while cursor.previous_segment_id is not None:
+        previous_id = cursor.previous_segment_id
+        if previous_id in resolved:
+            raise invalid_chain()
+        previous = load(previous_id)
+        _validate_continuation_pair(previous, cursor)
+        resolved[previous_id] = previous
+        cursor = previous
+    if cursor.segment_number != 1 or cursor.meeting_id != recovered.series_id:
+        raise invalid_chain()
+
+    cursor = recovered
+    while cursor.next_segment_id is not None:
+        next_id = cursor.next_segment_id
+        if next_id in resolved:
+            raise invalid_chain()
+        following = load(next_id)
+        _validate_continuation_pair(cursor, following)
+        resolved[next_id] = following
+        cursor = following
+    ordered = tuple(
+        item.meeting_id
+        for item in sorted(
+            resolved.values(),
+            key=lambda item: item.segment_number,
+        )
+    )
+    return recovered.model_copy(update={"known_segment_ids": ordered})
+
+
+def _validate_continuation_pair(
+    previous: RecoveredMeeting,
+    following: RecoveredMeeting,
+) -> None:
+    if (
+        previous.series_id != following.series_id
+        or previous.segment_number + 1 != following.segment_number
+        or previous.next_segment_id != following.meeting_id
+        or following.previous_segment_id != previous.meeting_id
+        or previous.continuation_reason != following.continuation_reason
+    ):
+        raise MarkdownStateError("meeting_continuation_chain_invalid")

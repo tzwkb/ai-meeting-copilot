@@ -108,6 +108,7 @@ async def test_hard_cap_without_store_continuation_does_not_evict_facts() -> Non
 class Recovered:
     ledger: TranscriptLedgerStateV1
     memory_snapshot: MeetingMemorySnapshotV1 | None
+    segment_number: int = 1
 
 
 @pytest.mark.asyncio
@@ -136,4 +137,51 @@ async def test_restore_rebuilds_memory_from_typed_ledger() -> None:
     result = await memory.recall(query, 500)
     assert result.recent_turns[0].utterance_id == source.utterance_id
     assert memory.ledger_generation == 1
+    await memory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_restore_ignores_live_caps_and_never_invokes_continuation_handler() -> None:
+    reasons: list[str] = []
+
+    async def continue_segment(reason: str) -> None:
+        reasons.append(reason)
+
+    first = event(1, "one", 1_000_000_000)
+    second = event(2, "two", 2_000_000_000)
+    entries = tuple(
+        TranscriptLedgerEntryV1(
+            session_id=source.session_id,
+            utterance_id=source.utterance_id,
+            channel=source.channel,
+            revision=source.revision,
+            first_sequence=source.start_sequence,
+            end_sequence=source.end_sequence,
+            capture_start_monotonic_ns=source.capture_start_monotonic_ns,
+            capture_end_monotonic_ns=source.capture_end_monotonic_ns,
+            wall_time=datetime(2026, 7, 17, tzinfo=UTC),
+            language=source.language,
+            confidence=source.confidence,
+            text=source.text,
+            text_sha256=sha256_text(source.text),
+        )
+        for source in (first, second)
+    )
+    recovered = Recovered(
+        TranscriptLedgerStateV1(ledger_generation=9, entries=entries),
+        None,
+        segment_number=4,
+    )
+    memory = MeetingMemory(
+        FakeEmbeddingProvider(),
+        maximum_events=1,
+        continuation_handler=continue_segment,
+    )
+
+    await memory.restore(recovered)
+
+    assert reasons == []
+    assert memory.event_count == 2
+    assert memory.ledger_generation == 9
+    assert memory.segment_number == 4
     await memory.aclose()
