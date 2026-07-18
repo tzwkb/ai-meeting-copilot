@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import threading
 from pathlib import Path
 
 import pytest
@@ -426,6 +428,196 @@ async def test_rollover_failure_keeps_old_store_and_memory_intact(
 
     await memory.aclose()
     await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cancel_stage",
+    ("finalize", "rename", "autosave_restart", "start"),
+)
+async def test_cancelled_rollover_restores_store_memory_and_files(
+    tmp_path: Path,
+    cancel_stage: str,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+
+    async def continue_segment(reason: str) -> None:
+        await store.continue_segment(meeting_id=SECOND_ID, reason=reason)
+
+    memory = MeetingMemory(
+        FakeEmbeddingProvider(),
+        maximum_events=1,
+        continuation_handler=continue_segment,
+    )
+    coordinator = make_coordinator(store, memory)
+    first = me_final(text="retained after cancellation")
+    boundary = second_final()
+    await coordinator.on_transcript(first)
+    assert await store.checkpoint(force=True) is True
+    original_path = store.inprogress_path
+    assert original_path is not None
+    entered = asyncio.Event()
+    settled = asyncio.Event()
+    release_async = asyncio.Event()
+    release_thread = threading.Event()
+    event_loop = asyncio.get_running_loop()
+    original_writer = store.atomic_writer
+    original_rename = store._rename_and_fsync
+    original_start = store.autosave.start
+
+    if cancel_stage in {"finalize", "start"}:
+        writes = 0
+        target_write = 1 if cancel_stage == "finalize" else 2
+
+        async def staged_writer(path: Path, data: str) -> None:
+            nonlocal writes
+            writes += 1
+            if writes == target_write:
+                entered.set()
+                try:
+                    await release_async.wait()
+                finally:
+                    settled.set()
+            path.write_text(data, encoding="utf-8")
+
+        store.atomic_writer = staged_writer
+        release_stage = release_async.set
+    elif cancel_stage == "rename":
+
+        def staged_rename(source: Path, destination: Path) -> None:
+            event_loop.call_soon_threadsafe(entered.set)
+            release_thread.wait()
+            try:
+                original_rename(source, destination)
+            finally:
+                event_loop.call_soon_threadsafe(settled.set)
+
+        store._rename_and_fsync = staged_rename  # type: ignore[method-assign]
+        release_stage = release_thread.set
+    else:
+
+        async def staged_start() -> None:
+            await original_start()
+            entered.set()
+            try:
+                await release_async.wait()
+            finally:
+                settled.set()
+
+        store.autosave.start = staged_start  # type: ignore[method-assign]
+        release_stage = release_async.set
+
+    rollover = asyncio.create_task(coordinator.on_transcript(boundary))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    rollover.cancel()
+    release_stage()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(rollover, timeout=2)
+    await asyncio.wait_for(settled.wait(), timeout=1)
+    store.atomic_writer = original_writer
+    store._rename_and_fsync = original_rename  # type: ignore[method-assign]
+    store.autosave.start = original_start  # type: ignore[method-assign]
+
+    try:
+        assert store.meeting_id == FIRST_ID
+        assert store.segment_number == memory.segment_number == 1
+        assert store.next_segment_id is None
+        assert memory.event_count == 1
+        assert [entry.text for entry in store.ledger.entries] == [first.text]
+        assert original_path.exists()
+        assert tuple(tmp_path.rglob("*.inprogress.md")) == (original_path,)
+        assert not [
+            path
+            for path in tmp_path.rglob("*.md")
+            if not path.name.endswith(".inprogress.md")
+        ]
+        assert await store.checkpoint(force=True) is True
+        recovered = await store.restore(FIRST_ID)
+        assert recovered.ended_at is None
+        assert recovered.next_segment_id is None
+        assert recovered.known_segment_ids == (FIRST_ID,)
+
+        await coordinator.on_transcript(boundary)
+        assert store.meeting_id == SECOND_ID
+        assert store.segment_number == memory.segment_number == 2
+        assert memory.event_count == 1
+        assert [entry.text for entry in store.ledger.entries] == [boundary.text]
+        assert await store.checkpoint(force=True) is True
+        current = await store.restore(SECOND_ID)
+        assert [entry.text for entry in current.ledger.entries] == [boundary.text]
+    finally:
+        await coordinator.aclose()
+        await memory.aclose()
+        await store.stop(final_checkpoint=False)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_rollover_with_failed_rollback_poison_store(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, FIRST_ID)
+    await store.start("Long Review")
+
+    async def continue_segment(reason: str) -> None:
+        await store.continue_segment(meeting_id=SECOND_ID, reason=reason)
+
+    memory = MeetingMemory(
+        FakeEmbeddingProvider(),
+        maximum_events=1,
+        continuation_handler=continue_segment,
+    )
+    coordinator = make_coordinator(store, memory)
+    await coordinator.on_transcript(me_final(text="segment one"))
+    assert await store.checkpoint(force=True) is True
+    original_path = store.inprogress_path
+    assert original_path is not None
+    archive_path = original_path.with_name(
+        original_path.name.removesuffix(".inprogress.md") + ".md"
+    )
+    original_rename = store._rename_and_fsync
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    writes = 0
+
+    async def staged_writer(path: Path, data: str) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            entered.set()
+            await release.wait()
+        path.write_text(data, encoding="utf-8")
+
+    def failing_rollback_rename(source: Path, destination: Path) -> None:
+        if source == archive_path and destination == original_path:
+            raise OSError("injected rollback failure")
+        original_rename(source, destination)
+
+    store.atomic_writer = staged_writer
+    store._rename_and_fsync = failing_rollback_rename  # type: ignore[method-assign]
+    rollover = asyncio.create_task(coordinator.on_transcript(second_final()))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    rollover.cancel()
+    release.set()
+
+    try:
+        with pytest.raises(StorageCheckpointError) as raised:
+            await asyncio.wait_for(rollover, timeout=2)
+        assert raised.value.code == "storage_continuation_rollback_failed"
+        assert raised.value.retryable is False
+        with pytest.raises(StorageCheckpointError) as poisoned:
+            await asyncio.wait_for(
+                store.append_transcript(second_final()),
+                timeout=1,
+            )
+        assert poisoned.value.code == "storage_continuation_rollback_failed"
+        assert poisoned.value.retryable is False
+    finally:
+        store._rename_and_fsync = original_rename  # type: ignore[method-assign]
+        with contextlib.suppress(StorageCheckpointError):
+            await coordinator.aclose()
+        await memory.aclose()
+        await store.stop(final_checkpoint=False)
 
 
 @pytest.mark.asyncio

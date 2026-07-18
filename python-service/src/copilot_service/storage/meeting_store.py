@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import TypeVar, cast
 
 from copilot_service.clock import Clock
 from copilot_service.domain.meeting_memory import (
@@ -45,14 +45,15 @@ from copilot_service.vector.models import SourceRef
 
 
 AtomicWriter = Callable[[Path, str], Awaitable[None]]
+_T = TypeVar("_T")
 _INVALID_FILENAME = re.compile(r"[/:\\?*\"<>|\x00-\x1f\x7f]+")
 _CONTINUATION_REASONS = {"meeting_memory_limit"}
 
 
 class StorageCheckpointError(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, retryable: bool = True) -> None:
         self.code = code
-        self.retryable = True
+        self.retryable = retryable
         super().__init__(code)
 
 
@@ -85,6 +86,36 @@ class _SegmentState:
 
 async def _default_atomic_writer(path: Path, data: str) -> None:
     await asyncio.to_thread(atomic_replace, path, data)
+
+
+async def _settle_before_cancelling(awaitable: Awaitable[_T]) -> _T:
+    future = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError as cancellation:
+        if future.done():
+            raise
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                if future.done():
+                    break
+            except BaseException:
+                break
+        if not future.cancelled():
+            future.exception()
+        raise cancellation
+
+
+async def _finish_despite_cancellation(awaitable: Awaitable[_T]) -> _T:
+    future = asyncio.ensure_future(awaitable)
+    while True:
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            if future.done():
+                return future.result()
 
 
 def _validate_meeting_id(value: str) -> str:
@@ -186,6 +217,7 @@ class MeetingStore:
         self.atomic_writer: AtomicWriter = atomic_writer or _default_atomic_writer
         self._state_lock = asyncio.Lock()
         self._operation_lock = asyncio.Lock()
+        self._fatal_error_code: str | None = None
         self._started = False
         self._finalized = False
         self._title = ""
@@ -656,14 +688,19 @@ class MeetingStore:
             or self._inprogress_path is None
             or not self._inprogress_path.exists()
         ):
-            if not await self._autosave.force("continuation_prepare"):
+            if not await _settle_before_cancelling(
+                self._autosave.force("continuation_prepare")
+            ):
                 raise StorageCheckpointError(
                     self._autosave.last_error_code or "storage_write_failed"
                 )
         old = self._capture_segment_state()
         try:
-            original_markdown = await asyncio.to_thread(
-                old.inprogress_path.read_text, encoding="utf-8"
+            original_markdown = await _settle_before_cancelling(
+                asyncio.to_thread(
+                    old.inprogress_path.read_text,
+                    encoding="utf-8",
+                )
             )
             next_started_at = self._clock.wall_now()
             next_inprogress, next_archive = self._allocate_paths(
@@ -672,97 +709,123 @@ class MeetingStore:
         except (OSError, UnicodeError) as error:
             raise StorageCheckpointError("storage_continuation_failed") from error
 
-        async with self._state_lock:
-            self._ended_at = next_started_at
-            self._next_segment_id = next_id
-            self._continuation_reason = reason
-            self._autosave.mark_dirty()
-        if not await self._autosave.force("continuation_finalize"):
-            await self._restore_failed_continuation(old, original_markdown)
-            raise StorageCheckpointError(
-                self._autosave.last_error_code or "storage_write_failed"
-            )
-
         try:
-            await self._autosave.stop(final_checkpoint=False)
-            await asyncio.to_thread(
-                self._rename_and_fsync,
-                old.inprogress_path,
-                old.archive_path,
-            )
-        except OSError as error:
-            await self._restore_failed_continuation(old, original_markdown)
-            await self._autosave.start()
-            raise StorageCheckpointError("storage_archive_failed") from error
-
-        async with self._state_lock:
-            generation = old.ledger.ledger_generation
-            self._meeting_id = next_id
-            self._known_segment_ids.add(next_id)
-            self._segment_number = old.segment_number + 1
-            self._previous_segment_id = old.meeting_id
-            self._next_segment_id = None
-            self._continuation_reason = reason
-            self._started_at = next_started_at
-            self._ended_at = None
-            self._inprogress_path = next_inprogress
-            self._archive_path = next_archive
-            self._ledger = TranscriptLedgerStateV1(ledger_generation=generation)
-            self._suggestions = ()
-            self._sources = ()
-            self._memory_snapshot = MeetingMemorySnapshotV1(
-                ledger_generation=generation
-            )
-            self._transcript_bytes = 0
-            self._finalized = False
-            self._autosave.mark_dirty()
-        await self._autosave.start()
-        if not await self._autosave.force("continuation_start"):
-            await self._autosave.stop(final_checkpoint=False)
-            with contextlib.suppress(OSError):
-                next_inprogress.unlink()
-            try:
-                await asyncio.to_thread(
-                    self._rename_and_fsync,
-                    old.archive_path,
-                    old.inprogress_path,
+            async with self._state_lock:
+                self._ended_at = next_started_at
+                self._next_segment_id = next_id
+                self._continuation_reason = reason
+                self._autosave.mark_dirty()
+            if not await _settle_before_cancelling(
+                self._autosave.force("continuation_finalize")
+            ):
+                raise StorageCheckpointError(
+                    self._autosave.last_error_code or "storage_write_failed"
                 )
-                await asyncio.to_thread(
-                    atomic_replace,
-                    old.inprogress_path,
-                    original_markdown,
+
+            await _settle_before_cancelling(
+                self._autosave.stop(final_checkpoint=False)
+            )
+            try:
+                await _settle_before_cancelling(
+                    asyncio.to_thread(
+                        self._rename_and_fsync,
+                        old.inprogress_path,
+                        old.archive_path,
+                    )
                 )
             except OSError as error:
+                raise StorageCheckpointError("storage_archive_failed") from error
+
+            async with self._state_lock:
+                generation = old.ledger.ledger_generation
+                self._meeting_id = next_id
+                self._known_segment_ids.add(next_id)
+                self._segment_number = old.segment_number + 1
+                self._previous_segment_id = old.meeting_id
+                self._next_segment_id = None
+                self._continuation_reason = reason
+                self._started_at = next_started_at
+                self._ended_at = None
+                self._inprogress_path = next_inprogress
+                self._archive_path = next_archive
+                self._ledger = TranscriptLedgerStateV1(
+                    ledger_generation=generation
+                )
+                self._suggestions = ()
+                self._sources = ()
+                self._memory_snapshot = MeetingMemorySnapshotV1(
+                    ledger_generation=generation
+                )
+                self._transcript_bytes = 0
+                self._finalized = False
+                self._autosave.mark_dirty()
+            await _settle_before_cancelling(self._autosave.start())
+            if not await _settle_before_cancelling(
+                self._autosave.force("continuation_start")
+            ):
                 raise StorageCheckpointError(
-                    "storage_continuation_rollback_failed"
-                ) from error
-            self._restore_segment_state(old)
-            await self._autosave.start()
-            raise StorageCheckpointError(
-                self._autosave.last_error_code or "storage_write_failed"
-            )
+                    self._autosave.last_error_code or "storage_write_failed"
+                )
+        except BaseException:
+            try:
+                await _finish_despite_cancellation(
+                    self._rollback_continuation(
+                        old,
+                        original_markdown,
+                        next_inprogress,
+                    )
+                )
+            except BaseException as rollback_error:
+                self._fatal_error_code = "storage_continuation_rollback_failed"
+                with contextlib.suppress(BaseException):
+                    await _finish_despite_cancellation(
+                        self._autosave.stop(final_checkpoint=False)
+                    )
+                raise StorageCheckpointError(
+                    "storage_continuation_rollback_failed",
+                    retryable=False,
+                ) from rollback_error
+            raise
         return old.archive_path
 
-    async def _restore_failed_continuation(
+    async def _rollback_continuation(
         self,
         old: _SegmentState,
         original_markdown: str,
+        next_inprogress: Path,
     ) -> None:
-        self._restore_segment_state(old)
+        await _settle_before_cancelling(
+            self._autosave.stop(final_checkpoint=False)
+        )
         try:
-            if old.archive_path.exists() and not old.inprogress_path.exists():
-                await asyncio.to_thread(
+            await _settle_before_cancelling(
+                asyncio.to_thread(next_inprogress.unlink)
+            )
+        except FileNotFoundError:
+            pass
+        archive_exists = old.archive_path.exists()
+        inprogress_exists = old.inprogress_path.exists()
+        if archive_exists:
+            if inprogress_exists:
+                raise OSError("continuation rollback paths are ambiguous")
+            await _settle_before_cancelling(
+                asyncio.to_thread(
                     self._rename_and_fsync,
                     old.archive_path,
                     old.inprogress_path,
                 )
-            await asyncio.to_thread(
+            )
+        elif not inprogress_exists:
+            raise FileNotFoundError(old.inprogress_path)
+        await _settle_before_cancelling(
+            asyncio.to_thread(
                 atomic_replace,
                 old.inprogress_path,
                 original_markdown,
             )
-        except OSError as error:
-            raise StorageCheckpointError("storage_continuation_rollback_failed") from error
+        )
+        self._restore_segment_state(old)
+        await _settle_before_cancelling(self._autosave.start())
 
     def _capture_segment_state(self) -> _SegmentState:
         started_at = self._started_at
@@ -898,6 +961,11 @@ class MeetingStore:
         )
 
     def _ensure_started(self) -> None:
+        if self._fatal_error_code is not None:
+            raise StorageCheckpointError(
+                self._fatal_error_code,
+                retryable=False,
+            )
         if not self._started:
             raise RuntimeError("meeting store has not started")
 
