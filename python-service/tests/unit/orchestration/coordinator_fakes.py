@@ -31,6 +31,9 @@ class InMemoryMeetingMemory:
         self.events: list[TranscriptEvent] = []
         self.generation = 0
 
+    async def prepare_append(self, event: TranscriptEvent) -> None:
+        del event
+
     async def append_final(self, event: TranscriptEvent) -> None:
         self.events.append(event)
         self.generation += 1

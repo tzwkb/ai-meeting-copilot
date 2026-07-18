@@ -149,6 +149,7 @@ class RuntimeManager:
         self._meeting_id_factory = meeting_id_factory or (
             lambda: f"meeting-{uuid4().hex}"
         )
+        self._issued_meeting_ids: set[str] = set()
         self._configuration: RuntimeConfiguration | None = None
         self._components: RuntimeComponents | None = None
         self._session: _MeetingSession | None = None
@@ -254,7 +255,8 @@ class RuntimeManager:
             meeting_id=recovered.meeting_id,
             language=recovered.answer_language,
         )
-        memory = MeetingMemory(components.embedding_provider)
+        self._issued_meeting_ids.add(recovered.meeting_id)
+        memory = self._make_memory(components, store)
         coordinator = self._make_coordinator(
             configuration,
             components,
@@ -332,14 +334,14 @@ class RuntimeManager:
                 command.session_id, "recovered_session_attached"
             )
             return
-        meeting_id = self._meeting_id_factory()
+        meeting_id = self._issue_meeting_id()
         store = self._make_store(
             configuration,
             components,
             meeting_id=meeting_id,
             language=command.language,
         )
-        memory = MeetingMemory(components.embedding_provider)
+        memory = self._make_memory(components, store)
         coordinator = self._make_coordinator(
             configuration,
             components,
@@ -471,6 +473,41 @@ class RuntimeManager:
             language=language,
             adaptive_quality_enabled=configuration.adaptive_quality_enabled,
         )
+
+    def _make_memory(
+        self,
+        components: RuntimeComponents,
+        store: MeetingStore,
+    ) -> MeetingMemory:
+        async def continue_segment(reason: str) -> None:
+            await store.continue_segment(
+                meeting_id=self._issue_meeting_id(),
+                reason=reason,
+            )
+
+        return MeetingMemory(
+            components.embedding_provider,
+            continuation_handler=continue_segment,
+        )
+
+    def _issue_meeting_id(self) -> str:
+        for _ in range(32):
+            candidate = self._meeting_id_factory()
+            if (
+                not isinstance(candidate, str)
+                or not candidate
+                or len(candidate) > 256
+                or "/" in candidate
+                or "\\" in candidate
+                or candidate in {".", ".."}
+                or any(ord(character) < 32 for character in candidate)
+            ):
+                raise RuntimeConfigurationError("meeting_id_invalid")
+            if candidate in self._issued_meeting_ids:
+                continue
+            self._issued_meeting_ids.add(candidate)
+            return candidate
+        raise RuntimeConfigurationError("meeting_id_unavailable")
 
     async def _publish_coordinator(
         self, event: SuggestionEvent | CoordinatorStatus

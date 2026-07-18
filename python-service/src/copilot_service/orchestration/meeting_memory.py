@@ -118,12 +118,8 @@ class MeetingMemory:
         identity = (event.session_id, event.utterance_id, event.revision)
         if identity in self._identities:
             return
+        await self.prepare_append(event)
         encoded_size = len(event.text.encode("utf-8"))
-        if (
-            len(self._events) + 1 > self._maximum_events
-            or self._transcript_bytes + encoded_size > self._maximum_transcript_bytes
-        ):
-            await self._continue_segment("meeting_memory_limit")
         if self._compaction_token is not None:
             self._compaction_token.cancel()
         row_id = self._next_row_id
@@ -145,6 +141,20 @@ class MeetingMemory:
             )
         except asyncio.QueueFull:
             pass
+
+    async def prepare_append(self, event: TranscriptEvent) -> None:
+        self._require_open()
+        if event.type != "transcript_final":
+            raise ValueError("meeting memory accepts final transcripts only")
+        identity = (event.session_id, event.utterance_id, event.revision)
+        if identity in self._identities:
+            return
+        encoded_size = len(event.text.encode("utf-8"))
+        if (
+            len(self._events) + 1 > self._maximum_events
+            or self._transcript_bytes + encoded_size > self._maximum_transcript_bytes
+        ):
+            await self._continue_segment("meeting_memory_limit")
 
     async def recall(
         self, query: EmbeddedQuery, token_budget: int
@@ -263,6 +273,7 @@ class MeetingMemory:
                 )
             )
         self._ledger_generation = recovered.ledger.ledger_generation
+        self._segment_number = int(getattr(recovered, "segment_number", 1))
         if recovered.memory_snapshot is not None:
             validate_memory_snapshot(recovered.memory_snapshot, recovered.ledger)
             self._snapshot = recovered.memory_snapshot

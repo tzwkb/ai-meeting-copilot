@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import os
 import re
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 from copilot_service.clock import Clock
 from copilot_service.domain.meeting_memory import (
@@ -26,6 +30,7 @@ from copilot_service.domain.models import (
 from copilot_service.storage.atomic import atomic_replace
 from copilot_service.storage.autosave import AutosaveScheduler
 from copilot_service.storage.meeting_markdown import (
+    ContinuationReason,
     MarkdownStateError,
     MeetingDocumentSnapshot,
     PersistedSourceRefV1,
@@ -40,6 +45,7 @@ from copilot_service.vector.models import SourceRef
 
 AtomicWriter = Callable[[Path, str], Awaitable[None]]
 _INVALID_FILENAME = re.compile(r"[/:\\?*\"<>|\x00-\x1f\x7f]+")
+_CONTINUATION_REASONS = {"meeting_memory_limit"}
 
 
 class StorageCheckpointError(RuntimeError):
@@ -53,6 +59,25 @@ class MeetingRecoveryError(RuntimeError):
     def __init__(self, code: str) -> None:
         self.code = code
         super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True)
+class _SegmentState:
+    meeting_id: str
+    series_id: str
+    segment_number: int
+    previous_segment_id: str | None
+    next_segment_id: str | None
+    continuation_reason: ContinuationReason | None
+    title: str
+    started_at: datetime
+    ended_at: datetime | None
+    inprogress_path: Path
+    archive_path: Path
+    ledger: TranscriptLedgerStateV1
+    suggestions: tuple[PersistedSuggestionV1, ...]
+    sources: tuple[PersistedSourceRefV1, ...]
+    memory_snapshot: MeetingMemorySnapshotV1
 
 
 async def _default_atomic_writer(path: Path, data: str) -> None:
@@ -136,6 +161,11 @@ class MeetingStore:
         self._output_root = Path(output_root).resolve()
         self._clock = clock
         self._meeting_id = _validate_meeting_id(meeting_id)
+        self._series_id = self._meeting_id
+        self._segment_number = 1
+        self._previous_segment_id: str | None = None
+        self._next_segment_id: str | None = None
+        self._continuation_reason: ContinuationReason | None = None
         self._answer_language = answer_language
         self._knowledge_index_version = knowledge_index_version
         self._asr_model = asr_model
@@ -143,6 +173,7 @@ class MeetingStore:
         self._finalize_timeout_seconds = finalize_timeout_seconds
         self.atomic_writer: AtomicWriter = atomic_writer or _default_atomic_writer
         self._state_lock = asyncio.Lock()
+        self._continuation_lock = asyncio.Lock()
         self._started = False
         self._finalized = False
         self._title = ""
@@ -165,6 +196,22 @@ class MeetingStore:
         return self._meeting_id
 
     @property
+    def series_id(self) -> str:
+        return self._series_id
+
+    @property
+    def segment_number(self) -> int:
+        return self._segment_number
+
+    @property
+    def previous_segment_id(self) -> str | None:
+        return self._previous_segment_id
+
+    @property
+    def next_segment_id(self) -> str | None:
+        return self._next_segment_id
+
+    @property
     def ledger(self) -> TranscriptLedgerStateV1:
         return self._ledger
 
@@ -183,19 +230,9 @@ class MeetingStore:
         if started_at.tzinfo is None or started_at.utcoffset() is None:
             raise ValueError("meeting wall clock must be timezone-aware")
         safe_title = _safe_title(title, started_at)
-        directory = self._output_root / "meetings" / f"{started_at:%Y-%m-%d}"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stem = f"{started_at:%H%M}-{safe_title}"
-        inprogress = directory / f"{stem}.inprogress.md"
-        archive = directory / f"{stem}.md"
-        if inprogress.exists() or archive.exists():
-            short_id = _INVALID_FILENAME.sub("-", self._meeting_id[:8]).strip(" .-")
-            short_id = short_id or "meeting"
-            stem = f"{stem}-{short_id}"
-            inprogress = directory / f"{stem}.inprogress.md"
-            archive = directory / f"{stem}.md"
-        if inprogress.exists() or archive.exists():
-            raise StorageCheckpointError("meeting_filename_unavailable")
+        inprogress, archive = self._allocate_paths(
+            safe_title, started_at, self._meeting_id
+        )
         self._title = safe_title
         self._started_at = started_at
         self._inprogress_path = inprogress
@@ -203,6 +240,19 @@ class MeetingStore:
         self._started = True
         await self._autosave.start()
         self._autosave.mark_dirty()
+
+    async def continue_segment(self, *, meeting_id: str, reason: str) -> Path:
+        self._ensure_started()
+        next_id = _validate_meeting_id(meeting_id)
+        if next_id == self._meeting_id:
+            raise ValueError("continued meeting_id must be unique")
+        if reason not in _CONTINUATION_REASONS:
+            raise ValueError("unsupported continuation reason")
+        async with self._continuation_lock:
+            return await self._continue_segment_locked(
+                next_id,
+                cast(ContinuationReason, reason),
+            )
 
     async def append_transcript(self, event: TranscriptEvent) -> bool:
         self._ensure_started()
@@ -460,6 +510,11 @@ class MeetingStore:
         if not path.name.endswith(".inprogress.md"):
             raise MeetingRecoveryError("meeting_path_invalid")
         self._title = recovered.title
+        self._series_id = _validate_meeting_id(recovered.series_id)
+        self._segment_number = recovered.segment_number
+        self._previous_segment_id = recovered.previous_segment_id
+        self._next_segment_id = recovered.next_segment_id
+        self._continuation_reason = recovered.continuation_reason
         self._started_at = recovered.started_at
         self._ended_at = recovered.ended_at
         self._answer_language = recovered.answer_language
@@ -479,6 +534,168 @@ class MeetingStore:
         self._started = True
         await self._autosave.start()
 
+    async def _continue_segment_locked(
+        self,
+        next_id: str,
+        reason: ContinuationReason,
+    ) -> Path:
+        if self._finalized:
+            raise StorageCheckpointError("storage_continuation_failed")
+        if not self._autosave.running:
+            raise StorageCheckpointError("storage_continuation_failed")
+        if (
+            self._autosave.dirty
+            or self._inprogress_path is None
+            or not self._inprogress_path.exists()
+        ):
+            if not await self._autosave.force("continuation_prepare"):
+                raise StorageCheckpointError(
+                    self._autosave.last_error_code or "storage_write_failed"
+                )
+        old = self._capture_segment_state()
+        try:
+            original_markdown = await asyncio.to_thread(
+                old.inprogress_path.read_text, encoding="utf-8"
+            )
+            next_started_at = self._clock.wall_now()
+            next_inprogress, next_archive = self._allocate_paths(
+                old.title, next_started_at, next_id
+            )
+        except (OSError, UnicodeError) as error:
+            raise StorageCheckpointError("storage_continuation_failed") from error
+
+        async with self._state_lock:
+            self._ended_at = next_started_at
+            self._next_segment_id = next_id
+            self._continuation_reason = reason
+            self._autosave.mark_dirty()
+        if not await self._autosave.force("continuation_finalize"):
+            await self._restore_failed_continuation(old, original_markdown)
+            raise StorageCheckpointError(
+                self._autosave.last_error_code or "storage_write_failed"
+            )
+
+        try:
+            await self._autosave.stop(final_checkpoint=False)
+            await asyncio.to_thread(
+                self._rename_and_fsync,
+                old.inprogress_path,
+                old.archive_path,
+            )
+        except OSError as error:
+            await self._restore_failed_continuation(old, original_markdown)
+            await self._autosave.start()
+            raise StorageCheckpointError("storage_archive_failed") from error
+
+        async with self._state_lock:
+            generation = old.ledger.ledger_generation
+            self._meeting_id = next_id
+            self._segment_number = old.segment_number + 1
+            self._previous_segment_id = old.meeting_id
+            self._next_segment_id = None
+            self._continuation_reason = reason
+            self._started_at = next_started_at
+            self._ended_at = None
+            self._inprogress_path = next_inprogress
+            self._archive_path = next_archive
+            self._ledger = TranscriptLedgerStateV1(ledger_generation=generation)
+            self._suggestions = ()
+            self._sources = ()
+            self._memory_snapshot = MeetingMemorySnapshotV1(
+                ledger_generation=generation
+            )
+            self._finalized = False
+            self._autosave.mark_dirty()
+        await self._autosave.start()
+        if not await self._autosave.force("continuation_start"):
+            await self._autosave.stop(final_checkpoint=False)
+            with contextlib.suppress(OSError):
+                next_inprogress.unlink()
+            try:
+                await asyncio.to_thread(
+                    self._rename_and_fsync,
+                    old.archive_path,
+                    old.inprogress_path,
+                )
+                await asyncio.to_thread(
+                    atomic_replace,
+                    old.inprogress_path,
+                    original_markdown,
+                )
+            except OSError as error:
+                raise StorageCheckpointError(
+                    "storage_continuation_rollback_failed"
+                ) from error
+            self._restore_segment_state(old)
+            await self._autosave.start()
+            raise StorageCheckpointError(
+                self._autosave.last_error_code or "storage_write_failed"
+            )
+        return old.archive_path
+
+    async def _restore_failed_continuation(
+        self,
+        old: _SegmentState,
+        original_markdown: str,
+    ) -> None:
+        self._restore_segment_state(old)
+        try:
+            if old.archive_path.exists() and not old.inprogress_path.exists():
+                await asyncio.to_thread(
+                    self._rename_and_fsync,
+                    old.archive_path,
+                    old.inprogress_path,
+                )
+            await asyncio.to_thread(
+                atomic_replace,
+                old.inprogress_path,
+                original_markdown,
+            )
+        except OSError as error:
+            raise StorageCheckpointError("storage_continuation_rollback_failed") from error
+
+    def _capture_segment_state(self) -> _SegmentState:
+        started_at = self._started_at
+        inprogress = self._inprogress_path
+        archive = self._archive_path
+        if started_at is None or inprogress is None or archive is None:
+            raise StorageCheckpointError("storage_continuation_failed")
+        return _SegmentState(
+            meeting_id=self._meeting_id,
+            series_id=self._series_id,
+            segment_number=self._segment_number,
+            previous_segment_id=self._previous_segment_id,
+            next_segment_id=self._next_segment_id,
+            continuation_reason=self._continuation_reason,
+            title=self._title,
+            started_at=started_at,
+            ended_at=self._ended_at,
+            inprogress_path=inprogress,
+            archive_path=archive,
+            ledger=self._ledger,
+            suggestions=self._suggestions,
+            sources=self._sources,
+            memory_snapshot=self._memory_snapshot,
+        )
+
+    def _restore_segment_state(self, state: _SegmentState) -> None:
+        self._meeting_id = state.meeting_id
+        self._series_id = state.series_id
+        self._segment_number = state.segment_number
+        self._previous_segment_id = state.previous_segment_id
+        self._next_segment_id = state.next_segment_id
+        self._continuation_reason = state.continuation_reason
+        self._title = state.title
+        self._started_at = state.started_at
+        self._ended_at = state.ended_at
+        self._inprogress_path = state.inprogress_path
+        self._archive_path = state.archive_path
+        self._ledger = state.ledger
+        self._suggestions = state.suggestions
+        self._sources = state.sources
+        self._memory_snapshot = state.memory_snapshot
+        self._finalized = False
+
     async def _write_checkpoint(self) -> None:
         async with self._state_lock:
             self._ensure_started()
@@ -488,6 +705,11 @@ class MeetingStore:
                 raise StorageCheckpointError("storage_write_failed")
             snapshot = MeetingDocumentSnapshot(
                 meeting_id=self._meeting_id,
+                series_id=self._series_id,
+                segment_number=self._segment_number,
+                previous_segment_id=self._previous_segment_id,
+                next_segment_id=self._next_segment_id,
+                continuation_reason=self._continuation_reason,
                 title=self._title,
                 started_at=started_at,
                 ended_at=self._ended_at,
@@ -502,6 +724,35 @@ class MeetingStore:
             )
             markdown = render_meeting_markdown(snapshot)
         await self.atomic_writer(path, markdown)
+
+    def _allocate_paths(
+        self,
+        title: str,
+        started_at: datetime,
+        meeting_id: str,
+    ) -> tuple[Path, Path]:
+        directory = self._output_root / "meetings" / f"{started_at:%Y-%m-%d}"
+        try:
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            raise StorageCheckpointError("storage_continuation_failed") from error
+        stem = f"{started_at:%H%M}-{title}"
+        inprogress = directory / f"{stem}.inprogress.md"
+        archive = directory / f"{stem}.md"
+        if inprogress.exists() or archive.exists():
+            short_id = _INVALID_FILENAME.sub("-", meeting_id[:8]).strip(" .-")
+            short_id = short_id or "meeting"
+            suffixed = f"{stem}-{short_id}"
+            inprogress = directory / f"{suffixed}.inprogress.md"
+            archive = directory / f"{suffixed}.md"
+        if inprogress.exists() or archive.exists():
+            digest = hashlib.sha256(meeting_id.encode("utf-8")).hexdigest()[:12]
+            suffixed = f"{stem}-{digest}"
+            inprogress = directory / f"{suffixed}.inprogress.md"
+            archive = directory / f"{suffixed}.md"
+        if inprogress.exists() or archive.exists():
+            raise StorageCheckpointError("meeting_filename_unavailable")
+        return inprogress, archive
 
     def _rebased_memory(
         self, ledger: TranscriptLedgerStateV1

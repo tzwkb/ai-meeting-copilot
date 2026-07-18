@@ -30,6 +30,8 @@ from copilot_service.vector.models import SourceRef
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 NonNegativeInt = Annotated[int, Field(ge=0, strict=True)]
+PositiveInt = Annotated[int, Field(gt=0, strict=True)]
+ContinuationReason = Literal["meeting_memory_limit"]
 
 
 class _StorageModel(BaseModel):
@@ -154,6 +156,15 @@ class SuggestionStateV1(_StorageModel):
 
 class MeetingDocumentSnapshot(_StorageModel):
     meeting_id: Annotated[str, Field(min_length=1, max_length=256)]
+    series_id: Annotated[str, Field(min_length=1, max_length=256)]
+    segment_number: PositiveInt
+    previous_segment_id: (
+        Annotated[str, Field(min_length=1, max_length=256)] | None
+    ) = None
+    next_segment_id: (
+        Annotated[str, Field(min_length=1, max_length=256)] | None
+    ) = None
+    continuation_reason: ContinuationReason | None = None
     title: Annotated[str, Field(min_length=1, max_length=512)]
     started_at: datetime
     ended_at: datetime | None
@@ -177,13 +188,35 @@ class MeetingDocumentSnapshot(_StorageModel):
     def validate_generations(self) -> MeetingDocumentSnapshot:
         if self.ended_at is not None and self.ended_at < self.started_at:
             raise ValueError("meeting end must not precede start")
+        if (
+            self.previous_segment_id == self.meeting_id
+            or self.next_segment_id == self.meeting_id
+        ):
+            raise ValueError("continuation links must identify another segment")
+        if self.segment_number == 1 and self.previous_segment_id is not None:
+            raise ValueError("the first segment cannot have a previous segment")
+        if self.segment_number > 1 and self.previous_segment_id is None:
+            raise ValueError("continued segments require a previous segment")
+        if (
+            self.previous_segment_id is not None or self.next_segment_id is not None
+        ) and self.continuation_reason is None:
+            raise ValueError("linked segments require a continuation reason")
         validate_memory_snapshot(self.memory_snapshot, self.ledger)
         return self
 
 
 class RecoveredMeeting(_StorageModel):
     path: Path
-    meeting_id: str
+    meeting_id: Annotated[str, Field(min_length=1, max_length=256)]
+    series_id: Annotated[str, Field(min_length=1, max_length=256)]
+    segment_number: PositiveInt
+    previous_segment_id: (
+        Annotated[str, Field(min_length=1, max_length=256)] | None
+    ) = None
+    next_segment_id: (
+        Annotated[str, Field(min_length=1, max_length=256)] | None
+    ) = None
+    continuation_reason: ContinuationReason | None = None
     title: str
     started_at: datetime
     ended_at: datetime | None
@@ -202,6 +235,19 @@ class RecoveredMeeting(_StorageModel):
 
     @model_validator(mode="after")
     def validate_recovered_state(self) -> RecoveredMeeting:
+        if (
+            self.previous_segment_id == self.meeting_id
+            or self.next_segment_id == self.meeting_id
+        ):
+            raise ValueError("continuation links must identify another segment")
+        if self.segment_number == 1 and self.previous_segment_id is not None:
+            raise ValueError("the first segment cannot have a previous segment")
+        if self.segment_number > 1 and self.previous_segment_id is None:
+            raise ValueError("continued segments require a previous segment")
+        if (
+            self.previous_segment_id is not None or self.next_segment_id is not None
+        ) and self.continuation_reason is None:
+            raise ValueError("linked segments require a continuation reason")
         if self.ledger_generation != self.ledger.ledger_generation:
             raise ValueError("recovered generation must match ledger")
         if self.last_final_revision_cursor != self.ledger.last_final_revision_cursor:
@@ -230,6 +276,11 @@ def canonical_json(model: BaseModel) -> str:
 def _frontmatter(snapshot: MeetingDocumentSnapshot) -> str:
     metadata: dict[str, object] = {
         "meeting_id": snapshot.meeting_id,
+        "series_id": snapshot.series_id,
+        "segment_number": snapshot.segment_number,
+        "previous_segment_id": snapshot.previous_segment_id,
+        "next_segment_id": snapshot.next_segment_id,
+        "continuation_reason": snapshot.continuation_reason,
         "title": snapshot.title,
         "started_at": snapshot.started_at.isoformat(),
         "ended_at": snapshot.ended_at.isoformat() if snapshot.ended_at is not None else None,
@@ -488,6 +539,11 @@ def parse_meeting_markdown(
             {
                 "path": path,
                 "meeting_id": expected_meeting_id,
+                "series_id": metadata.get("series_id", expected_meeting_id),
+                "segment_number": metadata.get("segment_number", 1),
+                "previous_segment_id": metadata.get("previous_segment_id"),
+                "next_segment_id": metadata.get("next_segment_id"),
+                "continuation_reason": metadata.get("continuation_reason"),
                 "title": metadata["title"],
                 "started_at": metadata["started_at"],
                 "ended_at": metadata.get("ended_at"),

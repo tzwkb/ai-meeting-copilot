@@ -70,6 +70,8 @@ class MeetingStore(Protocol):
 
 
 class MeetingMemoryProvider(Protocol):
+    async def prepare_append(self, event: TranscriptEvent) -> None: ...
+
     async def append_final(self, event: TranscriptEvent) -> None: ...
 
     def rebase_generation(self, ledger_generation: int) -> None: ...
@@ -183,12 +185,14 @@ class RealtimeCoordinator:
                 self._stable_since_ns = self._clock.monotonic_ns()
             return
 
+        context_eligible = processed is None or processed.context_eligible
+        if context_eligible:
+            await self._meeting_memory.prepare_append(event)
         persisted = True
         if self._meeting_store is not None:
             persisted = await self._meeting_store.append_transcript(event)
         if not persisted:
             return
-        context_eligible = processed is None or processed.context_eligible
         if context_eligible:
             await self._meeting_memory.append_final(event)
         if self._meeting_store is not None:

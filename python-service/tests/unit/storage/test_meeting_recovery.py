@@ -226,6 +226,38 @@ async def test_human_readable_transcript_edits_are_ignored(tmp_path: Path) -> No
     await store.stop(final_checkpoint=False)
 
 
+async def test_legacy_markdown_without_continuation_metadata_uses_safe_defaults(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, fixed_clock())
+    await store.start("Review")
+    await store.append_transcript(remote_final(text="legacy"))
+    assert await store.checkpoint(force=True) is True
+    path = store.inprogress_path
+    assert path is not None
+    markdown = path.read_text("utf-8")
+    keys = (
+        "series_id",
+        "segment_number",
+        "previous_segment_id",
+        "next_segment_id",
+        "continuation_reason",
+    )
+    legacy = "\n".join(
+        line for line in markdown.splitlines() if not line.startswith(keys)
+    ) + "\n"
+    path.write_text(legacy, "utf-8")
+
+    recovered = await store.restore(MEETING_ID)
+
+    assert recovered.series_id == MEETING_ID
+    assert recovered.segment_number == 1
+    assert recovered.previous_segment_id is None
+    assert recovered.next_segment_id is None
+    assert recovered.continuation_reason is None
+    await store.stop(final_checkpoint=False)
+
+
 async def test_noncanonical_transcript_json_refuses_recovery(tmp_path: Path) -> None:
     store = make_store(tmp_path, fixed_clock())
     await store.start("Review")
