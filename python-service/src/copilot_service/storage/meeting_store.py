@@ -292,6 +292,7 @@ class MeetingStore:
         if reason not in _CONTINUATION_REASONS:
             raise ValueError("unsupported continuation reason")
         async with self._operation_lock:
+            self._ensure_started()
             if next_id in self._known_segment_ids:
                 raise ValueError("continued meeting_id must be unique")
             return await self._continue_segment_locked(

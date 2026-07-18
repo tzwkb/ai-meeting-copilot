@@ -553,7 +553,7 @@ async def test_cancelled_rollover_restores_store_memory_and_files(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_rollover_with_failed_rollback_poison_store_and_queued_continuation(
+async def test_cancelled_rollover_with_failed_rollback_poison_store_and_queued_same_id(
     tmp_path: Path,
 ) -> None:
     store = make_store(tmp_path, FIRST_ID)
@@ -599,7 +599,7 @@ async def test_cancelled_rollover_with_failed_rollback_poison_store_and_queued_c
     await asyncio.wait_for(entered.wait(), timeout=1)
     queued_continuation = asyncio.create_task(
         store.continue_segment(
-            meeting_id=THIRD_ID,
+            meeting_id=SECOND_ID,
             reason="meeting_memory_limit",
         )
     )
