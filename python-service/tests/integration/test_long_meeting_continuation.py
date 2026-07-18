@@ -553,7 +553,7 @@ async def test_cancelled_rollover_restores_store_memory_and_files(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_rollover_with_failed_rollback_poison_store(
+async def test_cancelled_rollover_with_failed_rollback_poison_store_and_queued_continuation(
     tmp_path: Path,
 ) -> None:
     store = make_store(tmp_path, FIRST_ID)
@@ -597,6 +597,13 @@ async def test_cancelled_rollover_with_failed_rollback_poison_store(
     store._rename_and_fsync = failing_rollback_rename  # type: ignore[method-assign]
     rollover = asyncio.create_task(coordinator.on_transcript(second_final()))
     await asyncio.wait_for(entered.wait(), timeout=1)
+    queued_continuation = asyncio.create_task(
+        store.continue_segment(
+            meeting_id=THIRD_ID,
+            reason="meeting_memory_limit",
+        )
+    )
+    await asyncio.sleep(0)
     rollover.cancel()
     release.set()
 
@@ -605,6 +612,11 @@ async def test_cancelled_rollover_with_failed_rollback_poison_store(
             await asyncio.wait_for(rollover, timeout=2)
         assert raised.value.code == "storage_continuation_rollback_failed"
         assert raised.value.retryable is False
+        with pytest.raises(StorageCheckpointError) as queued:
+            await asyncio.wait_for(queued_continuation, timeout=1)
+        assert queued.value.code == "storage_continuation_rollback_failed"
+        assert queued.value.retryable is False
+        assert writes == 2
         with pytest.raises(StorageCheckpointError) as poisoned:
             await asyncio.wait_for(
                 store.append_transcript(second_final()),

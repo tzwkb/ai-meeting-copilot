@@ -679,6 +679,7 @@ class MeetingStore:
         next_id: str,
         reason: ContinuationReason,
     ) -> Path:
+        self._ensure_started()
         if self._finalized:
             raise StorageCheckpointError("storage_continuation_failed")
         if not self._autosave.running:
