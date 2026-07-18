@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from threading import Lock
+from typing import Any, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid5
 
 from copilot_service.vector.models import (
@@ -25,6 +26,7 @@ _CRASH_LABELS = {
     "after_activation",
     "during_old_delete",
 }
+_Result = TypeVar("_Result")
 
 
 def _optional_index_version(value: object) -> str | None:
@@ -178,6 +180,18 @@ class QdrantLocalStore:
         self._client = client
         self._owns_client = client is None
         self._closed = False
+        self._operation_lock = Lock()
+
+    async def _run_client_operation(
+        self, operation: Callable[..., _Result], *args: object
+    ) -> _Result:
+        return await asyncio.to_thread(self._run_client_operation_sync, operation, *args)
+
+    def _run_client_operation_sync(
+        self, operation: Callable[..., _Result], *args: object
+    ) -> _Result:
+        with self._operation_lock:
+            return operation(*args)
 
     def _get_client(self) -> Any:
         if self._closed:
@@ -190,7 +204,7 @@ class QdrantLocalStore:
         return self._client
 
     async def ensure_version(self, schema: IndexSchema) -> None:
-        await asyncio.to_thread(self._ensure_version_sync, schema)
+        await self._run_client_operation(self._ensure_version_sync, schema)
 
     def _ensure_version_sync(self, schema: IndexSchema) -> None:
         from qdrant_client import models
@@ -235,7 +249,7 @@ class QdrantLocalStore:
     async def upsert(self, index_version: str, points: Sequence[VectorPoint]) -> None:
         if not points:
             return
-        await asyncio.to_thread(self._upsert_sync, index_version, tuple(points))
+        await self._run_client_operation(self._upsert_sync, index_version, tuple(points))
 
     def _upsert_sync(self, index_version: str, points: Sequence[VectorPoint]) -> None:
         from qdrant_client import models
@@ -266,7 +280,7 @@ class QdrantLocalStore:
     async def delete(self, index_version: str, chunk_ids: Sequence[str]) -> None:
         if not chunk_ids:
             return
-        await asyncio.to_thread(self._delete_sync, index_version, tuple(chunk_ids))
+        await self._run_client_operation(self._delete_sync, index_version, tuple(chunk_ids))
 
     def _delete_sync(self, index_version: str, chunk_ids: Sequence[str]) -> None:
         from qdrant_client import models
@@ -280,14 +294,16 @@ class QdrantLocalStore:
     async def search_dense(
         self, index_version: str, vector: Sequence[float], limit: int
     ) -> Sequence[VectorHit]:
-        return await asyncio.to_thread(
+        return await self._run_client_operation(
             self._search_sync, index_version, tuple(float(value) for value in vector), None, limit
         )
 
     async def search_sparse(
         self, index_version: str, vector: SparseVector, limit: int
     ) -> Sequence[VectorHit]:
-        return await asyncio.to_thread(self._search_sync, index_version, None, vector, limit)
+        return await self._run_client_operation(
+            self._search_sync, index_version, None, vector, limit
+        )
 
     def _search_sync(
         self,
@@ -325,7 +341,9 @@ class QdrantLocalStore:
     ) -> Sequence[VectorHit]:
         if not chunk_ids:
             return []
-        return await asyncio.to_thread(self._retrieve_sync, index_version, tuple(chunk_ids))
+        return await self._run_client_operation(
+            self._retrieve_sync, index_version, tuple(chunk_ids)
+        )
 
     def _retrieve_sync(self, index_version: str, chunk_ids: Sequence[str]) -> list[VectorHit]:
         points = self._get_client().retrieve(
@@ -337,7 +355,7 @@ class QdrantLocalStore:
         return [_hit(point, score=1.0) for point in points]
 
     async def list_ids(self, index_version: str) -> set[str]:
-        return await asyncio.to_thread(self._list_ids_sync, index_version)
+        return await self._run_client_operation(self._list_ids_sync, index_version)
 
     def _list_ids_sync(self, index_version: str) -> set[str]:
         result: set[str] = set()
@@ -358,18 +376,24 @@ class QdrantLocalStore:
 
     async def healthcheck(self) -> bool:
         try:
-            await asyncio.to_thread(self._get_client().get_collections)
+            await self._run_client_operation(self._healthcheck_sync)
         except Exception:
             return False
         return True
 
+    def _healthcheck_sync(self) -> None:
+        self._get_client().get_collections()
+
     async def aclose(self) -> None:
+        await self._run_client_operation(self._close_sync)
+
+    def _close_sync(self) -> None:
         if self._closed:
             return
         self._closed = True
         client, self._client = self._client, None
         if self._owns_client and client is not None:
-            await asyncio.to_thread(client.close)
+            client.close()
 
 
 def _hit(point: Any, *, score: float | None = None) -> VectorHit:

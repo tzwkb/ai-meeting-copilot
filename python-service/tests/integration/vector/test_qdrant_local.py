@@ -4,6 +4,11 @@ import hashlib
 
 import pytest
 
+from copilot_service.bench.vector_store import (
+    SyntheticVectorWorkload,
+    VectorBenchmarkConfig,
+    benchmark_candidate,
+)
 from copilot_service.vector.models import IndexSchema, SparseVector, VectorPoint
 from copilot_service.vector.qdrant_local import QdrantLocalStore
 
@@ -55,3 +60,28 @@ async def test_local_store_persists_named_dense_and_sparse_vectors(tmp_path) -> 
     await reopened.delete("v1", [first.chunk_id])
     assert await reopened.list_ids("v1") == {second.chunk_id}
     await reopened.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_local_store_serializes_concurrent_queries_and_updates(tmp_path) -> None:
+    measurement = await benchmark_candidate(
+        name="qdrant-client-local",
+        store=QdrantLocalStore(tmp_path / "qdrant-stress"),
+        workload=SyntheticVectorWorkload(
+            IndexSchema("stressv1", 384, "test-embedding", "chunk-schema"),
+            document_count=500,
+            payload_text_bytes=1024**2,
+        ),
+        config=VectorBenchmarkConfig(
+            query_count=1_000,
+            update_cycle_count=100,
+            worker_count=8,
+        ),
+    )
+
+    assert {
+        "query_errors": measurement.query_errors,
+        "update_visibility_failures": measurement.update_visibility_failures,
+    } == {"query_errors": 0, "update_visibility_failures": 0}
+    assert measurement.gate_value.query_p95_ms <= 80.0
