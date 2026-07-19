@@ -40,6 +40,65 @@ final class ServiceLaunchResolverTests: XCTestCase {
         XCTAssertEqual(spec.resourceRoot, environmentRoot.standardizedFileURL)
     }
 
+    func testRelativeEnvironmentRootIsRejectedWithoutFallback() throws {
+        let plistRoot = try makeRepositoryFixture()
+        defer { try? FileManager.default.removeItem(at: plistRoot) }
+        var bundledCalled = false
+
+        XCTAssertThrowsError(try MeetingServiceLaunchResolver.makeLaunchSpec(
+            environment: ["AI_MEETING_COPILOT_REPOSITORY_ROOT": "relative-repository"],
+            infoDictionary: [MeetingServiceLaunchResolver.infoDictionaryKey: plistRoot.path],
+            bundled: { bundledCalled = true; throw ProbeError.bundledCalled }
+        )) {
+            XCTAssertEqual($0 as? ServiceLaunchSpecError, .nonAbsolutePath)
+        }
+
+        XCTAssertFalse(bundledCalled)
+    }
+
+    func testRelativeInfoDictionaryRootIsRejectedWithoutBundledFallback() {
+        var bundledCalled = false
+
+        XCTAssertThrowsError(try MeetingServiceLaunchResolver.makeLaunchSpec(
+            environment: [:],
+            infoDictionary: [MeetingServiceLaunchResolver.infoDictionaryKey: "relative-repository"],
+            bundled: { bundledCalled = true; throw ProbeError.bundledCalled }
+        )) {
+            XCTAssertEqual($0 as? ServiceLaunchSpecError, .nonAbsolutePath)
+        }
+
+        XCTAssertFalse(bundledCalled)
+    }
+
+    func testEmptyEnvironmentRootUsesInfoDictionaryRoot() throws {
+        let root = try makeRepositoryFixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let spec = try MeetingServiceLaunchResolver.makeLaunchSpec(
+            environment: ["AI_MEETING_COPILOT_REPOSITORY_ROOT": ""],
+            infoDictionary: [MeetingServiceLaunchResolver.infoDictionaryKey: root.path],
+            bundled: { throw ProbeError.bundledCalled }
+        )
+
+        XCTAssertEqual(spec.resourceRoot, root.standardizedFileURL)
+    }
+
+    func testInvalidEnvironmentRootBlocksInfoDictionaryAndBundledFallback() throws {
+        let plistRoot = try makeRepositoryFixture()
+        defer { try? FileManager.default.removeItem(at: plistRoot) }
+        var bundledCalled = false
+
+        XCTAssertThrowsError(try MeetingServiceLaunchResolver.makeLaunchSpec(
+            environment: ["AI_MEETING_COPILOT_REPOSITORY_ROOT": "/missing/repository"],
+            infoDictionary: [MeetingServiceLaunchResolver.infoDictionaryKey: plistRoot.path],
+            bundled: { bundledCalled = true; throw ProbeError.bundledCalled }
+        )) {
+            XCTAssertEqual($0 as? ServiceLaunchSpecError, .serviceMissing)
+        }
+
+        XCTAssertFalse(bundledCalled)
+    }
+
     func testMissingInputsUseBundledSpec() throws {
         let resources = try makeBundledServiceFixture()
         defer { try? FileManager.default.removeItem(at: resources) }
