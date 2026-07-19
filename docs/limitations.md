@@ -39,6 +39,9 @@
   state is login-only; Release still requires a signed App and Data Protection Keychain.
 - Models are first-run downloads. A complete immutable set must pass license and hash checks before
   providers can start; runtime code is bundled and is never installed into Application Support.
+- The directly double-clickable `MeetingCopilot-Debug.app` is a current-Mac debug convenience. It
+  stores this repository's absolute path in its `Info.plist` and depends on the local source tree and
+  `.venv`; it is not portable, notarized, or suitable to copy to another Mac as a Release build.
 - Distribution requires a signed, notarized arm64 app plus a real macOS 14.2.x clean-machine run.
   The current archive is mechanically arm64-only at minOS 14.2 and passes strict local code-sign
   verification, but it is ad-hoc signed, has no TeamIdentifier, is rejected by Gatekeeper, and its

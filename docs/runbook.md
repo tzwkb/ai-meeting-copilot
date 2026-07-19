@@ -51,8 +51,9 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 
 ## Immediate use on the current development Mac
 
-1. In the delivery directory, double-click `启动会议助手.command`. The launcher supplies the source
-   environment required by `MeetingCopilot-Debug.app`; ordinary double-clicking the App does not.
+1. In the delivery directory, double-click `MeetingCopilot-Debug.app`. The App carries the current
+   Mac's debug repository root in its `Info.plist`, so Finder launch can start the local service
+   without a shell launcher.
 2. In Settings, select a Markdown Knowledge Root. The delivery's `我的知识库` directory can be used
    as a starting point.
 3. Select a separate meeting-output directory, such as the delivery's `会议纪要`; do not place output
@@ -63,9 +64,8 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 
 The delivery App is
 `/Users/spellbook/Documents/Codex/2026-07-17/wo/outputs/AI-Meeting-Copilot-MVP-交付/MeetingCopilot-Debug.app`.
-The launcher process and its source-root environment were smoke-tested. Accessibility observation of
-the App window was blocked because the Mac was locked, so this handoff does not claim that the window
-was visually verified.
+`启动会议助手.command` remains only as an optional diagnostic helper for source-root environment
+checks.
 
 ## Future Release first launch
 
