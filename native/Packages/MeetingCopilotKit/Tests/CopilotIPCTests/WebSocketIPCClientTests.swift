@@ -967,6 +967,15 @@ final class WebSocketIPCClientTests: XCTestCase {
         let events = await sink.events
         XCTAssertNil(checkpoint)
         XCTAssertTrue(events.isEmpty)
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+            XCTFail("deactivated restore should require reconnect")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_reconnect_required")
+            )
+        }
     }
 
     func testExplicitRecoveredMeetingResumeOwnsCheckpointRestore() async throws {
@@ -1008,6 +1017,15 @@ final class WebSocketIPCClientTests: XCTestCase {
         let events = await sink.events
         XCTAssertNil(checkpoint)
         XCTAssertTrue(events.isEmpty)
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+            XCTFail("cancelled restore should require reconnect")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_reconnect_required")
+            )
+        }
     }
 
     func testRecoveredMeetingServerErrorDropsLateCheckpointRestore() async throws {
@@ -1021,6 +1039,17 @@ final class WebSocketIPCClientTests: XCTestCase {
         try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
 
         await client.handleIncoming(.text(serverError("checkpoint_unavailable")))
+        for meetingID in ["meeting-overflow", "different-meeting"] {
+            do {
+                _ = try await client.resumeRecoveredMeeting(meetingID: meetingID)
+                XCTFail("restore failure should require reconnect")
+            } catch {
+                XCTAssertEqual(
+                    error as? WebSocketIPCClientError,
+                    .serverRejected("checkpoint_restore_reconnect_required")
+                )
+            }
+        }
         let eventCountAfterError = await sink.events.count
         let binaryCountAfterError = await transport.sent.filter(\.isBinary).count
         await client.handleIncoming(.text(checkpointRestored(
@@ -1102,7 +1131,30 @@ final class WebSocketIPCClientTests: XCTestCase {
             )]
         )
 
-        await client.cancelCheckpointRestore(token)
+        do {
+            try await client.waitForCheckpointRestore(
+                token,
+                timeout: .milliseconds(5),
+                pollInterval: .milliseconds(1)
+            )
+            XCTFail("missing checkpoint restore should time out")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_timeout")
+            )
+        }
+        for meetingID in ["meeting-overflow", "different-meeting"] {
+            do {
+                _ = try await client.resumeRecoveredMeeting(meetingID: meetingID)
+                XCTFail("timed-out restore should require reconnect")
+            } catch {
+                XCTAssertEqual(
+                    error as? WebSocketIPCClientError,
+                    .serverRejected("checkpoint_restore_reconnect_required")
+                )
+            }
+        }
         await client.handleIncoming(.text(checkpointRestored(
             sessionID: sessionID,
             ledgerGeneration: 2
@@ -1152,6 +1204,15 @@ final class WebSocketIPCClientTests: XCTestCase {
         let events = await sink.events
         XCTAssertNil(checkpoint)
         XCTAssertTrue(events.isEmpty)
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+            XCTFail("restore send failure should require reconnect")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_reconnect_required")
+            )
+        }
     }
 
     func testConnectResetDropsLateAutomaticCheckpointRestore() async throws {
@@ -1197,53 +1258,361 @@ final class WebSocketIPCClientTests: XCTestCase {
         XCTAssertTrue(restoredEvents.isEmpty)
     }
 
-    func testOldRestoreCancellationDoesNotClearReplacementOwner() async throws {
+    func testSecondRestoreIsRejectedWhileFirstTokenWaits() async throws {
         let sessionID = UUID()
         let client = WebSocketIPCClient(transport: RecordingWebSocketTransport())
         let oldToken = try await client.resumeRecoveredMeeting(
             meetingID: "meeting-overflow"
         )
-        _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
-
-        await client.cancelCheckpointRestore(oldToken)
-        await client.handleIncoming(.text(checkpointRestored(
-            sessionID: sessionID,
-            ledgerGeneration: 2
-        )))
-
-        let checkpoint = await client.checkpoint
-        XCTAssertEqual(checkpoint?.meetingID, "meeting-overflow")
-    }
-
-    func testOldRestoreOwnershipScopeCannotObserveReplacementRestore() async throws {
-        let sessionID = UUID()
-        let client = WebSocketIPCClient(transport: RecordingWebSocketTransport())
-        let operation = CompletionRecorder()
-        let oldToken = try await client.resumeRecoveredMeeting(
-            meetingID: "meeting-overflow"
-        )
-        _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+        let wait = Task {
+            try await client.waitForCheckpointRestore(
+                oldToken,
+                timeout: .seconds(1),
+                pollInterval: .milliseconds(1)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(5))
 
         do {
-            try await client.withCheckpointRestoreOwnership(oldToken) {
-                await operation.record()
-            }
-            XCTFail("stale restore ownership scope should be rejected")
+            _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+            XCTFail("a replacement restore must not overwrite the waiting owner")
         } catch {
             XCTAssertEqual(
                 error as? WebSocketIPCClientError,
-                .serverRejected("checkpoint_restore_inactive")
+                .serverRejected("checkpoint_restore_in_progress")
             )
         }
         await client.handleIncoming(.text(checkpointRestored(
             sessionID: sessionID,
             ledgerGeneration: 2
         )))
+        try await wait.value
 
-        let executed = await operation.completed
         let checkpoint = await client.checkpoint
-        XCTAssertFalse(executed)
         XCTAssertEqual(checkpoint?.meetingID, "meeting-overflow")
+    }
+
+    func testCompletedUnclaimedRestoreBlocksNewAttemptUntilExactTokenClaimsIt() async throws {
+        let sessionID = UUID()
+        let client = WebSocketIPCClient(transport: RecordingWebSocketTransport())
+        let token = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "different-meeting")
+            XCTFail("an unclaimed completed restore must keep exclusive ownership")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_in_progress")
+            )
+        }
+        try await client.waitForCheckpointRestore(
+            token,
+            timeout: .milliseconds(20),
+            pollInterval: .milliseconds(1)
+        )
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+            XCTFail("a consumed restore epoch must require reconnect")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_reconnect_required")
+            )
+        }
+
+        let checkpoint = await client.checkpoint
+        XCTAssertEqual(checkpoint?.meetingID, "meeting-overflow")
+    }
+
+    func testCheckpointWaitCompletesOnlyAfterRestoreEventSinkFinishes() async throws {
+        let sessionID = UUID()
+        let sink = BlockingEventSink()
+        let client = WebSocketIPCClient(
+            transport: RecordingWebSocketTransport(),
+            eventSink: { event in
+                if case .checkpointRestored = event {
+                    await sink.wait()
+                }
+            }
+        )
+        let token = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        let restored = checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )
+        let incoming = Task {
+            await client.handleIncoming(.text(restored))
+        }
+        await sink.waitUntilEntered()
+        let completion = CompletionRecorder()
+        let wait = Task {
+            try await client.waitForCheckpointRestore(
+                token,
+                timeout: .seconds(1),
+                pollInterval: .milliseconds(1)
+            )
+            await completion.record()
+        }
+
+        try await Task.sleep(for: .milliseconds(5))
+        let completedBeforeSink = await completion.completed
+        XCTAssertFalse(completedBeforeSink)
+        await sink.release()
+        await incoming.value
+        try await wait.value
+        let completedAfterSink = await completion.completed
+        XCTAssertTrue(completedAfterSink)
+    }
+
+    func testDeactivateDuringRestoreEventSinkCannotCompleteExpiredToken() async throws {
+        let sessionID = UUID()
+        let sink = BlockingEventSink()
+        let client = WebSocketIPCClient(
+            transport: RecordingWebSocketTransport(),
+            eventSink: { event in
+                if case .checkpointRestored = event {
+                    await sink.wait()
+                }
+            }
+        )
+        let token = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        let restored = checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )
+        let incoming = Task {
+            await client.handleIncoming(.text(restored))
+        }
+        await sink.waitUntilEntered()
+
+        await client.deactivateSession()
+        await sink.release()
+        await incoming.value
+        do {
+            try await client.waitForCheckpointRestore(
+                token,
+                timeout: .milliseconds(20),
+                pollInterval: .milliseconds(1)
+            )
+            XCTFail("deactivated processing token must not complete")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_reconnect_required")
+            )
+        }
+
+        let checkpoint = await client.checkpoint
+        XCTAssertNil(checkpoint)
+    }
+
+    func testReconnectStartsNewRestoreEpochAndDropsOldReceiveLoopRestore() async throws {
+        let sessionID = UUID()
+        let transport = EpochControlledWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) }
+        )
+        let firstConnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 1)
+        await transport.deliver(.text(ready()), generation: 1)
+        try await firstConnect.value
+        try await transport.waitForReceiver(generation: 1)
+        let expiredToken = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        do {
+            try await client.waitForCheckpointRestore(
+                expiredToken,
+                timeout: .milliseconds(5),
+                pollInterval: .milliseconds(1)
+            )
+            XCTFail("first connection restore should time out")
+        } catch {}
+
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 2)
+        await transport.deliver(.text(ready()), generation: 2)
+        try await reconnect.value
+        let currentToken = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        let currentWait = Task {
+            try await client.waitForCheckpointRestore(
+                currentToken,
+                timeout: .seconds(1),
+                pollInterval: .milliseconds(1)
+            )
+        }
+
+        await transport.deliver(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )), generation: 1)
+        try await Task.sleep(for: .milliseconds(5))
+        let checkpointAfterOldResponse = await client.checkpoint
+        XCTAssertNil(checkpointAfterOldResponse)
+        await transport.deliver(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 3
+        )), generation: 2)
+        try await currentWait.value
+
+        let checkpoint = await client.checkpoint
+        let restoredEvents = await sink.events.filter {
+            if case .checkpointRestored = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(checkpoint?.ledgerGeneration, 3)
+        XCTAssertEqual(restoredEvents.count, 1)
+        await client.close()
+    }
+
+    func testCloseInvalidatesBlockedConnectBeforeLateCompletion() async throws {
+        let transport = BlockedConnectWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        await transport.waitUntilConnectEntered()
+
+        await client.close()
+        await transport.releaseConnect()
+        do {
+            try await connect.value
+            XCTFail("a closed client must not be revived by late connect completion")
+        } catch is CancellationError {}
+
+        let state = await client.state
+        let sendCount = await transport.sentCount()
+        XCTAssertEqual(state, .disconnected)
+        XCTAssertEqual(sendCount, 0)
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+            XCTFail("close should require a fresh successful reconnect")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_reconnect_required")
+            )
+        }
+    }
+
+    func testReplaySendFailureDoesNotCommitRestoredCheckpoint() async throws {
+        let sessionID = UUID()
+        let transport = ReplayFailureWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) }
+        )
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        _ = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: [frame(
+                sequence: 11,
+                timestamp: 11 * AudioFrame.durationNanos
+            )]
+        )
+
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        let restoredEvents = await sink.events.filter {
+            if case .checkpointRestored = $0 { return true }
+            return false
+        }
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(restoredEvents.isEmpty)
+    }
+
+    func testReconnectWaitsForOldReplaySoBinaryCannotCrossConnectionEpoch() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        _ = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: [
+                frame(
+                    sequence: 11,
+                    timestamp: 11 * AudioFrame.durationNanos
+                ),
+                frame(
+                    sequence: 12,
+                    timestamp: 12 * AudioFrame.durationNanos
+                ),
+            ]
+        )
+        let restored = checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )
+        let incoming = Task {
+            await client.handleIncoming(.text(restored))
+        }
+        await transport.waitUntilReplayBlocked()
+
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let connectCountWhileReplayBlocked = await transport.connectCountValue()
+        XCTAssertEqual(connectCountWhileReplayBlocked, 0)
+        await transport.releaseReplay()
+        await incoming.value
+        try await reconnect.value
+
+        let binaryGenerations = await transport.recordedBinaryGenerations()
+        XCTAssertEqual(binaryGenerations, [1])
+        await client.close()
     }
 
     private func frame(sequence: UInt64, timestamp: UInt64) -> AudioFrame {
@@ -1315,6 +1684,10 @@ final class WebSocketIPCClientTests: XCTestCase {
     private func serverError(_ code: String) -> String {
         #"{"protocol_version":1,"type":"error","code":"\#(code)","message":"Command was rejected.","retryable":false}"#
     }
+
+    private func ready() -> String {
+        #"{"protocol_version":1,"type":"ready","service_version":"test"}"#
+    }
 }
 
 private extension WebSocketTransportMessage {
@@ -1337,6 +1710,175 @@ private actor EventRecorder {
 private actor CompletionRecorder {
     private(set) var completed = false
     func record() { completed = true }
+}
+
+private actor BlockingEventSink {
+    private var entered = false
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        entered = true
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func waitUntilEntered() async {
+        while !entered { await Task.yield() }
+    }
+
+    func release() {
+        released = true
+        let continuation = continuation
+        self.continuation = nil
+        continuation?.resume()
+    }
+}
+
+private actor EpochControlledWebSocketTransport: WebSocketTransporting {
+    private var generation = 0
+    private var receivers: [Int: [CheckedContinuation<WebSocketTransportMessage, Error>]] = [:]
+
+    func connect(endpoint _: URL, sessionToken _: Data) async throws {
+        generation += 1
+    }
+
+    func send(_: WebSocketTransportMessage) async throws {}
+
+    func receive() async throws -> WebSocketTransportMessage {
+        let receiveGeneration = generation
+        return try await withCheckedThrowingContinuation { continuation in
+            receivers[receiveGeneration, default: []].append(continuation)
+        }
+    }
+
+    func close() async {
+        let pending = receivers.values.flatMap { $0 }
+        receivers.removeAll()
+        pending.forEach { $0.resume(throwing: WebSocketTransportError.closed) }
+    }
+
+    func waitForReceiver(generation: Int) async throws {
+        for _ in 0..<1_000 {
+            if receivers[generation]?.isEmpty == false { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+
+    func deliver(_ message: WebSocketTransportMessage, generation: Int) {
+        guard var pending = receivers[generation], !pending.isEmpty else { return }
+        let continuation = pending.removeFirst()
+        receivers[generation] = pending
+        continuation.resume(returning: message)
+    }
+}
+
+private actor BlockedConnectWebSocketTransport: WebSocketTransporting {
+    private var connectEntered = false
+    private var connectReleased = false
+    private var connectContinuation: CheckedContinuation<Void, Never>?
+    private var sent: [WebSocketTransportMessage] = []
+
+    func connect(endpoint _: URL, sessionToken _: Data) async throws {
+        connectEntered = true
+        guard !connectReleased else { return }
+        await withCheckedContinuation { connectContinuation = $0 }
+    }
+
+    func send(_ message: WebSocketTransportMessage) async throws {
+        sent.append(message)
+    }
+
+    func receive() async throws -> WebSocketTransportMessage {
+        .text(#"{"protocol_version":1,"type":"ready","service_version":"test"}"#)
+    }
+
+    func close() async {}
+
+    func waitUntilConnectEntered() async {
+        while !connectEntered { await Task.yield() }
+    }
+
+    func releaseConnect() {
+        connectReleased = true
+        let continuation = connectContinuation
+        connectContinuation = nil
+        continuation?.resume()
+    }
+
+    func sentCount() -> Int { sent.count }
+}
+
+private actor ReplayFailureWebSocketTransport: WebSocketTransporting {
+    func connect(endpoint _: URL, sessionToken _: Data) async throws {}
+
+    func send(_ message: WebSocketTransportMessage) async throws {
+        if case .binary = message { throw WebSocketTransportError.closed }
+    }
+
+    func receive() async throws -> WebSocketTransportMessage {
+        throw WebSocketTransportError.closed
+    }
+
+    func close() async {}
+}
+
+private actor BlockedReplayReconnectTransport: WebSocketTransporting {
+    private var generation = 1
+    private var connectCount = 0
+    private var replayBlocked = false
+    private var replayReleased = false
+    private var replayContinuation: CheckedContinuation<Void, Never>?
+    private var binaryGenerations: [Int] = []
+    private var readyDelivered: Set<Int> = []
+    private var receiveContinuations: [CheckedContinuation<WebSocketTransportMessage, Error>] = []
+
+    func connect(endpoint _: URL, sessionToken _: Data) async throws {
+        connectCount += 1
+        generation += 1
+    }
+
+    func send(_ message: WebSocketTransportMessage) async throws {
+        guard case .binary = message else { return }
+        replayBlocked = true
+        if !replayReleased {
+            await withCheckedContinuation { replayContinuation = $0 }
+        }
+        binaryGenerations.append(generation)
+    }
+
+    func receive() async throws -> WebSocketTransportMessage {
+        if !readyDelivered.contains(generation) {
+            readyDelivered.insert(generation)
+            return .text(
+                #"{"protocol_version":1,"type":"ready","service_version":"test"}"#
+            )
+        }
+        return try await withCheckedThrowingContinuation {
+            receiveContinuations.append($0)
+        }
+    }
+
+    func close() async {
+        let pending = receiveContinuations
+        receiveContinuations.removeAll()
+        pending.forEach { $0.resume(throwing: WebSocketTransportError.closed) }
+    }
+
+    func waitUntilReplayBlocked() async {
+        while !replayBlocked { await Task.yield() }
+    }
+
+    func releaseReplay() {
+        replayReleased = true
+        let continuation = replayContinuation
+        replayContinuation = nil
+        continuation?.resume()
+    }
+
+    func connectCountValue() -> Int { connectCount }
+    func recordedBinaryGenerations() -> [Int] { binaryGenerations }
 }
 
 private actor RecordingWebSocketTransport: WebSocketTransporting {

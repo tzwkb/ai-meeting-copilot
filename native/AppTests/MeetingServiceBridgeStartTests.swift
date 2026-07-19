@@ -405,13 +405,8 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
                 pcmS16LE: Data(repeating: 0, count: 640)
             )]
         )
-        let serial = await bridge.currentCheckpointRestoredEventSerial()
-
         do {
-            try await bridge.waitForCheckpointRestored(
-                after: serial,
-                restoreToken: token
-            )
+            try await bridge.waitForCheckpointRestore(token)
             XCTFail("missing checkpoint restore should time out")
         } catch MeetingSessionError.checkpointDeadlineExceeded {}
 

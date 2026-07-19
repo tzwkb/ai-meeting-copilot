@@ -110,7 +110,6 @@ actor MeetingServiceBridge: MeetingSessionServicing {
     private var sessionID: UUID?
     private var recoverable: [CopilotFeature.RecoverableMeeting] = []
     private var recoverableRevision: UInt64 = 0
-    private var checkpointRestoredEventSerial: UInt64 = 0
     private var completedLifecycleOperationIDs: [String] = []
 
     init(eventSink: @escaping IPCEventSink) {
@@ -136,8 +135,6 @@ actor MeetingServiceBridge: MeetingSessionServicing {
             if let operationID = value.operationID {
                 recordLifecycleCompletion(operationID)
             }
-        case .checkpointRestored:
-            checkpointRestoredEventSerial &+= 1
         default:
             break
         }
@@ -264,9 +261,8 @@ actor MeetingServiceBridge: MeetingSessionServicing {
 
     func resumeRecoveredMeeting(id: String) async throws {
         let client = try requireClient()
-        let serial = checkpointRestoredEventSerial
         let token = try await client.resumeRecoveredMeeting(meetingID: id)
-        try await waitForCheckpointRestored(after: serial, restoreToken: token)
+        try await waitForCheckpointRestore(token)
     }
 
     func archiveRecoveredMeeting(id: String) async throws {
@@ -280,25 +276,12 @@ actor MeetingServiceBridge: MeetingSessionServicing {
         throw MeetingSessionError.service("recovery_archive_timeout")
     }
 
-    func currentCheckpointRestoredEventSerial() -> UInt64 {
-        checkpointRestoredEventSerial
-    }
-
-    func waitForCheckpointRestored(after serial: UInt64) async throws {
-        for _ in 0..<75 {
-            if checkpointRestoredEventSerial > serial { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw MeetingSessionError.checkpointDeadlineExceeded
-    }
-
-    func waitForCheckpointRestored(
-        after serial: UInt64,
-        restoreToken: CheckpointRestoreToken
-    ) async throws {
+    func waitForCheckpointRestore(_ restoreToken: CheckpointRestoreToken) async throws {
         let client = try requireClient()
-        try await client.withCheckpointRestoreOwnership(restoreToken) { [self] in
-            try await waitForCheckpointRestored(after: serial)
+        do {
+            try await client.waitForCheckpointRestore(restoreToken)
+        } catch WebSocketIPCClientError.serverRejected("checkpoint_restore_timeout") {
+            throw MeetingSessionError.checkpointDeadlineExceeded
         }
     }
 
@@ -1132,8 +1115,6 @@ final class MeetingRuntimeController {
                     lastContextFinal: checkpoint.lastContextFinal,
                     lastSuggestion: checkpoint.lastSuggestion
                 )
-                let serial = await bridge.currentCheckpointRestoredEventSerial()
-                guard isCurrentRuntime(generation) else { return }
                 let restoreToken = try await client.resumeCheckpoint(
                     command,
                     sessionID: sessionID,
@@ -1143,10 +1124,7 @@ final class MeetingRuntimeController {
                     await client.cancelCheckpointRestore(restoreToken)
                     return
                 }
-                try await bridge.waitForCheckpointRestored(
-                    after: serial,
-                    restoreToken: restoreToken
-                )
+                try await bridge.waitForCheckpointRestore(restoreToken)
                 guard isCurrentRuntime(generation) else { return }
                 if sessionController?.state == .paused {
                     let operationID = "recovery-pause-\(UUID().uuidString.lowercased())"
