@@ -53,11 +53,13 @@ The wire identity remains `launch_fallback` for protocol compatibility. The user
 2. Send a uniquely identified heartbeat immediately after it.
 3. Wait for the matching `heartbeat_ack`. Python processes commands from this connection in order, so the ACK proves the preceding start command has completed.
 4. If no error preceded the ACK, return accepted.
-5. If every error preceding the ACK is `knowledge_index_not_ready`, clear that transient result, briefly yield, and retry with the same session UUID.
+5. If every error preceding the ACK is `knowledge_index_not_ready`, clear that transient result, wait 50 milliseconds, and retry with the same session UUID.
 6. If any other error preceded the ACK, fail immediately with that server code.
 7. If acceptance has not occurred within 60 seconds, fail with `knowledge_index_start_timeout`.
 
 Transient readiness errors used by the barrier do not reach the UI event sink and do not mark the suggestion state degraded. Other errors continue through the existing event path.
+
+If the transport or protocol fails while this barrier is pending, that start attempt fails as `session_start_transport_lost`. The IPC client suppresses its normal automatic recovery callback for this one state, so startup failure and service recovery cannot concurrently replace the same runtime. The user can start again after deterministic teardown.
 
 `MeetingServiceBridge` stores its session ID and calls `activateSession` only after the barrier succeeds. `MeetingSessionController` already starts capture after `service.startSession` returns, so no capture begins while indexing or after a rejected start. If startup fails, `abortSession` is a no-op because the bridge has not published a session ID.
 
@@ -72,6 +74,7 @@ Transient readiness errors used by the barrier do not reach the UI event sink an
 5. Keep the error code visible as diagnostic status without retaining a degraded suggestion card.
 
 Recovery is idempotent. Repeated terminal events cannot start multiple teardown operations.
+The recovery single-flight state also participates in every meeting and configuration action guard, and shutdown waits for it, so MainActor reentrancy cannot admit a new session while an older teardown is awaiting IPC or process cleanup.
 
 ## State flow
 
@@ -113,6 +116,8 @@ Legacy index directories are not deleted by production startup. The known stale 
 - Transient readiness errors are not delivered to the UI sink.
 - Any other server error fails immediately and leaves audio sending inactive.
 - Timeout and cancellation leave the client without an active session.
+- A pending-start transport failure returns `session_start_transport_lost`, leaves audio inactive, and does not invoke concurrent automatic recovery.
+- The Python gateway emits a rejected-start error before acknowledging the immediately following heartbeat on the ordered connection.
 
 ### Feature and app tests
 
@@ -120,14 +125,16 @@ Legacy index directories are not deleted by production startup. The known stale 
 - A rejected start never starts capture and invokes only a no-op abort.
 - A terminal session-desynchronization error stops capture, clears replay, and returns controls to idle.
 - Repeated terminal errors perform only one teardown.
+- Starting controls expose only a disabled Starting action; Pause, Draft now, and End remain absent.
 
 ### End-to-end validation
 
 - Launch the rebuilt app against the real E5/Qdrant debug profile.
 - Press Start immediately after launch.
 - Observe Starting while the index scan runs and Active only after acceptance.
-- Confirm no `knowledge_index_not_ready`, `session_not_active`, or `session_mismatch` remains in the latest meeting path.
+- A transient `knowledge_index_not_ready` may appear in content-free service metrics while the barrier retries; confirm it never reaches the UI and that no audio frame is rejected with `session_not_active` or lifecycle command with `session_mismatch`.
 - Force a draft from a WorldQuant question and verify evidence resolves to the imported sublibrary.
+- Require the first complete usable draft latency displayed by the App to be at most 2,000 ms.
 - End the meeting and verify the UI returns to idle and a Markdown meeting record is saved.
 - Relaunch the app and verify the same root UUID and index directory are reused without full embedding.
 
@@ -138,4 +145,5 @@ Legacy index directories are not deleted by production startup. The known stale 
 - The current local knowledge root reuses one UUID across app restarts.
 - The active index still reports 12 documents and 119 vector points before incremental changes.
 - Start, Draft now, Pause/Resume, and End work in one real local session.
+- The first complete usable draft in the real smoke is produced within 2,000 ms.
 - Focused Swift tests, the full Swift package suite, Python tests affected by identity contracts, app build, code signing, and real local smoke tests pass.
