@@ -992,6 +992,8 @@ public struct NativeIntegrationFailureReport: Codable, Sendable, Equatable {
             switch credentialError {
             case .keychain:
                 errorCode = "credential_store_unavailable"
+            case .localFileUnavailable:
+                errorCode = "credential_store_unavailable"
             case .invalidResult:
                 errorCode = "credential_store_invalid_result"
             }

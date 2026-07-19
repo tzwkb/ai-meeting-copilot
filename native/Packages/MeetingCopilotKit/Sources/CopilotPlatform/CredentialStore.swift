@@ -14,6 +14,7 @@ public struct CredentialReference: Hashable, Sendable {
 
 public enum CredentialStoreError: Error, Sendable, Equatable {
     case keychain(OSStatus)
+    case localFileUnavailable
     case invalidResult
 }
 
