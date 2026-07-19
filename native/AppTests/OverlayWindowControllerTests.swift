@@ -49,6 +49,31 @@ final class OverlayWindowControllerTests: XCTestCase {
         XCTAssertLessThanOrEqual(window.frame.maxY, screenB.maxY)
     }
 
+    func testExpansionCapsWidthToLatestVisibleFrame() throws {
+        let screenA = NSRect(x: 100, y: 100, width: 1_000, height: 700)
+        let screenB = NSRect(x: 1_400, y: 200, width: 480, height: 400)
+        var activeVisible = screenA
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            visibleFrameProvider: { _ in activeVisible }
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        window.setFrame(
+            NSRect(x: screenA.minX, y: screenA.maxY - 260, width: 700, height: 260),
+            display: false
+        )
+        activeVisible = screenB
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(window.frame.width, screenB.width, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(window.frame.minX, screenB.minX)
+        XCTAssertLessThanOrEqual(window.frame.maxX, screenB.maxX)
+    }
+
     func testExpansionClampsEntireFrameWhenTopAnchorCannotFit() throws {
         let visible = NSRect(x: 100, y: 120, width: 600, height: 700)
         let model = SuggestionOverlayModel()

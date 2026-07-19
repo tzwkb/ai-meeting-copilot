@@ -190,6 +190,7 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
         )
         let previousTop = window.frame.maxY
         var frame = window.frame
+        frame.size.width = min(max(frame.width, window.minSize.width), visible.width)
         frame.size.height = targetHeight
         frame.origin.y = previousTop - targetHeight
         frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
