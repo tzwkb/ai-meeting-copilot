@@ -29,6 +29,14 @@
   authorized matrix is completed.
 - The app has no hidden screen-share, camera, autonomous-speaking, message-sending, Accessibility,
   or Automation behavior.
+- Avatar generation, voice cloning, autonomous speaking, and autonomous message sending are out of
+  scope. The user must review and deliver every suggestion.
+- The current Debug/source-debug credential is plaintext at the fixed path
+  `~/Library/Application Support/AI-Meeting-Copilot/Credentials/deepseek.key`. Its container and
+  parent directory are current-effective-user `0700`, and the regular file is current-effective-user
+  `0600`, but any process running as the same UID can read it. This local-file backend is not a
+  Release credential design. The project custom Keychain has been deleted and default/search-list
+  state is login-only; Release still requires a signed App and Data Protection Keychain.
 - Models are first-run downloads. A complete immutable set must pass license and hash checks before
   providers can start; runtime code is bundled and is never installed into Application Support.
 - Distribution requires a signed, notarized arm64 app plus a real macOS 14.2.x clean-machine run.
@@ -37,24 +45,32 @@
   clean-machine smoke stops at `bundled service missing`. `release-locks` is fail-closed because the
   final runtime profile and distribution map do not exist. These results do not constitute a
   distributable release.
-- The current Swift package suite passes 197 tests with zero failures; Xcode `build-for-testing` and
-  Release build pass. The app-hosted UI run does not execute a test case: `MeetingCopilotUITests-Runner`
+- The fresh regression passes Python 1160 tests with 7 skipped and 2 warnings, Ruff, strict mypy over
+  110 files, an unchanged 127-package uv lock, Swift 216 tests with zero failures, Xcode Debug
+  `build-for-testing`, Xcode Release build, and `git diff --check`. The app-hosted UI run does not
+  execute a test case: `MeetingCopilotUITests-Runner`
   starts, then exits 65 after 65.72 seconds with `Timed out while enabling automation mode`; xcresult
   records 0 passed and one runner initialization failure. This is an unresolved validation-environment
   gap, not an Xcode test pass or a product release result.
-- Source-debug Attempt 27 reached 97 of 100 complete, non-degraded responses within two seconds at
-  `285.521209 ms` p50 and `853.623209 ms` p95. Initial LLM attempt/success coverage was 100/100,
-  all ten no-evidence turns avoided false positives, and three evidence turns missed retrieval. It
-  remains `provisional_unvalidated` and `release_eligible=false`.
+- The delivery launcher and App process/source-root environment smoke passed. Accessibility window
+  observation was blocked because the Mac was locked; no visible-window or interactive UI success is
+  claimed from that observation.
+- The fresh local-file source-debug runtime smoke reached 100 of 100 complete, non-degraded responses
+  within two seconds at `260.730958 ms` p50 and `841.292667 ms` p95. Initial LLM attempt/success
+  coverage was 100%/98%; evidence misses, no-evidence false positives, fabricated citations, scanner
+  findings, stale UI updates, and recorded protocol anomalies were zero. It remains
+  `provisional_unvalidated` and `release_eligible=false`.
 - The native report's duplicate/incomplete/late/orphan suggestion counters observe events after
   the WebSocket UI freshness filter. A zero count proves no anomaly reached the recorder; it is not
   a packet-level proof that the service never emitted an obsolete late event.
-- The corrected strict two-hour soak passed with 242/242 samples, 5/5 warmups, 240/240 workload
+- No current-tree two-hour soak was run. The older corrected strict two-hour soak is historical only:
+  it passed with 242/242 samples, 5/5 warmups, 240/240 workload
   turns, native/service RSS slopes `0.003770` / `0.040026 MiB/min`, zero queue growth, zero orphan
   connections, and attested service exit/cleanup. It used a fake deterministic workload and is not
   evidence of real-endpoint latency, platform capture behavior, or signed-bundle durability. It pins
   the native driver and records source-fixture/service process identity, but does not cryptographically
-  bind the complete Python source tree, runtime profile, or schemas.
+  bind the complete Python source tree, runtime profile, or schemas. A fresh two-hour soak is deferred
+  stability/release-hardening work and is not an immediate Debug-use blocker.
 - IPC has no separate initial-knowledge-index-ready event. Session start is guarded by runtime
   readiness, and validation uses an ordered start/heartbeat barrier plus per-turn SourceRef audits;
   this attests readiness without a fixed delay, but it does not expose detailed indexing progress.

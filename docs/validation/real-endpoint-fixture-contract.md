@@ -88,7 +88,7 @@ Both the Python launcher and native driver validate the manifest and assets.
 The gate blocks or fails when the manifest is missing, the measured count or
 configured distribution differs, a file is unsafe, consent cannot be
 validated, audio/knowledge bytes differ, the remote final is absent, or the
-real runtime/model/Keychain prerequisites are unavailable. A deterministic
+real runtime/model/credential prerequisites are unavailable. A deterministic
 fixture cannot replace this evidence.
 
 The IPC has no separate initial-index-ready event, so the driver does not
@@ -141,13 +141,32 @@ the source-debug ASR, embedding, and vector-store expectations from the
 schema-validated debug runtime profile. Stable but incorrect `wrong-*`
 identities are rejected just like identity drift.
 
-Authorized credentialed diagnostics use an isolated temporary Keychain. The
-credential is inserted interactively into one generic-password item trusted by
-the fixed native driver; it is never passed as a command-line value. The login
-Keychain is restored as default before the runner launches. Exit and interrupt
-cleanup restore the login-only Keychain search list and delete the temporary
-Keychain, and the operator verifies both conditions after the run. Reports and
-native failure artifacts remain content-free.
+Authorized source-debug diagnostics select the non-secret
+`credential_source: local_file`. The credential is plaintext only at the fixed
+path `~/Library/Application Support/AI-Meeting-Copilot/Credentials/deepseek.key`.
+The `AI-Meeting-Copilot` container and `Credentials` parent must be directories
+owned by the current effective user with mode `0700`; the target must be a
+regular non-symlink file owned by that user with mode `0600` and size 1...16384
+bytes. The runner checks only this metadata. The fixed native Debug driver reads
+the value and reuses the one-shot stdin envelope to the Python service. A
+same-UID process can still read the plaintext file, so this is diagnostic
+containment rather than encrypted credential storage.
+
+The stdin-only provisioner is run from the repository root as follows; the key
+must be supplied interactively on stdin and never as an argument or environment
+variable:
+
+```bash
+python-service/.venv/bin/python -I -B scripts/dev/store-diagnostic-credential.py
+```
+
+The key must never enter Git, argv, environment variables, UserDefaults,
+WebSocket messages, logs, reports, or the delivery directory. `local_file` is
+Debug/source-debug only. A Release build and `bundled_release` reject it before
+credential read or service launch; Release remains Keychain-only and requires a
+signed App plus Data Protection Keychain. The project-specific custom Keychain
+has been deleted, while the user's default Keychain and search list remain
+login-only. Reports and native failure artifacts remain content-free.
 
 Native raw success and failure reports are written only inside a fresh temporary
 directory. The sensitive-artifact scanner covers both repository runtime

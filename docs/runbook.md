@@ -1,9 +1,9 @@
 # AI Meeting Copilot runbook
 
-Release status: an arm64-only minOS 14.2 archive can be produced and passes strict local ad-hoc
-code-sign verification, but the final runtime profile and bundled service are absent. Gatekeeper
-rejects the ad-hoc archive and clean-machine smoke stops at `bundled service missing`; no
-signed/notarized clean-machine release is claimed.
+Immediate-use status: the supplied Debug App is usable on the current development Mac through the
+delivery launcher. This is a source-backed Debug workflow, not a distributable Release. The existing
+arm64-only minOS 14.2 archive remains ad-hoc signed, Gatekeeper rejects it, and its clean-machine
+smoke stops at `bundled service missing`; no signed/notarized clean-machine release is claimed.
 
 ## Source development (Debug only)
 
@@ -12,6 +12,25 @@ Source launch is an explicit opt-in. Set
 environment; the app does not infer a source checkout from build paths. The service must be launched
 with the checked-in Debug/source profile and must report `provisional_unvalidated`. Settings shows an
 orange development-runtime banner while this profile is active.
+
+The Debug credential is plaintext at the fixed path
+`~/Library/Application Support/AI-Meeting-Copilot/Credentials/deepseek.key`. The
+`AI-Meeting-Copilot` container and `Credentials` directory must both be owned by the current
+effective user with mode `0700`; the regular, non-symlink file must have the same owner and mode
+`0600`. This protects it from other user accounts, but any process running as the same UID can read
+it. Provision or replace it interactively from the repository root; the tool reads one value from
+stdin and never accepts the key in argv or environment variables:
+
+```bash
+python-service/.venv/bin/python -I -B scripts/dev/store-diagnostic-credential.py
+```
+
+The key must never enter Git, argv, environment variables, UserDefaults, WebSocket messages, logs,
+reports, or the delivery directory. `local_file` is allowed only in Debug/source-debug. Release
+rejects it before credential read or service launch, remains Keychain-only, and requires a signed
+App plus Data Protection Keychain before distribution. The project-specific custom Keychain has
+been deleted; the user default Keychain and search list are login-only. Do not reset or alter the
+login Keychain.
 
 The checked-in Debug profile selects Whisper.cpp `large-v3-turbo-q5_0` on Metal, the locked
 `intfloat/multilingual-e5-small` ONNX artifact, and `qdrant-client-local`. Whisper buffers 20-ms
@@ -30,7 +49,25 @@ Release accepts only a bundled `final_validated` runtime. It rejects source/sour
 modes and `--debug-source-profile`. Debug startup and real-model smokes establish execution only;
 they do not establish formal ASR quality, retrieval quality, or a real 1-2 second response SLA.
 
-## First launch
+## Immediate use on the current development Mac
+
+1. In the delivery directory, double-click `启动会议助手.command`. The launcher supplies the source
+   environment required by `MeetingCopilot-Debug.app`; ordinary double-clicking the App does not.
+2. In Settings, select a Markdown Knowledge Root. The delivery's `我的知识库` directory can be used
+   as a starting point.
+3. Select a separate meeting-output directory, such as the delivery's `会议纪要`; do not place output
+   under the Knowledge Root.
+4. Manually allow microphone and system-audio/screen-recording permissions when macOS asks.
+5. Start the meeting from the App. The App suggests text only; the user remains the speaker and
+   sender.
+
+The delivery App is
+`/Users/spellbook/Documents/Codex/2026-07-17/wo/outputs/AI-Meeting-Copilot-MVP-交付/MeetingCopilot-Debug.app`.
+The launcher process and its source-root environment were smoke-tested. Accessibility observation of
+the App window was blocked because the Mac was locked, so this handoff does not claim that the window
+was visually verified.
+
+## Future Release first launch
 
 1. Install the notarized app under `/Applications` and let Gatekeeper assess it.
 2. Grant microphone and approved system-audio capture permissions when macOS asks. The app does
@@ -40,15 +77,9 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 4. Review every displayed model license ID, license-text SHA-256, and canonical link. Accept each
    separately. The bundled service downloads at most two artifacts concurrently, verifies the
    immutable manifest, and activates the complete set atomically.
-5. Enter the LLM API credential in the native credential flow. The native app sends it through the
-   dedicated stdin envelope; it is held only in service memory and is never written to logs.
-
-For an authorized source-debug real-endpoint diagnostic, create an isolated temporary Keychain,
-make it the search/default Keychain only for credential insertion, and grant the fixed native driver
-access to that one generic-password item. Before launching the runner, restore the login Keychain as
-default. An exit/interrupt trap must restore the login-only search list and delete the temporary
-Keychain. Verify both the search list and temporary-Keychain absence after the run. Never put the
-credential in source files, command-line arguments, shell history, fixtures, reports, or logs.
+5. Enter the LLM API credential in the signed App's future Data Protection Keychain flow. The native
+   app sends it through the dedicated stdin envelope; it is held only in service memory and is never
+   written to logs.
 
 ## Meetings
 
@@ -100,17 +131,25 @@ stored only in the selected Markdown output after autosave.
 
 ## Current source-debug evidence
 
-Authorized Attempt 27 completed 100 measured turns with `97.0%` non-degraded completion,
-`285.521209 ms` p50, and `853.623209 ms` p95 to the first complete speakable suggestion. Initial
-LLM attempt and success coverage were both `100.0%`; all ten no-evidence turns rejected external
-evidence, and fabricated citations, scanner findings, stale UI updates, and recorded protocol
-anomalies were zero. Three evidence turns missed the provisional retrieval gate. The report is
-`passed_provisional_real_endpoint`, `runtime_validation_status=provisional_unvalidated`, and
-`release_eligible=false`. It is diagnostic evidence only. The corrected strict two-hour soak passed:
-7200.234 sampled seconds, 242/242 samples, 5/5 warmups, 240/240 workload turns, native/service RSS
-slopes `0.003770` / `0.040026 MiB/min`, zero queue growth, and zero orphan connections, with service
-exit and cleanup attested. This fake workload is release-soak eligible but not release-latency
-eligible. Signed/notarized clean-machine evidence remains a separate gate.
+The fresh local-file real-endpoint runtime smoke completed 100/100 measured turns with complete,
+non-degraded suggestions within two seconds, `260.730958 ms` p50, and `841.292667 ms` p95. Initial
+LLM attempt coverage was `100.0%` and initial success coverage was `98.0%`. Evidence misses,
+no-evidence false positives, fabricated citations, scanner findings, stale UI updates, and recorded
+protocol anomalies were all zero. The report is `passed_provisional_real_endpoint`, `fake=false`,
+`launch_mode=source_debug`, `runtime_validation_status=provisional_unvalidated`, and
+`release_eligible=false`. This approximately seven-minute run is runtime-smoke evidence only.
+
+Fresh regression results on this tree are Python `1160 passed / 7 skipped / 2 warnings`, Ruff clean,
+strict mypy over 110 source files, an unchanged valid uv lock with 127 packages, Swift `216 passed /
+0 failed`, passing Xcode Debug `build-for-testing`, passing Xcode Release build, and passing
+`git diff --check`.
+
+No current-tree two-hour soak was run because immediate Debug use was prioritized. The older strict
+two-hour fake-workload soak remains historical evidence only: 7200.234 sampled seconds, 242/242
+samples, 5/5 warmups, 240/240 workload turns, native/service RSS slopes `0.003770` / `0.040026
+MiB/min`, zero queue growth, and zero orphan connections, with service exit and cleanup attested. A
+new current-tree soak is deferred stability/release-hardening work, not an immediate-use blocker.
+Signed/notarized clean-machine evidence remains a separate Release gate.
 
 ## Uninstall
 
