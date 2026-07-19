@@ -33,3 +33,9 @@ models/
 **/__pycache__/
 *.py[cod]
 qdrant_data/
+/MeetingCopilot-Debug.app/
+/我的知识库/*
+!/我的知识库/README.md
+!/我的知识库/常见问题-示例.md
+/会议纪要/*
+!/会议纪要/README.md

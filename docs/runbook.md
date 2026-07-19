@@ -1,7 +1,7 @@
 # AI Meeting Copilot runbook
 
-Immediate-use status: the supplied Debug App is usable on the current development Mac through the
-delivery launcher. This is a source-backed Debug workflow, not a distributable Release. The existing
+Immediate-use status: the supplied Debug App is usable on the current development Mac by opening it
+directly from the repository root. This is a source-backed Debug workflow, not a distributable Release. The existing
 arm64-only minOS 14.2 archive remains ad-hoc signed, Gatekeeper rejects it, and its clean-machine
 smoke stops at `bundled service missing`; no signed/notarized clean-machine release is claimed.
 
@@ -51,21 +51,19 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 
 ## Immediate use on the current development Mac
 
-1. In the delivery directory, double-click `MeetingCopilot-Debug.app`. The App carries the current
+1. In the repository root, double-click `MeetingCopilot-Debug.app`. The App carries the current
    Mac's debug repository root in its `Info.plist`, so Finder launch can start the local service
    without a shell launcher.
-2. In Settings, select a Markdown Knowledge Root. The delivery's `我的知识库` directory can be used
+2. In Settings, select a Markdown Knowledge Root. The repository's `我的知识库` directory can be used
    as a starting point.
-3. Select a separate meeting-output directory, such as the delivery's `会议纪要`; do not place output
+3. Select a separate meeting-output directory, such as the repository's `会议纪要`; do not place output
    under the Knowledge Root.
 4. Manually allow microphone and system-audio/screen-recording permissions when macOS asks.
 5. Start the meeting from the App. The App suggests text only; the user remains the speaker and
    sender.
 
-The delivery App is
-`/Users/spellbook/Documents/Codex/2026-07-17/wo/outputs/AI-Meeting-Copilot-MVP-交付/MeetingCopilot-Debug.app`.
-`启动会议助手.command` remains only as an optional diagnostic helper for source-root environment
-checks.
+The current App is
+`/Users/spellbook/Desktop/AI-Meeting-Copilot/MeetingCopilot-Debug.app`.
 
 ## Future Release first launch
 

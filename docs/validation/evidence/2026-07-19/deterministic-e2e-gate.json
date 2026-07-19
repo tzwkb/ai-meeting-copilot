@@ -1,0 +1,29 @@
+{
+  "diagnostic_performance": {
+    "deadline_success_percent": 100.0,
+    "full_path_p50_ms": 14.339333,
+    "full_path_p95_ms": 16.203041,
+    "gaps": [
+      "diagnostic_stage_missing:query_embedding",
+      "diagnostic_stage_missing:qdrant",
+      "diagnostic_stage_missing:meeting_memory_45m",
+      "diagnostic_stage_missing:meeting_memory_2h",
+      "diagnostic_stage_missing:context_assembly",
+      "diagnostic_stage_missing:ipc_recovery",
+      "diagnostic_stage_missing:model_readiness",
+      "diagnostic_stage_missing:incremental_update"
+    ],
+    "regressions": [],
+    "stage_p95_ms": {},
+    "status": "incomplete",
+    "timing_origin": "swift_native"
+  },
+  "failed_job_ids": [],
+  "fake": true,
+  "measured_repetitions": 100,
+  "reasons": [],
+  "release_latency_eligible": false,
+  "release_latency_status": "ineligible_fake",
+  "schema_version": 1,
+  "status": "passed_deterministic"
+}

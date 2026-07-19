@@ -1,0 +1,173 @@
+{
+  "schema_version": 1,
+  "date": "2026-07-19",
+  "branch": "feat/meeting-copilot-mvp",
+  "status": "source_mvp_provisionally_validated_not_release_eligible",
+  "runtime": {
+    "launch_mode": "source_debug",
+    "validation_status": "provisional_unvalidated",
+    "release_eligible": false
+  },
+  "tests": {
+    "python": {
+      "passed": 1160,
+      "failed": 0,
+      "skipped": 7,
+      "warnings": 2,
+      "ruff": "passed",
+      "strict_mypy_source_files": 110,
+      "uv_lock_packages": 127
+    },
+    "fault_and_checkpoint": {
+      "passed": 28,
+      "failed": 0
+    },
+    "swift_package": {
+      "passed": 216,
+      "failed": 0,
+      "build": "passed"
+    },
+    "xcode": {
+      "build_for_testing": "passed",
+      "release_build": "passed",
+      "archive": "passed",
+      "app_hosted_tests": "failed_runner_initialization",
+      "app_hosted_test_exit_code": 65,
+      "app_hosted_test_elapsed_seconds": 65.72,
+      "app_hosted_passed": 0,
+      "runner_initialization_failures": 1,
+      "reason": "timed_out_enabling_automation_mode"
+    }
+  },
+  "real_endpoint": {
+    "evidence_scope": "current_local_file_runtime_smoke",
+    "current_tree": true,
+    "credential_source": "local_file",
+    "status": "passed_provisional_real_endpoint",
+    "fake": false,
+    "launch_mode": "source_debug",
+    "runtime_validation_status": "provisional_unvalidated",
+    "release_eligible": false,
+    "measured_turns": 100,
+    "complete_nondegraded_within_two_seconds": 100,
+    "p50_ms": 260.730958,
+    "p95_ms": 841.292667,
+    "initial_llm_attempts": 100,
+    "initial_llm_successes": 98,
+    "no_evidence_false_positives": 0,
+    "evidence_misses": 0,
+    "fabricated_citations": 0,
+    "scanner_findings": 0,
+    "stale_ui_updates": 0,
+    "recorded_protocol_anomalies": 0
+  },
+  "deterministic_e2e": {
+    "status": "passed_deterministic",
+    "fake": true,
+    "measured_turns": 100,
+    "complete_nondegraded": 100,
+    "p50_ms": 14.339333,
+    "p95_ms": 16.203041,
+    "missing_stage_diagnostics": 8,
+    "release_latency_eligible": false
+  },
+  "soak": {
+    "current_tree_executed": false,
+    "current_tree_status": "not_run_deferred",
+    "evidence_scope": "historical_prior_tree_only",
+    "immediate_debug_use_blocker": false,
+    "deferred_work": "stability_and_release_hardening",
+    "historical_result": {
+      "status": "passed_soak",
+      "fake": true,
+      "sampled_elapsed_seconds": 7200.233575958,
+      "wall_clock_elapsed_seconds": 7201.218547708,
+      "observed_samples": 242,
+      "expected_samples": 242,
+      "warmups_successful": 5,
+      "warmups_expected": 5,
+      "workload_turns_successful": 240,
+      "workload_turns_expected": 240,
+      "native_rss_slope_mib_min": 0.003770436393,
+      "service_rss_slope_mib_min": 0.040026282632,
+      "queue_growth": 0,
+      "orphan_connections": 0,
+      "service_exit_attested": true,
+      "native_driver_hash_pinned": true,
+      "complete_service_source_tree_hash_attested": false,
+      "release_soak_eligible_for_historical_tree": true,
+      "release_latency_eligible": false
+    }
+  },
+  "current_handoff": {
+    "launcher_process_source_environment_smoke": "passed",
+    "ordinary_app_double_click_has_source_environment": false,
+    "ui_accessibility_observation": "blocked_mac_locked",
+    "app_window_observed": false,
+    "validation_process_orphans": 0,
+    "credential_metadata": {
+      "path": "~/Library/Application Support/AI-Meeting-Copilot/Credentials/deepseek.key",
+      "container_mode": "0700",
+      "parent_mode": "0700",
+      "file_mode": "0600",
+      "owner_uid": 501,
+      "effective_uid": 501,
+      "file_type": "regular",
+      "same_uid_processes_can_read": true,
+      "plaintext_debug_only": true,
+      "contents_read_during_metadata_review": false
+    },
+    "keychain_state": {
+      "project_custom_keychain": "absent",
+      "default_keychain": "login_only",
+      "search_list": "login_only",
+      "release_backend": "keychain_only_future_data_protection_keychain"
+    },
+    "delivery_scanner": {
+      "exit_code": 0,
+      "finding_count": 0,
+      "finding_codes": [],
+      "persisted_artifact": "delivery-sensitive-scan.json"
+    }
+  },
+  "archive": {
+    "architecture": "arm64",
+    "minimum_macos": "14.2",
+    "app_category": "public.app-category.productivity",
+    "strict_local_codesign_verification": "passed",
+    "signature": "adhoc",
+    "team_identifier_present": false,
+    "gatekeeper": "rejected",
+    "gatekeeper_exit_code": 3
+  },
+  "release_blockers": {
+    "release_locks": {
+      "exit_code": 2,
+      "reason": "final_runtime_profile_and_distribution_map_unavailable"
+    },
+    "bundled_service": {
+      "exit_code": 2,
+      "reason": "release_input_unavailable"
+    },
+    "clean_machine_smoke": {
+      "exit_code": 2,
+      "reason": "bundled_service_missing"
+    },
+    "formal_asr_and_retrieval_calibration": "not_run_private_fixtures_unavailable",
+    "developer_id_signing_and_notarization": "not_run",
+    "macos_14_2_clean_machine": "not_run",
+    "platform_device_matrix": "not_run",
+    "authorized_shadow_meetings": "not_run"
+  },
+  "security_scans": {
+    "official_runtime_surface_findings": 0,
+    "real_endpoint_artifact_findings": 0,
+    "soak_artifact_findings": 0,
+    "deterministic_artifact_findings": 0,
+    "delivery_findings": 0,
+    "archive_findings": 0,
+    "explicit_full_tree_first_run_exit_code": 2,
+    "explicit_full_tree_first_run_findings": 45,
+    "explicit_full_tree_scope_note": "includes_scanner_self_tests_test_canaries_build_and_virtualenv_trees"
+  }
+}

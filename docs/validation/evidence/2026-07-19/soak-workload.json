@@ -1,0 +1,9 @@
+{
+  "executed_turn_count": 240,
+  "retained_request_count": 1,
+  "schema_version": 1,
+  "successful_turn_count": 240,
+  "successful_warmup_turn_count": 5,
+  "turn_count": 1,
+  "warmup_turn_count": 5
+}

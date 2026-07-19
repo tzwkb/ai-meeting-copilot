@@ -1,0 +1,43 @@
+{
+  "counts": {
+    "jobs": 2,
+    "runs": 100
+  },
+  "fake": true,
+  "jobs": [
+    {
+      "correlation_id": "native-full-stack-fixture",
+      "degraded": false,
+      "exit_code": 0,
+      "monotonic_end_nanos": 272742252436250,
+      "monotonic_start_nanos": 272712790720125,
+      "stage_durations_ms": {
+        "process": 29461.716125
+      },
+      "status": "complete"
+    },
+    {
+      "correlation_id": "python-full-stack-fixture",
+      "degraded": false,
+      "exit_code": 0,
+      "monotonic_end_nanos": 272713652186041,
+      "monotonic_start_nanos": 272712792119166,
+      "stage_durations_ms": {
+        "process": 860.066875
+      },
+      "status": "complete"
+    }
+  ],
+  "model_ids": {
+    "asr": "fake-selected-asr-model",
+    "embedding": "fake-selected-bilingual-model",
+    "llm": "scripted-streaming-model"
+  },
+  "provider_ids": {
+    "asr": "fake-selected-asr",
+    "embedding": "fake-selected-embedding",
+    "llm": "scripted-streaming-fake",
+    "vector_store": "qdrant-client-local"
+  },
+  "schema_version": 1
+}

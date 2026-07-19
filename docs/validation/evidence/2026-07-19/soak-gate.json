@@ -1,0 +1,40 @@
+{
+  "content_safe": true,
+  "driver_hash_pin_enforced": true,
+  "driver_invocation_count": 1,
+  "elapsed_seconds": 7200.233575958,
+  "enforced_hard_gates": {
+    "rss_slope_max_mib_min": 1.0,
+    "soak_duration_min_seconds": 7200.0,
+    "soak_sample_interval_seconds": 30.0,
+    "soak_sample_tolerance_fraction": 0.1,
+    "soak_smoke_tolerance_min_seconds": 0.05
+  },
+  "expected_sample_count": 242,
+  "fake": true,
+  "native_driver_sha256": "ed1edff2f95039903e0209a77a0ef3fe66c8b99c9263dd0d9a7d052024376ecb",
+  "native_rss_slope_mib_min": 0.0037704363925876805,
+  "observed_sample_count": 242,
+  "orphan_connections": 0,
+  "process_identity": {
+    "native_process_id": 34214,
+    "service_exit_attested": true,
+    "service_process_generation": 1,
+    "service_process_id": 34273,
+    "service_start_count": 1
+  },
+  "queue_growth": 0,
+  "reasons": [],
+  "release_latency_eligible": false,
+  "release_soak_eligible": true,
+  "sample_count": 242,
+  "sampling_plan": {
+    "duration_seconds": 7200.0,
+    "sample_interval_seconds": 30.0,
+    "sample_tolerance_seconds": 3.0
+  },
+  "schema_version": 1,
+  "service_rss_slope_mib_min": 0.04002628263184578,
+  "status": "passed_soak",
+  "wall_clock_elapsed_seconds": 7201.218547707947
+}

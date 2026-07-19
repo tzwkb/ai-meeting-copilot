@@ -1,0 +1,1699 @@
+{
+  "samples": [
+    {
+      "monotonic_nanos": 265213574713750,
+      "native_rss_mib": 19.921875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 57.90625
+    },
+    {
+      "monotonic_nanos": 265243632858416,
+      "native_rss_mib": 20.171875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.0625
+    },
+    {
+      "monotonic_nanos": 265273591671833,
+      "native_rss_mib": 20.234375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.140625
+    },
+    {
+      "monotonic_nanos": 265303604730541,
+      "native_rss_mib": 20.453125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.1875
+    },
+    {
+      "monotonic_nanos": 265333630154875,
+      "native_rss_mib": 20.453125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.25
+    },
+    {
+      "monotonic_nanos": 265363650807833,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.265625
+    },
+    {
+      "monotonic_nanos": 265393599432666,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.265625
+    },
+    {
+      "monotonic_nanos": 265423603505875,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.265625
+    },
+    {
+      "monotonic_nanos": 265453611717125,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.296875
+    },
+    {
+      "monotonic_nanos": 265483638920500,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.328125
+    },
+    {
+      "monotonic_nanos": 265513591482208,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.359375
+    },
+    {
+      "monotonic_nanos": 265543605784833,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.390625
+    },
+    {
+      "monotonic_nanos": 265573647843833,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.390625
+    },
+    {
+      "monotonic_nanos": 265603653271541,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.4375
+    },
+    {
+      "monotonic_nanos": 265633621647791,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.4375
+    },
+    {
+      "monotonic_nanos": 265663621428791,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.484375
+    },
+    {
+      "monotonic_nanos": 265693639498625,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.484375
+    },
+    {
+      "monotonic_nanos": 265723654295833,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.515625
+    },
+    {
+      "monotonic_nanos": 265753588411041,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.59375
+    },
+    {
+      "monotonic_nanos": 265783620105666,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.59375
+    },
+    {
+      "monotonic_nanos": 265813590938416,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.609375
+    },
+    {
+      "monotonic_nanos": 265843589517125,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.609375
+    },
+    {
+      "monotonic_nanos": 265873632498541,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.609375
+    },
+    {
+      "monotonic_nanos": 265903598218208,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.625
+    },
+    {
+      "monotonic_nanos": 265933633880291,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.671875
+    },
+    {
+      "monotonic_nanos": 265963617745083,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.6875
+    },
+    {
+      "monotonic_nanos": 265993651886666,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.6875
+    },
+    {
+      "monotonic_nanos": 266023647052416,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.734375
+    },
+    {
+      "monotonic_nanos": 266053606505458,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.734375
+    },
+    {
+      "monotonic_nanos": 266083642496000,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.734375
+    },
+    {
+      "monotonic_nanos": 266113602990250,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.734375
+    },
+    {
+      "monotonic_nanos": 266143634288250,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.78125
+    },
+    {
+      "monotonic_nanos": 266173630340583,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.78125
+    },
+    {
+      "monotonic_nanos": 266203624591666,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.796875
+    },
+    {
+      "monotonic_nanos": 266233630062041,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.84375
+    },
+    {
+      "monotonic_nanos": 266263656948458,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.890625
+    },
+    {
+      "monotonic_nanos": 266293634200041,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.90625
+    },
+    {
+      "monotonic_nanos": 266323643908708,
+      "native_rss_mib": 20.515625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.9375
+    },
+    {
+      "monotonic_nanos": 266353610072750,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.9375
+    },
+    {
+      "monotonic_nanos": 266383631874791,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.9375
+    },
+    {
+      "monotonic_nanos": 266413631884750,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.953125
+    },
+    {
+      "monotonic_nanos": 266443631584833,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 58.96875
+    },
+    {
+      "monotonic_nanos": 266473644936000,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.015625
+    },
+    {
+      "monotonic_nanos": 266503655756333,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.015625
+    },
+    {
+      "monotonic_nanos": 266533624169458,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.03125
+    },
+    {
+      "monotonic_nanos": 266563661904750,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.046875
+    },
+    {
+      "monotonic_nanos": 266593599721416,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.046875
+    },
+    {
+      "monotonic_nanos": 266623626158875,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.0625
+    },
+    {
+      "monotonic_nanos": 266653610074500,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.09375
+    },
+    {
+      "monotonic_nanos": 266683624535500,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.3125
+    },
+    {
+      "monotonic_nanos": 266713629238291,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.34375
+    },
+    {
+      "monotonic_nanos": 266743629525791,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.375
+    },
+    {
+      "monotonic_nanos": 266773643745916,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.375
+    },
+    {
+      "monotonic_nanos": 266803620977541,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.375
+    },
+    {
+      "monotonic_nanos": 266833613400833,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.390625
+    },
+    {
+      "monotonic_nanos": 266863605742208,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.390625
+    },
+    {
+      "monotonic_nanos": 266893649837000,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.390625
+    },
+    {
+      "monotonic_nanos": 266923630545000,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.40625
+    },
+    {
+      "monotonic_nanos": 266953657626041,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.40625
+    },
+    {
+      "monotonic_nanos": 266983638660958,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.421875
+    },
+    {
+      "monotonic_nanos": 267013625362000,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.453125
+    },
+    {
+      "monotonic_nanos": 267043631566791,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.453125
+    },
+    {
+      "monotonic_nanos": 267073640464958,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.453125
+    },
+    {
+      "monotonic_nanos": 267103629378375,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.453125
+    },
+    {
+      "monotonic_nanos": 267133590419958,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.484375
+    },
+    {
+      "monotonic_nanos": 267163620190708,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.484375
+    },
+    {
+      "monotonic_nanos": 267193646971833,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.5
+    },
+    {
+      "monotonic_nanos": 267223602061083,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.515625
+    },
+    {
+      "monotonic_nanos": 267253645485541,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.515625
+    },
+    {
+      "monotonic_nanos": 267283649068500,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.515625
+    },
+    {
+      "monotonic_nanos": 267313619769625,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.53125
+    },
+    {
+      "monotonic_nanos": 267343659908625,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.5625
+    },
+    {
+      "monotonic_nanos": 267373641730958,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.578125
+    },
+    {
+      "monotonic_nanos": 267403634943458,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.578125
+    },
+    {
+      "monotonic_nanos": 267433600122500,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.578125
+    },
+    {
+      "monotonic_nanos": 267463605386958,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.578125
+    },
+    {
+      "monotonic_nanos": 267493636617125,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.578125
+    },
+    {
+      "monotonic_nanos": 267523634024958,
+      "native_rss_mib": 20.515625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.609375
+    },
+    {
+      "monotonic_nanos": 267553654815375,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.625
+    },
+    {
+      "monotonic_nanos": 267583616949750,
+      "native_rss_mib": 20.484375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.640625
+    },
+    {
+      "monotonic_nanos": 267613613345083,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.671875
+    },
+    {
+      "monotonic_nanos": 267643636111250,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.828125
+    },
+    {
+      "monotonic_nanos": 267673637582166,
+      "native_rss_mib": 20.5,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.953125
+    },
+    {
+      "monotonic_nanos": 267703646298041,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.953125
+    },
+    {
+      "monotonic_nanos": 267733641534791,
+      "native_rss_mib": 20.53125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.984375
+    },
+    {
+      "monotonic_nanos": 267763613739875,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.984375
+    },
+    {
+      "monotonic_nanos": 267793631848625,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 59.984375
+    },
+    {
+      "monotonic_nanos": 267823614183125,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.015625
+    },
+    {
+      "monotonic_nanos": 267853651830625,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.03125
+    },
+    {
+      "monotonic_nanos": 267883635452833,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.03125
+    },
+    {
+      "monotonic_nanos": 267913615285291,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.046875
+    },
+    {
+      "monotonic_nanos": 267943639656875,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.0625
+    },
+    {
+      "monotonic_nanos": 267973617243916,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.078125
+    },
+    {
+      "monotonic_nanos": 268003622739875,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.125
+    },
+    {
+      "monotonic_nanos": 268033611422416,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.125
+    },
+    {
+      "monotonic_nanos": 268063647582458,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.140625
+    },
+    {
+      "monotonic_nanos": 268093655669125,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.140625
+    },
+    {
+      "monotonic_nanos": 268123619752208,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.15625
+    },
+    {
+      "monotonic_nanos": 268153620311666,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.171875
+    },
+    {
+      "monotonic_nanos": 268183640096333,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.359375
+    },
+    {
+      "monotonic_nanos": 268213656593166,
+      "native_rss_mib": 20.546875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.359375
+    },
+    {
+      "monotonic_nanos": 268243623674416,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.359375
+    },
+    {
+      "monotonic_nanos": 268273598798958,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.375
+    },
+    {
+      "monotonic_nanos": 268303601443916,
+      "native_rss_mib": 20.609375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.40625
+    },
+    {
+      "monotonic_nanos": 268333622470583,
+      "native_rss_mib": 20.59375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.421875
+    },
+    {
+      "monotonic_nanos": 268363596565208,
+      "native_rss_mib": 20.609375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.4375
+    },
+    {
+      "monotonic_nanos": 268393604470583,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.453125
+    },
+    {
+      "monotonic_nanos": 268423619303250,
+      "native_rss_mib": 20.5625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.453125
+    },
+    {
+      "monotonic_nanos": 268453589025333,
+      "native_rss_mib": 20.609375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.453125
+    },
+    {
+      "monotonic_nanos": 268483658862708,
+      "native_rss_mib": 20.609375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.453125
+    },
+    {
+      "monotonic_nanos": 268513602766666,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.484375
+    },
+    {
+      "monotonic_nanos": 268543595336291,
+      "native_rss_mib": 20.59375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.5
+    },
+    {
+      "monotonic_nanos": 268573622733833,
+      "native_rss_mib": 20.578125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.5
+    },
+    {
+      "monotonic_nanos": 268603590112375,
+      "native_rss_mib": 20.59375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.515625
+    },
+    {
+      "monotonic_nanos": 268633640404916,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.59375
+    },
+    {
+      "monotonic_nanos": 268663634734708,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.625
+    },
+    {
+      "monotonic_nanos": 268693609466041,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.625
+    },
+    {
+      "monotonic_nanos": 268723589922916,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.640625
+    },
+    {
+      "monotonic_nanos": 268753613874958,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.671875
+    },
+    {
+      "monotonic_nanos": 268783595379375,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.6875
+    },
+    {
+      "monotonic_nanos": 268813637664333,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.6875
+    },
+    {
+      "monotonic_nanos": 268843660288333,
+      "native_rss_mib": 20.609375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.6875
+    },
+    {
+      "monotonic_nanos": 268873622144208,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.78125
+    },
+    {
+      "monotonic_nanos": 268903649570291,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.78125
+    },
+    {
+      "monotonic_nanos": 268933600495750,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.796875
+    },
+    {
+      "monotonic_nanos": 268963645010250,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.875
+    },
+    {
+      "monotonic_nanos": 268993597921041,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.9375
+    },
+    {
+      "monotonic_nanos": 269023592610958,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.9375
+    },
+    {
+      "monotonic_nanos": 269053626078625,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.9375
+    },
+    {
+      "monotonic_nanos": 269083645985333,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.9375
+    },
+    {
+      "monotonic_nanos": 269113653528458,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.953125
+    },
+    {
+      "monotonic_nanos": 269143635817791,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.953125
+    },
+    {
+      "monotonic_nanos": 269173657566041,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.953125
+    },
+    {
+      "monotonic_nanos": 269203636096875,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.96875
+    },
+    {
+      "monotonic_nanos": 269233614214208,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 60.96875
+    },
+    {
+      "monotonic_nanos": 269263612505583,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.0
+    },
+    {
+      "monotonic_nanos": 269293634332750,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.0
+    },
+    {
+      "monotonic_nanos": 269323631625541,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.046875
+    },
+    {
+      "monotonic_nanos": 269353593698416,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.0625
+    },
+    {
+      "monotonic_nanos": 269383615782791,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.0625
+    },
+    {
+      "monotonic_nanos": 269413654814916,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.078125
+    },
+    {
+      "monotonic_nanos": 269443651439041,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.125
+    },
+    {
+      "monotonic_nanos": 269473597977833,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.140625
+    },
+    {
+      "monotonic_nanos": 269503632517250,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.140625
+    },
+    {
+      "monotonic_nanos": 269533657053833,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.15625
+    },
+    {
+      "monotonic_nanos": 269563648185875,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.15625
+    },
+    {
+      "monotonic_nanos": 269593631047000,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.203125
+    },
+    {
+      "monotonic_nanos": 269623618305250,
+      "native_rss_mib": 20.625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.21875
+    },
+    {
+      "monotonic_nanos": 269653589742375,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.3125
+    },
+    {
+      "monotonic_nanos": 269683625220541,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.328125
+    },
+    {
+      "monotonic_nanos": 269713604486208,
+      "native_rss_mib": 20.640625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.359375
+    },
+    {
+      "monotonic_nanos": 269743605780458,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.375
+    },
+    {
+      "monotonic_nanos": 269773621752916,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.375
+    },
+    {
+      "monotonic_nanos": 269803641565083,
+      "native_rss_mib": 20.65625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.375
+    },
+    {
+      "monotonic_nanos": 269833598298250,
+      "native_rss_mib": 20.703125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.375
+    },
+    {
+      "monotonic_nanos": 269863637468916,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.375
+    },
+    {
+      "monotonic_nanos": 269893628294500,
+      "native_rss_mib": 20.671875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.390625
+    },
+    {
+      "monotonic_nanos": 269923647983916,
+      "native_rss_mib": 20.734375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.453125
+    },
+    {
+      "monotonic_nanos": 269953597589458,
+      "native_rss_mib": 20.71875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.46875
+    },
+    {
+      "monotonic_nanos": 269983623766666,
+      "native_rss_mib": 20.734375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.46875
+    },
+    {
+      "monotonic_nanos": 270013620916791,
+      "native_rss_mib": 20.75,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.484375
+    },
+    {
+      "monotonic_nanos": 270043615873166,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.5
+    },
+    {
+      "monotonic_nanos": 270073613876541,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.515625
+    },
+    {
+      "monotonic_nanos": 270103646202500,
+      "native_rss_mib": 20.765625,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.515625
+    },
+    {
+      "monotonic_nanos": 270133589688791,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.546875
+    },
+    {
+      "monotonic_nanos": 270163592156500,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.546875
+    },
+    {
+      "monotonic_nanos": 270193638558583,
+      "native_rss_mib": 20.734375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.546875
+    },
+    {
+      "monotonic_nanos": 270223607704291,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.546875
+    },
+    {
+      "monotonic_nanos": 270253610984916,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.5625
+    },
+    {
+      "monotonic_nanos": 270283648571583,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.5625
+    },
+    {
+      "monotonic_nanos": 270313637203166,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.609375
+    },
+    {
+      "monotonic_nanos": 270343622911250,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.609375
+    },
+    {
+      "monotonic_nanos": 270373653332750,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.71875
+    },
+    {
+      "monotonic_nanos": 270403624104416,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.71875
+    },
+    {
+      "monotonic_nanos": 270433632808583,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.71875
+    },
+    {
+      "monotonic_nanos": 270463605923291,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.71875
+    },
+    {
+      "monotonic_nanos": 270493611831208,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.734375
+    },
+    {
+      "monotonic_nanos": 270523611571833,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.765625
+    },
+    {
+      "monotonic_nanos": 270553594296708,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.78125
+    },
+    {
+      "monotonic_nanos": 270583620260666,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.84375
+    },
+    {
+      "monotonic_nanos": 270613632603958,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.890625
+    },
+    {
+      "monotonic_nanos": 270643652549708,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.90625
+    },
+    {
+      "monotonic_nanos": 270673599239125,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.90625
+    },
+    {
+      "monotonic_nanos": 270703615408500,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.921875
+    },
+    {
+      "monotonic_nanos": 270733637756291,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.953125
+    },
+    {
+      "monotonic_nanos": 270763596910916,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.953125
+    },
+    {
+      "monotonic_nanos": 270793647345958,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.96875
+    },
+    {
+      "monotonic_nanos": 270823635158583,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.96875
+    },
+    {
+      "monotonic_nanos": 270853597924166,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 61.984375
+    },
+    {
+      "monotonic_nanos": 270883640669625,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.0
+    },
+    {
+      "monotonic_nanos": 270913643905416,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.0625
+    },
+    {
+      "monotonic_nanos": 270943629789500,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.0625
+    },
+    {
+      "monotonic_nanos": 270973651849416,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.078125
+    },
+    {
+      "monotonic_nanos": 271003629123333,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.078125
+    },
+    {
+      "monotonic_nanos": 271033604410541,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.078125
+    },
+    {
+      "monotonic_nanos": 271063599805708,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.078125
+    },
+    {
+      "monotonic_nanos": 271093599598125,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.09375
+    },
+    {
+      "monotonic_nanos": 271123601657666,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.15625
+    },
+    {
+      "monotonic_nanos": 271153639024083,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.15625
+    },
+    {
+      "monotonic_nanos": 271183615050500,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.15625
+    },
+    {
+      "monotonic_nanos": 271213625821375,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.203125
+    },
+    {
+      "monotonic_nanos": 271243647937916,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.296875
+    },
+    {
+      "monotonic_nanos": 271273607840333,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.296875
+    },
+    {
+      "monotonic_nanos": 271303631965833,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.3125
+    },
+    {
+      "monotonic_nanos": 271333625087125,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.328125
+    },
+    {
+      "monotonic_nanos": 271363624404208,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.328125
+    },
+    {
+      "monotonic_nanos": 271393632333625,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.328125
+    },
+    {
+      "monotonic_nanos": 271423633179708,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.328125
+    },
+    {
+      "monotonic_nanos": 271453648946666,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.34375
+    },
+    {
+      "monotonic_nanos": 271483645943875,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.375
+    },
+    {
+      "monotonic_nanos": 271513592476375,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.390625
+    },
+    {
+      "monotonic_nanos": 271543638118833,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.40625
+    },
+    {
+      "monotonic_nanos": 271573632627041,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.40625
+    },
+    {
+      "monotonic_nanos": 271603602162208,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.4375
+    },
+    {
+      "monotonic_nanos": 271633626202083,
+      "native_rss_mib": 20.84375,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.46875
+    },
+    {
+      "monotonic_nanos": 271663598885916,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.484375
+    },
+    {
+      "monotonic_nanos": 271693625297666,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.484375
+    },
+    {
+      "monotonic_nanos": 271723612639166,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.5
+    },
+    {
+      "monotonic_nanos": 271753595512125,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.5
+    },
+    {
+      "monotonic_nanos": 271783604615625,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.515625
+    },
+    {
+      "monotonic_nanos": 271813613628750,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.515625
+    },
+    {
+      "monotonic_nanos": 271843640322458,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.515625
+    },
+    {
+      "monotonic_nanos": 271873630690750,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.515625
+    },
+    {
+      "monotonic_nanos": 271903594347958,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.515625
+    },
+    {
+      "monotonic_nanos": 271933602531708,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.625
+    },
+    {
+      "monotonic_nanos": 271963611966541,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.671875
+    },
+    {
+      "monotonic_nanos": 271993611160125,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.6875
+    },
+    {
+      "monotonic_nanos": 272023616853458,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.6875
+    },
+    {
+      "monotonic_nanos": 272053620695333,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.6875
+    },
+    {
+      "monotonic_nanos": 272083629984250,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.6875
+    },
+    {
+      "monotonic_nanos": 272113616789583,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.703125
+    },
+    {
+      "monotonic_nanos": 272143655859208,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.71875
+    },
+    {
+      "monotonic_nanos": 272173606210000,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.734375
+    },
+    {
+      "monotonic_nanos": 272203623501083,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.734375
+    },
+    {
+      "monotonic_nanos": 272233607194083,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.75
+    },
+    {
+      "monotonic_nanos": 272263634451583,
+      "native_rss_mib": 20.78125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.75
+    },
+    {
+      "monotonic_nanos": 272293653832958,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.75
+    },
+    {
+      "monotonic_nanos": 272323621144291,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.78125
+    },
+    {
+      "monotonic_nanos": 272353632549083,
+      "native_rss_mib": 20.828125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.78125
+    },
+    {
+      "monotonic_nanos": 272383597304125,
+      "native_rss_mib": 20.796875,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.78125
+    },
+    {
+      "monotonic_nanos": 272413654741666,
+      "native_rss_mib": 20.8125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 62.78125
+    },
+    {
+      "monotonic_nanos": 272413808289708,
+      "native_rss_mib": 21.03125,
+      "orphan_connections": 0,
+      "queue_depth": 0,
+      "service_rss_mib": 63.0
+    }
+  ],
+  "schema_version": 1
+}
