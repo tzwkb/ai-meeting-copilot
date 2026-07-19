@@ -86,6 +86,11 @@ public actor AudioSendWindow {
         return promoteEligible()
     }
 
+    public func cancelReset(resetID: String) {
+        guard pendingReset?.resetID == resetID else { return }
+        clear()
+    }
+
     public func quarantineForDiscontinuity(resetID: String, resumeFrame: AudioFrame) {
         inFlight.removeAll(keepingCapacity: false)
         pending.removeAll(keepingCapacity: false)

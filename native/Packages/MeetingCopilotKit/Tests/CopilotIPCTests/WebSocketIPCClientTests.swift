@@ -630,6 +630,7 @@ final class WebSocketIPCClientTests: XCTestCase {
             adaptiveQualityEnabled: false
         )
 
+        await client.handleIncoming(.text(ready()))
         let configure = Task { try await client.configure(command) }
         for _ in 0..<1_000 {
             if await !transport.sent.isEmpty { break }
@@ -702,6 +703,32 @@ final class WebSocketIPCClientTests: XCTestCase {
         let heartbeatCloseCount = await heartbeatTransport.closeCount
         XCTAssertEqual(heartbeatReasons, [.heartbeatTimeout])
         XCTAssertEqual(heartbeatCloseCount, 1)
+    }
+
+    func testRejectedHeartbeatsDoNotAccumulateDuringConfigurationGate() async throws {
+        let transport = EpochControlledWebSocketTransport()
+        let recovery = RecoveryRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            recoveryHandler: { reason in await recovery.record(reason) }
+        )
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 1)
+        await transport.deliver(.text(ready()), generation: 1)
+        try await connect.value
+
+        await client.heartbeatTick(nowNanos: 0)
+        await client.heartbeatTick(nowNanos: 2_000_000_000)
+        await client.heartbeatTick(nowNanos: 4_000_000_000)
+
+        let reasons = await recovery.reasons
+        XCTAssertTrue(reasons.isEmpty)
+        await client.close()
     }
 
     func testObsoleteSuggestionRequestIsDiscardedBeforeUISink() async throws {
@@ -876,6 +903,25 @@ final class WebSocketIPCClientTests: XCTestCase {
         ).0
         XCTAssertEqual(postWakeHeader.sequence, 6)
         XCTAssertTrue(postWakeHeader.flags & AudioFrameFlag.discontinuity.rawValue != 0)
+    }
+
+    func testAudioResetSendFailureReleasesPendingResetOwnership() async throws {
+        let sessionID = UUID()
+        let client = WebSocketIPCClient(transport: FailureOnSendWebSocketTransport())
+        await client.activateSession(sessionID)
+
+        for resumeFromSequence in [10, 20] as [UInt64] {
+            do {
+                try await client.requestAudioReset(
+                    reason: .captureOverrun,
+                    droppedAfterSequence: resumeFromSequence - 1,
+                    resumeFromSequence: resumeFromSequence
+                )
+                XCTFail("reset send failure should be surfaced")
+            } catch {
+                XCTAssertEqual(error as? WebSocketTransportError, .closed)
+            }
+        }
     }
 
     func testCheckpointRestoreSendsOverflowResetBeforeReplayBinary() async throws {
@@ -1547,6 +1593,16 @@ final class WebSocketIPCClientTests: XCTestCase {
         try await transport.waitForReceiver(generation: 1)
         await transport.deliver(.text(ready()), generation: 1)
         try await firstConnect.value
+        let configuration = try runtimeConfigurationCommand()
+        let firstConfigure = Task {
+            try await client.configure(configuration)
+        }
+        try await transport.waitForReceiver(generation: 1)
+        await transport.deliver(
+            .text(#"{"protocol_version":1,"type":"config_applied","config_revision":1}"#),
+            generation: 1
+        )
+        try await firstConfigure.value
         try await transport.waitForReceiver(generation: 1)
         let expiredToken = try await client.resumeRecoveredMeeting(
             meetingID: "meeting-overflow"
@@ -1569,6 +1625,15 @@ final class WebSocketIPCClientTests: XCTestCase {
         try await transport.waitForReceiver(generation: 2)
         await transport.deliver(.text(ready()), generation: 2)
         try await reconnect.value
+        let secondConfigure = Task {
+            try await client.configure(configuration)
+        }
+        try await transport.waitForReceiver(generation: 2)
+        await transport.deliver(
+            .text(#"{"protocol_version":1,"type":"config_applied","config_revision":2}"#),
+            generation: 2
+        )
+        try await secondConfigure.value
         let currentToken = try await client.resumeRecoveredMeeting(
             meetingID: "meeting-overflow"
         )
@@ -2312,6 +2377,82 @@ final class WebSocketIPCClientTests: XCTestCase {
         await client.close()
     }
 
+    func testResourceDiagnosticsCannotOvertakeHelloAuthentication() async throws {
+        let transport = EpochControlledWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 1)
+
+        do {
+            try await client.send(.resourceCloseBarrier(barrierID: "before-hello-ack"))
+            XCTFail("diagnostics require an authenticated connection")
+        } catch is CancellationError {}
+
+        await transport.deliver(.text(ready()), generation: 1)
+        try await connect.value
+        await client.close()
+    }
+
+    func testConfigurationCannotOvertakeHelloAuthentication() async throws {
+        let transport = EpochControlledWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 1)
+
+        let configuration = try runtimeConfigurationCommand()
+        let configure = Task {
+            try await client.configure(configuration)
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let sentBeforeAuthentication = await transport.sentCountValue()
+        XCTAssertEqual(sentBeforeAuthentication, 1)
+
+        await client.close()
+        do {
+            try await configure.value
+            XCTFail("configuration must fail before authentication")
+        } catch is CancellationError {}
+        do {
+            try await connect.value
+            XCTFail("closing the handshake must cancel connect")
+        } catch is CancellationError {}
+    }
+
+    func testRecoveredMeetingRestoreRequiresCompletedConfiguration() async throws {
+        let transport = EpochControlledWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 1)
+        await transport.deliver(.text(ready()), generation: 1)
+        try await connect.value
+
+        do {
+            _ = try await client.resumeRecoveredMeeting(meetingID: "before-config")
+            XCTFail("restore must not begin before configuration completes")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_configuration_required")
+            )
+        }
+        await client.close()
+    }
+
     private func frame(sequence: UInt64, timestamp: UInt64) -> AudioFrame {
         AudioFrame(
             channel: .remote,
@@ -2465,12 +2606,15 @@ private actor BlockingEventSink {
 private actor EpochControlledWebSocketTransport: WebSocketTransporting {
     private var generation = 0
     private var receivers: [Int: [CheckedContinuation<WebSocketTransportMessage, Error>]] = [:]
+    private var sent: [WebSocketTransportMessage] = []
 
     func connect(endpoint _: URL, sessionToken _: Data) async throws {
         generation += 1
     }
 
-    func send(_: WebSocketTransportMessage) async throws {}
+    func send(_ message: WebSocketTransportMessage) async throws {
+        sent.append(message)
+    }
 
     func receive() async throws -> WebSocketTransportMessage {
         let receiveGeneration = generation
@@ -2499,6 +2643,8 @@ private actor EpochControlledWebSocketTransport: WebSocketTransporting {
         receivers[generation] = pending
         continuation.resume(returning: message)
     }
+
+    func sentCountValue() -> Int { sent.count }
 }
 
 private actor BlockedConnectWebSocketTransport: WebSocketTransporting {
