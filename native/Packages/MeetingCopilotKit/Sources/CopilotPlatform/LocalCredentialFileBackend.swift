@@ -6,10 +6,24 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
     public static let maximumByteCount = 16 * 1024
     public let fileURL: URL
     public let expectedReference: CredentialReference
+    private let effectiveUserID: @Sendable () -> uid_t
 
     public init(fileURL: URL, expectedReference: CredentialReference) {
+        self.init(
+            fileURL: fileURL,
+            expectedReference: expectedReference,
+            effectiveUserID: { geteuid() }
+        )
+    }
+
+    init(
+        fileURL: URL,
+        expectedReference: CredentialReference,
+        effectiveUserID: @escaping @Sendable () -> uid_t
+    ) {
         self.fileURL = fileURL.standardizedFileURL
         self.expectedReference = expectedReference
+        self.effectiveUserID = effectiveUserID
     }
 
     public static func defaultDeepSeekURL(
@@ -28,7 +42,10 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
 
     public func load(_ reference: CredentialReference) throws -> Data? {
         try validate(reference)
-        guard try validateParent(allowMissing: true) else { return nil }
+        let ownerUserID = effectiveUserID()
+        guard try validateParent(allowMissing: true, ownerUserID: ownerUserID) else {
+            return nil
+        }
 
         let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor == -1 {
@@ -43,7 +60,7 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
         }
         guard isRegularFile(metadata),
               metadata.st_nlink == 1,
-              metadata.st_uid == getuid(),
+              metadata.st_uid == ownerUserID,
               permissions(of: metadata) == 0o600
         else {
             throw CredentialStoreError.localFileUnavailable
@@ -62,8 +79,9 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
     public func save(_ value: Data, for reference: CredentialReference) throws {
         try validate(reference)
         try validate(value)
-        try createOrValidateParent()
-        try validateExistingTarget()
+        let ownerUserID = effectiveUserID()
+        try createOrValidateParent(ownerUserID: ownerUserID)
+        try validateExistingTarget(ownerUserID: ownerUserID)
 
         let temporaryURL = fileURL.deletingLastPathComponent().appendingPathComponent(
             ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp",
@@ -99,7 +117,10 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
 
     public func delete(_ reference: CredentialReference) throws {
         try validate(reference)
-        guard try validateParent(allowMissing: true) else { return }
+        let ownerUserID = effectiveUserID()
+        guard try validateParent(allowMissing: true, ownerUserID: ownerUserID) else {
+            return
+        }
         guard unlink(fileURL.path) == 0 else {
             if errno == ENOENT { return }
             throw CredentialStoreError.localFileUnavailable
@@ -108,6 +129,10 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
 
     private var parentURL: URL {
         fileURL.deletingLastPathComponent()
+    }
+
+    private var containerURL: URL {
+        parentURL.deletingLastPathComponent()
     }
 
     private func validate(_ reference: CredentialReference) throws {
@@ -129,25 +154,55 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
         }
     }
 
-    private func createOrValidateParent() throws {
-        if try validateParent(allowMissing: true) { return }
+    private func createOrValidateParent(ownerUserID: uid_t) throws {
+        try createOrValidateDirectory(at: containerURL, ownerUserID: ownerUserID)
+        try createOrValidateDirectory(at: parentURL, ownerUserID: ownerUserID)
+    }
 
-        if mkdir(parentURL.path, mode_t(0o700)) != 0, errno != EEXIST {
+    private func createOrValidateDirectory(at url: URL, ownerUserID: uid_t) throws {
+        if try validateDirectory(at: url, allowMissing: true, ownerUserID: ownerUserID) {
+            return
+        }
+
+        if mkdir(url.path, mode_t(0o700)) != 0, errno != EEXIST {
             throw CredentialStoreError.localFileUnavailable
         }
-        guard try validateParent(allowMissing: false) else {
+        guard try validateDirectory(
+            at: url,
+            allowMissing: false,
+            ownerUserID: ownerUserID
+        ) else {
             throw CredentialStoreError.localFileUnavailable
         }
     }
 
-    private func validateParent(allowMissing: Bool) throws -> Bool {
+    private func validateParent(allowMissing: Bool, ownerUserID: uid_t) throws -> Bool {
+        guard try validateDirectory(
+            at: containerURL,
+            allowMissing: allowMissing,
+            ownerUserID: ownerUserID
+        ) else {
+            return false
+        }
+        return try validateDirectory(
+            at: parentURL,
+            allowMissing: allowMissing,
+            ownerUserID: ownerUserID
+        )
+    }
+
+    private func validateDirectory(
+        at url: URL,
+        allowMissing: Bool,
+        ownerUserID: uid_t
+    ) throws -> Bool {
         var metadata = stat()
-        if lstat(parentURL.path, &metadata) != 0 {
+        if lstat(url.path, &metadata) != 0 {
             if allowMissing, errno == ENOENT { return false }
             throw CredentialStoreError.localFileUnavailable
         }
         guard isDirectory(metadata),
-              metadata.st_uid == getuid(),
+              metadata.st_uid == ownerUserID,
               permissions(of: metadata) == 0o700
         else {
             throw CredentialStoreError.localFileUnavailable
@@ -155,7 +210,7 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
         return true
     }
 
-    private func validateExistingTarget() throws {
+    private func validateExistingTarget(ownerUserID: uid_t) throws {
         var metadata = stat()
         if lstat(fileURL.path, &metadata) != 0 {
             if errno == ENOENT { return }
@@ -163,7 +218,7 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
         }
         guard isRegularFile(metadata),
               metadata.st_nlink == 1,
-              metadata.st_uid == getuid(),
+              metadata.st_uid == ownerUserID,
               permissions(of: metadata) == 0o600
         else {
             throw CredentialStoreError.localFileUnavailable

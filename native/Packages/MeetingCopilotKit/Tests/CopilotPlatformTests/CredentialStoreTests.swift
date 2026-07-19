@@ -30,6 +30,69 @@ final class CredentialStoreTests: XCTestCase {
         XCTAssertNil(try backend.load(fixture.reference))
     }
 
+    func testLocalBackendCreatesDefaultShapedPrivateDirectories() throws {
+        let fixture = try DefaultShapedCredentialFixture()
+        let backend = LocalCredentialFileBackend(
+            fileURL: fixture.fileURL,
+            expectedReference: fixture.reference
+        )
+
+        try backend.save(Data("sk-seeded-value".utf8), for: fixture.reference)
+
+        XCTAssertEqual(try fixture.mode(of: fixture.containerURL), 0o700)
+        XCTAssertEqual(try fixture.mode(of: fixture.directoryURL), 0o700)
+        XCTAssertEqual(try backend.load(fixture.reference), Data("sk-seeded-value".utf8))
+    }
+
+    func testLocalBackendRejectsUnsafeDefaultShapedContainerWithoutCreatingCredentials() throws {
+        let cases: [(name: String, scenario: DefaultShapedContainerScenario)] = [
+            ("mode 0755", .mode(0o755)),
+            ("symlink", .symlink),
+        ]
+
+        for testCase in cases {
+            let fixture = try DefaultShapedCredentialFixture()
+            try fixture.prepare(testCase.scenario)
+            let backend = LocalCredentialFileBackend(
+                fileURL: fixture.fileURL,
+                expectedReference: fixture.reference
+            )
+
+            XCTAssertThrowsError(
+                try backend.save(Data("sk-do-not-echo".utf8), for: fixture.reference),
+                testCase.name
+            ) { error in
+                XCTAssertEqual(error as? CredentialStoreError, .localFileUnavailable)
+                XCTAssertFalse(String(describing: error).contains("sk-do-not-echo"))
+            }
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: fixture.directoryURL.path),
+                testCase.name
+            )
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: fixture.redirectedDirectoryURL.path),
+                testCase.name
+            )
+        }
+    }
+
+    func testLocalBackendCapturesEffectiveUserIDOncePerOperation() throws {
+        let fixture = try LocalCredentialFixture()
+        let probe = EffectiveUserIDProbe()
+        let backend = LocalCredentialFileBackend(
+            fileURL: fixture.fileURL,
+            expectedReference: fixture.reference,
+            effectiveUserID: { probe.capture() }
+        )
+
+        try backend.save(Data("sk-seeded-value".utf8), for: fixture.reference)
+        XCTAssertEqual(probe.captureCount, 1)
+        _ = try backend.load(fixture.reference)
+        XCTAssertEqual(probe.captureCount, 2)
+        try backend.delete(fixture.reference)
+        XCTAssertEqual(probe.captureCount, 3)
+    }
+
     func testLocalBackendRejectsUnsafeFilesAndInvalidContentsWithoutLeakingData() throws {
         let secret = Data("sk-do-not-echo".utf8)
         let cases: [(name: String, scenario: LocalCredentialFailureScenario, expected: CredentialStoreError)] = [
@@ -59,6 +122,93 @@ final class CredentialStoreTests: XCTestCase {
                 XCTAssertEqual(error as? CredentialStoreError, testCase.expected, testCase.name)
                 XCTAssertFalse(String(describing: error).contains("sk-do-not-echo"), testCase.name)
             }
+        }
+    }
+}
+
+private final class EffectiveUserIDProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var captureCount: Int {
+        lock.withLock { count }
+    }
+
+    func capture() -> uid_t {
+        lock.withLock {
+            count += 1
+            return geteuid()
+        }
+    }
+}
+
+private enum DefaultShapedContainerScenario {
+    case mode(mode_t)
+    case symlink
+}
+
+private final class DefaultShapedCredentialFixture {
+    let reference = CredentialReference(
+        service: "com.tzwkb.meetingcopilot.diagnostic",
+        account: "deepseek"
+    )
+    let rootURL: URL
+    let applicationSupportURL: URL
+    let containerURL: URL
+    let directoryURL: URL
+    let fileURL: URL
+    let redirectedContainerURL: URL
+    let redirectedDirectoryURL: URL
+
+    init() throws {
+        rootURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        applicationSupportURL = rootURL
+            .appendingPathComponent("Application Support", isDirectory: true)
+        containerURL = applicationSupportURL
+            .appendingPathComponent("AI-Meeting-Copilot", isDirectory: true)
+        directoryURL = containerURL.appendingPathComponent("Credentials", isDirectory: true)
+        fileURL = directoryURL.appendingPathComponent("deepseek.key", isDirectory: false)
+        redirectedContainerURL = rootURL
+            .appendingPathComponent("redirected-container", isDirectory: true)
+        redirectedDirectoryURL = redirectedContainerURL
+            .appendingPathComponent("Credentials", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: applicationSupportURL,
+            withIntermediateDirectories: true
+        )
+        try setMode(0o700, at: rootURL)
+        try setMode(0o700, at: applicationSupportURL)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+
+    func mode(of url: URL) throws -> mode_t {
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0 else { throw posixError() }
+        return metadata.st_mode & mode_t(S_IRWXU | S_IRWXG | S_IRWXO)
+    }
+
+    func prepare(_ scenario: DefaultShapedContainerScenario) throws {
+        switch scenario {
+        case let .mode(mode):
+            try FileManager.default.createDirectory(
+                at: containerURL,
+                withIntermediateDirectories: false
+            )
+            try setMode(mode, at: containerURL)
+        case .symlink:
+            try FileManager.default.createDirectory(
+                at: redirectedContainerURL,
+                withIntermediateDirectories: false
+            )
+            try setMode(0o700, at: redirectedContainerURL)
+            try FileManager.default.createSymbolicLink(
+                at: containerURL,
+                withDestinationURL: redirectedContainerURL
+            )
         }
     }
 }
