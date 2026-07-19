@@ -141,8 +141,6 @@ class _WhisperChannelState:
     last_speech_header: AudioFrameHeader | None = None
     speech_frames: int = 0
     silence_frames: int = 0
-    previous_hypothesis: str = ""
-    last_emitted: str = ""
     latest_hypothesis: WhisperHypothesis | None = None
     revision: int = 0
 
@@ -152,8 +150,6 @@ class _WhisperChannelState:
         self.last_speech_header = None
         self.speech_frames = 0
         self.silence_frames = 0
-        self.previous_hypothesis = ""
-        self.last_emitted = ""
         self.latest_hypothesis = None
         self.revision = 0
 
@@ -194,18 +190,6 @@ class _WhisperBackend:
             state.last_speech_header = header
             state.speech_frames += 1
             state.silence_frames = 0
-            hypothesis = self._binding.transcribe(state.buffer, state.used_bytes // 2)
-            state.latest_hypothesis = hypothesis
-            stable = _stable_prefix(state.previous_hypothesis, hypothesis.text.strip())
-            state.previous_hypothesis = hypothesis.text.strip()
-            if (
-                stable
-                and stable != state.last_emitted
-                and state.speech_frames >= self._minimum_speech_frames
-                and hypothesis.confidence >= self._confidence_threshold
-            ):
-                state.last_emitted = stable
-                return (self._event(header.channel, state, stable, final=False),)
             return ()
         state.silence_frames += 1
         if state.silence_frames >= self._endpoint_frames:

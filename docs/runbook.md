@@ -1,7 +1,9 @@
 # AI Meeting Copilot runbook
 
-Release status: packaging implementation exists, but no signed/notarized clean-machine release is
-currently claimed.
+Release status: an arm64-only minOS 14.2 archive can be produced and passes strict local ad-hoc
+code-sign verification, but the final runtime profile and bundled service are absent. Gatekeeper
+rejects the ad-hoc archive and clean-machine smoke stops at `bundled service missing`; no
+signed/notarized clean-machine release is claimed.
 
 ## Source development (Debug only)
 
@@ -11,11 +13,18 @@ environment; the app does not infer a source checkout from build paths. The serv
 with the checked-in Debug/source profile and must report `provisional_unvalidated`. Settings shows an
 orange development-runtime banner while this profile is active.
 
-The checked-in Debug profile selects the verified Sherpa INT8 artifact, the locked multilingual E5
-artifact, and local Qdrant. Sherpa rejects foreign imported modules, extra files, and symlinks.
-Strict Whisper Metal and Core ML are separate candidate runtimes with fallback disabled; neither is
-selected by this Debug profile, and Core ML is not eligible until its encoder and macOS 14.2
-attestation are present.
+The checked-in Debug profile selects Whisper.cpp `large-v3-turbo-q5_0` on Metal, the locked
+`intfloat/multilingual-e5-small` ONNX artifact, and `qdrant-client-local`. Whisper buffers 20-ms
+frames in memory and performs transcription once at endpoint or explicit flush; the selected
+endpoint-silence setting is 275 ms. The runtime reports the exact ASR, embedding, vector-store, and
+LLM provider IDs plus the ASR, embedding, and LLM model IDs. A missing stage or identity drift
+between measured requests fails the real-endpoint report.
+
+Hybrid retrieval uses score-aware RRF to order candidates. External evidence is admitted when the
+same candidate has raw E5 dense cosine `>=0.85`, or dense `>=0.80` together with sparse score
+`>=0.90`; sparse-only candidates never become evidence. Attempt 27 observed one no-evidence
+variation at dense `0.797502` / sparse `0.960906`, which the `0.80` paired boundary rejects. Treat
+these values as private-fixture provisional calibration, not a general production threshold.
 
 Release accepts only a bundled `final_validated` runtime. It rejects source/source-fixture launch
 modes and `--debug-source-profile`. Debug startup and real-model smokes establish execution only;
@@ -34,16 +43,23 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 5. Enter the LLM API credential in the native credential flow. The native app sends it through the
    dedicated stdin envelope; it is held only in service memory and is never written to logs.
 
-Real DeepSeek acceptance must use a replacement for the previously exposed credential. Rotate that
-credential first, then enter the replacement yourself through the native SecureField/Keychain flow;
-do not put it in source files, shell history, fixtures, or chat transcripts.
+For an authorized source-debug real-endpoint diagnostic, create an isolated temporary Keychain,
+make it the search/default Keychain only for credential insertion, and grant the fixed native driver
+access to that one generic-password item. Before launching the runner, restore the login Keychain as
+default. An exit/interrupt trap must restore the login-only search list and delete the temporary
+Keychain. Verify both the search list and temporary-Keychain absence after the run. Never put the
+credential in source files, command-line arguments, shell history, fixtures, reports, or logs.
 
 ## Meetings
 
 - Start capture manually after confirming the meeting is authorized.
 - Use pause/resume when the meeting context should stop or continue.
 - Use the language shortcut to cycle Auto, Chinese, and English output.
-- Use force-generate for a draft from the current stable partial.
+- Use force-generate from the current stable or final transcript. A stable partial is available only with an ASR adapter that actually emits streaming partials; the selected Whisper.cpp profile generates at endpoint/flush.
+- The first visible response is a local complete sentence derived from retrieved evidence, or an
+  explicit no-evidence prompt. Cloud streaming deltas remain hidden. A cloud final or adaptive
+  refinement is published only when it is a complete sentence with consistent citations and every
+  cited sentence strictly matches trusted source text; otherwise the local result remains visible.
 - End the meeting explicitly. The app writes Markdown checkpoints approximately every five
   seconds and finalizes the note on a normal end.
 - The app only suggests text. The user remains the speaker and sender.
@@ -81,6 +97,20 @@ stored only in the selected Markdown output after autosave.
 | `knowledge_root_unavailable` | Re-select the Knowledge Root and refresh its bookmark. |
 | `storage_write_failed` | Check the selected meeting-output directory and available space. |
 | `llm_timeout` | Keep the extractive fallback; verify network/provider availability. |
+
+## Current source-debug evidence
+
+Authorized Attempt 27 completed 100 measured turns with `97.0%` non-degraded completion,
+`285.521209 ms` p50, and `853.623209 ms` p95 to the first complete speakable suggestion. Initial
+LLM attempt and success coverage were both `100.0%`; all ten no-evidence turns rejected external
+evidence, and fabricated citations, scanner findings, stale UI updates, and recorded protocol
+anomalies were zero. Three evidence turns missed the provisional retrieval gate. The report is
+`passed_provisional_real_endpoint`, `runtime_validation_status=provisional_unvalidated`, and
+`release_eligible=false`. It is diagnostic evidence only. The corrected strict two-hour soak passed:
+7200.234 sampled seconds, 242/242 samples, 5/5 warmups, 240/240 workload turns, native/service RSS
+slopes `0.003770` / `0.040026 MiB/min`, zero queue growth, and zero orphan connections, with service
+exit and cleanup attested. This fake workload is release-soak eligible but not release-latency
+eligible. Signed/notarized clean-machine evidence remains a separate gate.
 
 ## Uninstall
 

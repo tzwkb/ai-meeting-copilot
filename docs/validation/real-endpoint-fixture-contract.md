@@ -33,11 +33,15 @@ credential.
 Every WAV must be uncompressed RIFF/WAVE PCM, little-endian signed 16-bit,
 16 kHz, mono, non-empty, no longer than 30 seconds, and an exact number of
 20 ms / 320-sample frames.
-Each remote fixture includes sufficient trailing silence for the selected ASR
-to emit a final without appending unmanifested speech or synthetic content.
-Hashes cover the complete WAV bytes. The native driver streams the decoded PCM
-at 20 ms cadence and derives language/no-evidence report counts only from the
-verified measured turn that produced the request.
+Hashes cover the complete WAV bytes. After streaming a verified remote WAV, the
+native driver appends exactly 20 zero-valued frames (400 ms) to trigger the
+selected endpoint/flush ASR path. It appends the same 400 ms boundary after an
+optional microphone-context WAV. This generated silence contains no speech and
+is not part of any fixture asset or asset hash. The driver still correlates the
+remote transcript only when its complete native sequence interval is contained
+within the original verified remote-WAV interval; padding cannot expand the
+accepted transcript range. Language/no-evidence report counts come only from
+the verified measured turn that produced the request.
 
 `knowledge.root_path` identifies the private Markdown fact root.
 `knowledge.documents` is the complete set of regular `.md` files beneath that
@@ -59,7 +63,7 @@ ID can complete the measured record. Automatic suggestions started before the
 forced request are ignored.
 
 Total latency is measured on the native monotonic clock from the end of the
-last streamed remote 20 ms frame to the first complete speakable sentence.
+last verified, non-padding remote 20 ms frame to the first complete speakable sentence.
 Reports contain IDs, timing, component identity, status, and content-free
 counts plus the complete manifest SHA-256 only. The launcher requires that
 hash to match the validated private manifest. Reports never contain fixture
@@ -98,8 +102,12 @@ that result as `knowledge_index_readiness_attested=1`.
 
 Every measured turn also audits the manifest's `no_evidence` gold flag against
 the actual trusted external SourceRefs: a positive-evidence turn with no
-SourceRef, or a no-evidence turn with one, is failed. Startup readiness and
-per-turn grounding therefore have independent content-free evidence.
+SourceRef, or a no-evidence turn with one, is failed/degraded. The gate reports
+the former as `evidence_miss_count`; it consumes the ≥95% request-success budget
+without adding another absolute-zero reason. The latter is reported as
+`no_evidence_false_positive_count` and remains zero-tolerance. Startup
+readiness and per-turn grounding therefore have independent content-free
+evidence.
 
 ## Runtime evidence classes
 
@@ -118,6 +126,36 @@ and is the sole mode that may report `passed_release_real_endpoint` with
 attested packaged-service integration harness is available, this mode blocks
 with the fixed content-free code `bundled_release_harness_unavailable`.
 
-Native startup failures use a separate fixed-shape failure result containing
-only `schema_version`, `status`, and an allowlisted `error_code`. The Python gate
-never copies stderr, paths, fixture content, request content, or credentials.
+Every source-debug request must carry the same complete runtime identity:
+providers `asr=whisper-cpp`, `embedding=e5-onnx`,
+`vector_store=qdrant-client-local`, and `llm=deepseek`; models
+`asr=whisper-large-v3-turbo-q5_0`,
+`embedding=intfloat/multilingual-e5-small`, and `llm=deepseek-v4-flash`.
+The Whisper runtime variant is Metal and performs transcription at endpoint or
+flush. A missing stage, an identity change across the 100 measured requests,
+or disagreement with the report's top-level LLM provider fails schema
+validation.
+
+The runner binds the LLM provider/model to its YAML configuration and derives
+the source-debug ASR, embedding, and vector-store expectations from the
+schema-validated debug runtime profile. Stable but incorrect `wrong-*`
+identities are rejected just like identity drift.
+
+Authorized credentialed diagnostics use an isolated temporary Keychain. The
+credential is inserted interactively into one generic-password item trusted by
+the fixed native driver; it is never passed as a command-line value. The login
+Keychain is restored as default before the runner launches. Exit and interrupt
+cleanup restore the login-only Keychain search list and delete the temporary
+Keychain, and the operator verifies both conditions after the run. Reports and
+native failure artifacts remain content-free.
+
+Native raw success and failure reports are written only inside a fresh temporary
+directory. The sensitive-artifact scanner covers both repository runtime
+surfaces and that raw directory. Only after schema validation and a clean scan
+does the runner publish the normalized native and attested reports with their
+evaluated gate. A failed or blocked run may publish only a fixed-shape,
+content-free gate. The temporary directory is deleted on every return path.
+Native startup failures use a fixed shape containing only `schema_version`,
+`status`, and an allowlisted `error_code`; the Python gate never copies stderr,
+paths, fixture content, request content, or credentials. A caller-supplied
+output path must not already exist, preventing reuse of an old native report.

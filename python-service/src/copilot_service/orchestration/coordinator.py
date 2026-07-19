@@ -7,14 +7,15 @@ import re
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from difflib import SequenceMatcher
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast, runtime_checkable
 
 from copilot_service.clock import Clock, SystemClock
+from copilot_service.config import QualityCalibration
 from copilot_service.domain.cancellation import CancellationToken
 from copilot_service.domain.meeting_memory import (
     MeetingMemorySnapshotV1,
     TranscriptLedgerStateV1,
+    normalize_final_text,
 )
 from copilot_service.domain.models import (
     AudioChannel,
@@ -35,17 +36,48 @@ from copilot_service.orchestration.meeting_memory import (
     MeetingRecallSet,
 )
 from copilot_service.providers.protocols import EmbeddedQuery, EmbeddingProvider
+from copilot_service.retrieval.diagnostics import (
+    DiagnosticRetrievalResult,
+    RetrievalDiagnostic,
+)
 from copilot_service.speech.pipeline import ProcessedTranscript
 from copilot_service.vector.models import SourceRef
 
 
-_SPECIAL = re.compile(
-    r"(?i:\b(?:no|not|never|without|cannot|can't|won't)\b)|不|没|无|非|\d+(?:[./:-]\d+)*|\b[A-Z][A-Z0-9_-]{2,}\b"
+_EVIDENCE_CITATION = re.compile(r"\[([SM]\d+)\]")
+_CITATION_LIKE = re.compile(r"\[[SM][^\]\r\n]*\]")
+_ANSWER_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？!?])|(?<=\.)(?=\s|$)")
+_POST_SENTENCE_CITATIONS = re.compile(
+    r"(?P<punct>[。！？!?]|\.(?=\s|$))\s+"
+    r"(?P<cites>(?:\[(?:S|M)\d+\]\s*)+)"
 )
+
+
+def _remote_final_persistence_fingerprint(event: TranscriptEvent) -> tuple[object, ...]:
+    return (
+        event.session_id,
+        event.utterance_id,
+        event.channel,
+        event.revision,
+        event.start_sequence,
+        event.end_sequence,
+        event.capture_start_monotonic_ns,
+        event.capture_end_monotonic_ns,
+        event.language,
+        event.confidence,
+        normalize_final_text(event.text),
+    )
 
 
 class Retriever(Protocol):
     async def query(self, prepared: EmbeddedQuery) -> Sequence[SourceRef]: ...
+
+
+@runtime_checkable
+class DiagnosticRetriever(Protocol):
+    async def query_with_diagnostic(
+        self, prepared: EmbeddedQuery
+    ) -> DiagnosticRetrievalResult: ...
 
 
 class Generator(Protocol):
@@ -180,6 +212,7 @@ class CoordinatorStatus:
     request_id: str | None = None
     knowledge_source_ids: tuple[str, ...] = ()
     sources: tuple[SourceRef, ...] = ()
+    retrieval_diagnostic: RetrievalDiagnostic | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,6 +221,7 @@ class _PreparedContext:
     memory: MeetingRecallSet
     sources: tuple[SourceRef, ...]
     retrieval_available: bool = True
+    retrieval_diagnostic: RetrievalDiagnostic | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +229,20 @@ class _Prefetch:
     event: TranscriptEvent
     context: _PreparedContext
     completed_monotonic_ns: int
+
+
+@dataclass(slots=True)
+class _QualityRun:
+    event: TranscriptEvent
+    selected: SuggestionEvent
+    request: GenerationRequest
+    request_id: str
+    generation_token: CancellationToken
+    quality_token: CancellationToken
+    speech_epoch: int
+    retrieval_available: bool
+    outcome: str = "skipped_load"
+    finalization_started: bool = False
 
 
 EventSink = Callable[[SuggestionEvent | CoordinatorStatus], object | Awaitable[object]]
@@ -215,19 +263,34 @@ class RealtimeCoordinator:
         clock: Clock | None = None,
         language: str = "auto",
         adaptive_quality_enabled: bool = False,
-        material_change_threshold: float = 0.92,
         fast_latency_budget_ms: float = 2_000.0,
+        generation_hard_deadline_seconds: float = 6.0,
+        auto_generation_handoff_seconds: float = 0.0,
         quality_admission: QualityAdmission | None = None,
         load_probe: LoadProbe | None = None,
         semantic_comparator: AnswerSemanticComparator | None = None,
+        quality_calibration: QualityCalibration | None = None,
         metrics: MetricSink | None = None,
     ) -> None:
         if language not in {"auto", "zh", "en"}:
             raise ValueError("unsupported answer language")
-        if not 0 <= material_change_threshold <= 1:
-            raise ValueError("material-change threshold must be between zero and one")
+        if generation_hard_deadline_seconds <= 0:
+            raise ValueError("generation hard deadline must be positive")
+        if not 0 <= auto_generation_handoff_seconds <= 0.5:
+            raise ValueError("auto generation handoff must be between zero and 0.5 seconds")
         if adaptive_quality_enabled and metrics is None:
             raise ValueError("adaptive quality requires a metric sink")
+        if adaptive_quality_enabled and (
+            semantic_comparator is None or quality_calibration is None
+        ):
+            raise ValueError("adaptive quality requires calibrated semantic comparison")
+        if (
+            adaptive_quality_enabled
+            and semantic_comparator is not None
+            and quality_calibration is not None
+            and semantic_comparator.version != quality_calibration.comparator_version
+        ):
+            raise ValueError("quality comparator calibration mismatch")
         self._embedding_provider = embedding_provider
         self._retriever = retriever
         self._meeting_memory = meeting_memory
@@ -239,7 +302,13 @@ class RealtimeCoordinator:
         self._clock = clock or SystemClock()
         self._language = language
         self._adaptive_quality_enabled = adaptive_quality_enabled
-        self._material_change_threshold = material_change_threshold
+        self._generation_hard_deadline_seconds = generation_hard_deadline_seconds
+        self._auto_generation_handoff_seconds = auto_generation_handoff_seconds
+        self._material_change_threshold = (
+            quality_calibration.material_change_threshold
+            if quality_calibration is not None
+            else 0.0
+        )
         self._quality_admission = quality_admission or QualityAdmission(
             fast_latency_budget_ms=fast_latency_budget_ms
         )
@@ -256,13 +325,19 @@ class RealtimeCoordinator:
         self._prefetch: _Prefetch | None = None
         self._last_prefetch_ns = -300_000_000
         self._last_remote_final: TranscriptEvent | None = None
+        self._seen_remote_finals: dict[tuple[object, str, int], TranscriptEvent] = {}
         self._last_generation_context: tuple[tuple[object, str, int], _PreparedContext] | None = (
             None
         )
+        self._final_context_key: tuple[object, str, int, str] | None = None
+        self._final_context_task: asyncio.Task[_PreparedContext] | None = None
+        self._context_tasks: set[asyncio.Task[_PreparedContext]] = set()
         self._speech_epoch = 0
         self._last_speech_marker: dict[AudioChannel, tuple[object, ...]] = {}
         self._quality_token: CancellationToken | None = None
         self._quality_task: asyncio.Task[None] | None = None
+        self._quality_run: _QualityRun | None = None
+        self._quality_finalizations: set[asyncio.Task[None]] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
@@ -278,11 +353,32 @@ class RealtimeCoordinator:
         else:
             processed = None
             event = value
+        remote_final_identity = (
+            (event.session_id, event.utterance_id, event.revision)
+            if (
+                event.type == "transcript_final"
+                and event.channel is AudioChannel.REMOTE
+            )
+            else None
+        )
+        if remote_final_identity is not None:
+            canonical_remote_final = self._seen_remote_finals.get(remote_final_identity)
+            if canonical_remote_final is not None:
+                try:
+                    is_same_final = _remote_final_persistence_fingerprint(
+                        event
+                    ) == _remote_final_persistence_fingerprint(canonical_remote_final)
+                except ValueError:
+                    is_same_final = False
+                if not is_same_final:
+                    raise ValueError("conflicting remote final replay")
+                return
         self._observe_speech(event)
         if event.channel is AudioChannel.REMOTE:
             identity = (event.session_id, event.utterance_id, event.revision)
             if self._latest_trigger is not None and identity != self._latest_trigger:
                 self._invalidate_active()
+                self._cancel_final_context()
                 await self._emit(CoordinatorStatus("processing_new_utterance"))
         if event.type == "transcript_partial":
             if event.channel is AudioChannel.REMOTE:
@@ -313,6 +409,8 @@ class RealtimeCoordinator:
             )
         if self._meeting_store is not None:
             self._meeting_memory.rebase_generation(self._meeting_store.ledger_generation)
+        if remote_final_identity is not None:
+            self._seen_remote_finals[remote_final_identity] = event
         if event.channel is AudioChannel.ME:
             return
         self._last_remote_final = event
@@ -320,7 +418,7 @@ class RealtimeCoordinator:
         self._stable_since_ns = self._clock.monotonic_ns()
         should_generate = processed is None or processed.should_generate
         if should_generate:
-            self._start_generation(event)
+            self._start_generation(event, allow_handoff=True)
 
     async def tick(self) -> None:
         self._require_open()
@@ -371,6 +469,8 @@ class RealtimeCoordinator:
         self._require_open()
         if cancel_generation:
             self._invalidate_active()
+            self._cancel_final_context()
+            await self._drain_cancelled_work()
         snapshot = await self._meeting_memory.compact_if_idle()
         if snapshot is not None and self._meeting_store is not None:
             await self._meeting_store.update_memory_snapshot(
@@ -385,6 +485,10 @@ class RealtimeCoordinator:
             raise ValueError("restored current utterance must be a remote final")
         self._last_remote_final = event
         self._stable_remote = event
+        if event is not None:
+            self._seen_remote_finals[
+                (event.session_id, event.utterance_id, event.revision)
+            ] = event
         self._stable_since_ns = self._clock.monotonic_ns() if event is not None else 0
 
     async def aclose(self) -> None:
@@ -392,11 +496,16 @@ class RealtimeCoordinator:
             return
         self._closed = True
         self._invalidate_active()
+        self._cancel_final_context()
         tasks = tuple(self._tasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        context_tasks = tuple(self._context_tasks)
+        if context_tasks:
+            await asyncio.gather(*context_tasks, return_exceptions=True)
+        await self._drain_quality_finalizations()
         snapshot = await self._meeting_memory.compact_if_idle()
         if snapshot is not None and self._meeting_store is not None:
             await self._meeting_store.update_memory_snapshot(
@@ -409,6 +518,7 @@ class RealtimeCoordinator:
         *,
         prepared: _PreparedContext | None = None,
         request_id: str | None = None,
+        allow_handoff: bool = False,
     ) -> str:
         self._invalidate_active()
         self._request_sequence += 1
@@ -422,7 +532,14 @@ class RealtimeCoordinator:
         speech_epoch = self._speech_epoch
         task = asyncio.create_task(
             self._run_generation(
-                event, resolved_request_id, token, speech_epoch, prepared=prepared
+                event,
+                resolved_request_id,
+                token,
+                speech_epoch,
+                prepared=prepared,
+                handoff_seconds=(
+                    self._auto_generation_handoff_seconds if allow_handoff else 0.0
+                ),
             ),
             name=f"generation-{resolved_request_id}",
         )
@@ -439,6 +556,7 @@ class RealtimeCoordinator:
         speech_epoch: int,
         *,
         prepared: _PreparedContext | None,
+        handoff_seconds: float,
     ) -> None:
         if prepared is None:
             await self._emit(CoordinatorStatus("started", request_id))
@@ -450,6 +568,7 @@ class RealtimeCoordinator:
                     MeetingRecallSet((), (), None),
                     (),
                     False,
+                    None,
                 )
         else:
             await self._emit(CoordinatorStatus("started", request_id))
@@ -462,6 +581,7 @@ class RealtimeCoordinator:
                 request_id,
                 tuple(source.source_id for source in context.sources),
                 context.sources,
+                context.retrieval_diagnostic,
             )
         )
         self._last_generation_context = (
@@ -491,18 +611,81 @@ class RealtimeCoordinator:
             ledger=ledger,
             memory_snapshot=snapshot,
         )
-        final_event: SuggestionEvent | None = None
-        first_sentence_latency_ms: float | None = None
-        async for delta in self._generator.stream(request, token):
+        provisional = self._suggestion(
+            event,
+            _local_provisional_delta(
+                request,
+                retrieval_available=context.retrieval_available,
+            ),
+            context.memory,
+            generation_pass="initial",
+        )
+        first_sentence_latency_ms: float | None = _fast_latency_ms(event, provisional)
+        await self._emit(provisional)
+        if handoff_seconds:
+            await asyncio.sleep(handoff_seconds)
             if not self._is_current(request_id, token):
                 return
-            suggestion = self._suggestion(event, delta, context.memory)
-            if first_sentence_latency_ms is None:
-                first_sentence_latency_ms = _fast_latency_ms(event, suggestion)
-            await self._emit(suggestion)
-            if delta.type == "final":
-                final_event = suggestion
-        if final_event is None or not self._is_current(request_id, token):
+        final_event: SuggestionEvent | None = None
+        generation_task = asyncio.create_task(
+            self._next_initial_final(request, token),
+            name=f"generation-stream-{request_id}",
+        )
+        try:
+            done, _ = await asyncio.wait(
+                {generation_task}, timeout=self._generation_hard_deadline_seconds
+            )
+        except asyncio.CancelledError:
+            _detach_generation_task(generation_task)
+            if not self._is_current(request_id, token):
+                raise
+        except Exception:
+            _detach_generation_task(generation_task)
+            pass
+        else:
+            if generation_task not in done:
+                _detach_generation_task(generation_task)
+            else:
+                try:
+                    delta = generation_task.result()
+                except asyncio.CancelledError:
+                    delta = None
+                except Exception:
+                    delta = None
+                if delta is not None and self._is_current(request_id, token):
+                    normalized = _normalize_final_delta(
+                        delta,
+                        request,
+                        retrieval_available=context.retrieval_available,
+                    )
+                    suggestion = self._suggestion(
+                        event,
+                        normalized,
+                        context.memory,
+                        generation_pass="initial",
+                    )
+                    if first_sentence_latency_ms is None:
+                        first_sentence_latency_ms = _fast_latency_ms(event, suggestion)
+                    published = await self._emit(suggestion)
+                    if published is not False:
+                        final_event = suggestion
+        if final_event is None:
+            if not self._is_current(request_id, token):
+                return
+            fallback = _generation_deadline_delta(
+                request,
+                retrieval_available=context.retrieval_available,
+            )
+            final_event = self._suggestion(
+                event,
+                fallback,
+                context.memory,
+                generation_pass="initial",
+            )
+            published = await self._emit(final_event)
+            if published is False:
+                return
+        if not self._is_current(request_id, token):
             return
         if not self._adaptive_quality_enabled:
             await self._persist_suggestion(event, final_event, request)
@@ -513,121 +696,188 @@ class RealtimeCoordinator:
             )
         if self._adaptive_quality_enabled and self._is_current(request_id, token):
             quality_token = CancellationToken()
+            run = _QualityRun(
+                event=event,
+                selected=final_event,
+                request=request,
+                request_id=request_id,
+                generation_token=token,
+                quality_token=quality_token,
+                speech_epoch=speech_epoch,
+                retrieval_available=context.retrieval_available,
+            )
             task = asyncio.create_task(
                 self._run_quality_pass(
-                    event,
-                    final_event,
-                    request,
-                    request_id,
-                    token,
-                    quality_token,
-                    speech_epoch,
+                    run,
                     first_sentence_latency_ms,
                 ),
                 name=f"quality-{request_id}",
             )
             self._quality_token = quality_token
             self._quality_task = task
+            self._quality_run = run
             self._tasks.add(task)
-            task.add_done_callback(self._quality_finished)
+            task.add_done_callback(lambda completed: self._quality_finished(completed, run))
+
+    async def _next_initial_final(
+        self,
+        request: GenerationRequest,
+        token: CancellationToken,
+    ) -> GenerationDelta | None:
+        async for delta in self._generator.stream(request, token):
+            if delta.type == "final":
+                return delta
+        return None
 
     async def _run_quality_pass(
         self,
-        event: TranscriptEvent,
-        fast: SuggestionEvent,
-        request: GenerationRequest,
-        request_id: str,
-        generation_token: CancellationToken,
-        quality_token: CancellationToken,
-        speech_epoch: int,
+        run: _QualityRun,
         fast_first_sentence_latency_ms: float | None,
     ) -> None:
-        outcome = "skipped_load"
-        persisted = fast
         try:
             await asyncio.sleep(0)
-            if not self._quality_is_current(
-                request_id, generation_token, quality_token, speech_epoch
-            ):
-                outcome = "skipped_new_speech"
-                return
             if self._load_probe is None or self._semantic_comparator is None:
                 return
-            load = await self._load_probe.snapshot()
-            if not self._quality_is_current(
-                request_id, generation_token, quality_token, speech_epoch
-            ):
-                outcome = "skipped_new_speech"
-                return
-            if not self._quality_admission.permits(load, fast_first_sentence_latency_ms):
-                return
-            if not self._quality_is_current(
-                request_id, generation_token, quality_token, speech_epoch
-            ):
-                outcome = "skipped_new_speech"
+            blocked = await self._quality_block_reason(
+                run,
+                fast_first_sentence_latency_ms,
+            )
+            if blocked is not None:
+                run.outcome = blocked
                 return
             quality: SuggestionEvent | None = None
-            async for delta in self._quality_generator.stream(request, quality_token):
-                if not self._quality_is_current(
-                    request_id, generation_token, quality_token, speech_epoch
-                ):
-                    outcome = "skipped_new_speech"
+            async for delta in self._quality_generator.stream(
+                run.request,
+                run.quality_token,
+            ):
+                blocked = await self._quality_block_reason(
+                    run,
+                    fast_first_sentence_latency_ms,
+                )
+                if blocked is not None:
+                    run.outcome = blocked
                     return
                 if delta.type == "final":
-                    quality = self._suggestion(
-                        event,
+                    normalized = _normalize_final_delta(
                         delta,
+                        run.request,
+                        retrieval_available=run.retrieval_available,
+                    )
+                    quality = self._suggestion(
+                        run.event,
+                        normalized,
                         MeetingRecallSet(
-                            request.recent_turns,
-                            request.meeting_recalls,
-                            request.memory_snapshot,
+                            run.request.recent_turns,
+                            run.request.meeting_recalls,
+                            run.request.memory_snapshot,
                         ),
+                        generation_pass="quality",
                     )
             if quality is None:
-                outcome = "no_material_change"
+                run.outcome = "no_material_change"
                 return
-            source_set_changed = set(quality.knowledge_source_ids) != set(fast.knowledge_source_ids)
+            same_answer = (
+                _normalize(quality.text) == _normalize(run.selected.text)
+                and set(quality.knowledge_source_ids)
+                == set(run.selected.knowledge_source_ids)
+                and quality.degraded == run.selected.degraded
+            )
+            source_set_changed = set(quality.knowledge_source_ids) != set(
+                run.selected.knowledge_source_ids
+            )
             materially_changed = source_set_changed
             if not source_set_changed:
                 similarity = await self._semantic_comparator.compare(
-                    _normalize(fast.text), _normalize(quality.text)
+                    _normalize(run.selected.text), _normalize(quality.text)
                 )
-                materially_changed = similarity < self._material_change_threshold
-            if not self._quality_is_current(
-                request_id, generation_token, quality_token, speech_epoch
-            ):
-                outcome = "skipped_new_speech"
+                materially_changed = (
+                    not same_answer and similarity < self._material_change_threshold
+                )
+            blocked = await self._quality_block_reason(
+                run,
+                fast_first_sentence_latency_ms,
+            )
+            if blocked is not None:
+                run.outcome = blocked
                 return
             if not materially_changed:
-                outcome = "no_material_change"
+                run.outcome = "no_material_change"
                 return
-            await self._emit(quality)
-            persisted = quality
-            outcome = "applied"
+            published = await self._emit(quality)
+            if published is False:
+                run.outcome = "skipped_publish"
+                return
+            run.selected = quality
+            run.outcome = "applied"
         except asyncio.CancelledError:
-            if speech_epoch != self._speech_epoch:
-                outcome = "skipped_new_speech"
+            if run.outcome != "applied" and run.speech_epoch != self._speech_epoch:
+                run.outcome = "skipped_new_speech"
             raise
         except Exception:
-            outcome = "skipped_load"
+            run.outcome = "skipped_load"
         finally:
-            try:
-                await asyncio.shield(self._persist_suggestion(event, persisted, request))
-            except Exception:
-                pass
-            self._record_quality_outcome(request_id, outcome)
+            self._schedule_quality_finalization(run)
+
+    async def _quality_block_reason(
+        self,
+        run: _QualityRun,
+        fast_first_sentence_latency_ms: float | None,
+    ) -> str | None:
+        if not self._quality_is_current(
+            run.request_id,
+            run.generation_token,
+            run.quality_token,
+            run.speech_epoch,
+        ):
+            return "skipped_new_speech"
+        if self._load_probe is None:
+            return "skipped_load"
+        load = await self._load_probe.snapshot()
+        if not self._quality_is_current(
+            run.request_id,
+            run.generation_token,
+            run.quality_token,
+            run.speech_epoch,
+        ):
+            return "skipped_new_speech"
+        if not self._quality_admission.permits(load, fast_first_sentence_latency_ms):
+            return "skipped_load"
+        return None
 
     async def _context_for_final(self, event: TranscriptEvent) -> _PreparedContext:
         prefetch = self._prefetch
-        if prefetch is not None and _prefetch_matches(prefetch.event, event):
+        if (
+            prefetch is not None
+            and prefetch.context.sources
+            and _prefetch_matches(prefetch.event, event)
+        ):
             return prefetch.context
-        return await self._prepare_context(event.text)
+        key = (
+            event.session_id,
+            event.utterance_id,
+            event.revision,
+            _normalize(event.text),
+        )
+        task = self._final_context_task
+        if task is None or self._final_context_key != key:
+            self._cancel_final_context()
+            task = asyncio.create_task(
+                self._prepare_context(event.text, confirm_empty=True),
+                name=f"final-context-{event.utterance_id}",
+            )
+            self._final_context_key = key
+            self._final_context_task = task
+            self._context_tasks.add(task)
+            task.add_done_callback(self._final_context_finished)
+        return await asyncio.shield(task)
 
-    async def _prepare_context(self, text: str) -> _PreparedContext:
+    async def _prepare_context(
+        self, text: str, *, confirm_empty: bool = False
+    ) -> _PreparedContext:
         query = await self._embedding_provider.embed_query(text)
-        memory_result, source_result = await asyncio.gather(
+        memory_result, retrieval_result = await asyncio.gather(
             self._meeting_memory.recall(query, token_budget=500),
-            self._retriever.query(query),
+            self._retrieve_with_diagnostic(query),
             return_exceptions=True,
         )
         memory = (
@@ -635,19 +885,45 @@ class RealtimeCoordinator:
             if isinstance(memory_result, MeetingRecallSet)
             else MeetingRecallSet((), (), None)
         )
-        if isinstance(source_result, BaseException):
+        if isinstance(retrieval_result, BaseException):
             retrieval_available = False
             sources: tuple[SourceRef, ...] = ()
+            retrieval_diagnostic = None
         else:
             retrieval_available = True
-            sources = tuple(source_result)
-        return _PreparedContext(query, memory, sources, retrieval_available)
+            sources = retrieval_result.sources
+            retrieval_diagnostic = retrieval_result.diagnostic
+            if confirm_empty and not sources:
+                try:
+                    confirmed = await self._retrieve_with_diagnostic(query)
+                except Exception:
+                    pass
+                else:
+                    sources = confirmed.sources
+                    retrieval_diagnostic = confirmed.diagnostic
+        return _PreparedContext(
+            query,
+            memory,
+            sources,
+            retrieval_available,
+            retrieval_diagnostic,
+        )
+
+    async def _retrieve_with_diagnostic(
+        self, query: EmbeddedQuery
+    ) -> DiagnosticRetrievalResult:
+        retriever = self._retriever
+        if isinstance(retriever, DiagnosticRetriever):
+            return await retriever.query_with_diagnostic(query)
+        return DiagnosticRetrievalResult(tuple(await retriever.query(query)), None)
 
     def _suggestion(
         self,
         trigger: TranscriptEvent,
         delta: GenerationDelta,
         memory: MeetingRecallSet,
+        *,
+        generation_pass: Literal["initial", "quality"],
     ) -> SuggestionEvent:
         refs_by_id = {recall.ref_id: recall for recall in memory.recalls}
         meeting_refs = tuple(
@@ -684,6 +960,10 @@ class RealtimeCoordinator:
                 "knowledge_source_ids": knowledge_ids,
                 "meeting_refs": meeting_refs,
                 "degraded": delta.degraded,
+                "generation_pass": generation_pass,
+                "generation_origin": delta.generation_origin,
+                "llm_attempted": delta.llm_attempted,
+                "llm_succeeded": delta.llm_succeeded,
                 "end_sequence": trigger.end_sequence,
             }
         )
@@ -699,16 +979,75 @@ class RealtimeCoordinator:
         self._latest_request_id = None
         self._latest_trigger = None
 
+    def _cancel_final_context(self) -> None:
+        task = self._final_context_task
+        self._final_context_key = None
+        self._final_context_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _final_context_finished(
+        self, task: asyncio.Task[_PreparedContext]
+    ) -> None:
+        self._context_tasks.discard(task)
+        failed = task.cancelled() or task.exception() is not None
+        if failed and self._final_context_task is task:
+            self._final_context_key = None
+            self._final_context_task = None
+
     def _generation_finished(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
         if self._active_task is task:
             self._active_task = None
 
-    def _quality_finished(self, task: asyncio.Task[None]) -> None:
+    def _quality_finished(self, task: asyncio.Task[None], run: _QualityRun) -> None:
+        if not run.finalization_started:
+            if run.speech_epoch != self._speech_epoch:
+                run.outcome = "skipped_new_speech"
+            self._schedule_quality_finalization(run)
         self._tasks.discard(task)
         if self._quality_task is task:
             self._quality_task = None
             self._quality_token = None
+            self._quality_run = None
+
+    def _schedule_quality_finalization(self, run: _QualityRun) -> None:
+        if run.finalization_started:
+            return
+        run.finalization_started = True
+        task = asyncio.create_task(
+            self._finalize_quality_run(run),
+            name=f"quality-finalize-{run.request_id}",
+        )
+        self._quality_finalizations.add(task)
+        task.add_done_callback(self._quality_finalization_finished)
+
+    async def _finalize_quality_run(self, run: _QualityRun) -> None:
+        try:
+            persisted = await self._persist_suggestion(run.event, run.selected, run.request)
+        except Exception:
+            persisted = False
+        if not persisted and run.outcome == "applied":
+            run.outcome = "skipped_persist"
+        self._record_quality_outcome(run.request_id, run.outcome)
+
+    def _quality_finalization_finished(self, task: asyncio.Task[None]) -> None:
+        self._quality_finalizations.discard(task)
+
+    async def _drain_cancelled_work(self) -> None:
+        tasks = tuple(self._tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        context_tasks = tuple(self._context_tasks)
+        if context_tasks:
+            await asyncio.gather(*context_tasks, return_exceptions=True)
+        await self._drain_quality_finalizations()
+
+    async def _drain_quality_finalizations(self) -> None:
+        while self._quality_finalizations:
+            tasks = tuple(self._quality_finalizations)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._quality_finalizations.difference_update(tasks)
 
     def _observe_speech(self, event: TranscriptEvent) -> None:
         marker = (
@@ -749,17 +1088,20 @@ class RealtimeCoordinator:
         event: TranscriptEvent,
         suggestion: SuggestionEvent,
         request: GenerationRequest,
-    ) -> None:
+    ) -> bool:
         if self._meeting_store is None or event.type != "transcript_final":
-            return
+            return True
         cited = tuple(
             source
             for identifier in suggestion.knowledge_source_ids
             for source in request.sources
             if source.source_id == identifier
         )
-        await self._meeting_store.append_suggestion(suggestion, source_refs=cited)
+        persisted = await self._meeting_store.append_suggestion(suggestion, source_refs=cited)
+        if not persisted:
+            return False
         self._meeting_memory.rebase_generation(self._meeting_store.ledger_generation)
+        return True
 
     def _record_quality_outcome(self, request_id: str, outcome: str) -> None:
         metrics = self._metrics
@@ -781,10 +1123,11 @@ class RealtimeCoordinator:
             and self._active_token is token
         )
 
-    async def _emit(self, value: SuggestionEvent | CoordinatorStatus) -> None:
+    async def _emit(self, value: SuggestionEvent | CoordinatorStatus) -> object:
         result = self._event_sink(value)
         if inspect.isawaitable(result):
-            await result
+            return await result
+        return result
 
     def _require_open(self) -> None:
         if self._closed:
@@ -795,6 +1138,16 @@ def _normalize(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
+def _detach_generation_task(task: asyncio.Task[GenerationDelta | None]) -> None:
+    task.cancel()
+    task.add_done_callback(_consume_generation_task)
+
+
+def _consume_generation_task(task: asyncio.Task[GenerationDelta | None]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 def _prefetch_matches(partial: TranscriptEvent, final: TranscriptEvent) -> bool:
     if (
         partial.session_id != final.session_id
@@ -803,11 +1156,7 @@ def _prefetch_matches(partial: TranscriptEvent, final: TranscriptEvent) -> bool:
     ):
         return False
     left, right = _normalize(partial.text), _normalize(final.text)
-    if not left or not right:
-        return False
-    if SequenceMatcher(None, left, right, autojunk=False).ratio() < 0.90:
-        return False
-    return set(_SPECIAL.findall(left)) == set(_SPECIAL.findall(right))
+    return bool(left) and left == right
 
 
 def _fast_latency_ms(event: TranscriptEvent, suggestion: SuggestionEvent) -> float | None:
@@ -816,6 +1165,215 @@ def _fast_latency_ms(event: TranscriptEvent, suggestion: SuggestionEvent) -> flo
     if capture_end <= 0 or emitted < capture_end:
         return None
     return (emitted - capture_end) / 1_000_000
+
+
+def _local_provisional_delta(
+    request: GenerationRequest,
+    *,
+    retrieval_available: bool,
+) -> GenerationDelta:
+    source = request.sources[0] if request.sources else None
+    chinese = request.language == "zh" or (
+        request.language == "auto" and _contains_cjk(request.current_utterance.text)
+    )
+    degraded = not retrieval_available
+    if not retrieval_available:
+        text = (
+            "知识库检索暂不可用；以下仅为临时提示。"
+            if chinese
+            else "Knowledge retrieval is temporarily unavailable; this is only a provisional prompt."
+        )
+        source_ids: tuple[str, ...] = ()
+    elif source is None:
+        text = (
+            "知识库暂未找到匹配证据；先核对问题范围。"
+            if chinese
+            else "No matching knowledge evidence yet; verify the question scope."
+        )
+        source_ids = ()
+    else:
+        excerpt = _bounded_excerpt(source.content or source.title, chinese=chinese)
+        prefix = "知识库速答：" if chinese else "Quick knowledge draft: "
+        text = prefix + excerpt
+        source_ids = (source.source_id,)
+    return GenerationDelta(
+        type="delta",
+        request_id=request.request_id,
+        text=text,
+        knowledge_source_ids=source_ids,
+        meeting_ref_ids=(),
+        degraded=degraded,
+        status=(
+            "provisional_local_retrieval_unavailable"
+            if degraded
+            else "provisional_local"
+        ),
+        generation_origin="local_provisional",
+        llm_attempted=False,
+        llm_succeeded=False,
+    )
+
+
+def _generation_deadline_delta(
+    request: GenerationRequest,
+    *,
+    retrieval_available: bool,
+) -> GenerationDelta:
+    fallback = _local_provisional_delta(
+        request,
+        retrieval_available=retrieval_available,
+    )
+    return GenerationDelta(
+        type="final",
+        request_id=request.request_id,
+        text=fallback.text,
+        knowledge_source_ids=fallback.knowledge_source_ids,
+        meeting_ref_ids=(),
+        degraded=fallback.degraded,
+        status="coordinator_generation_fallback",
+        generation_origin=(
+            "local_grounding_fallback"
+            if retrieval_available
+            else "local_retrieval_fallback"
+        ),
+        llm_attempted=True,
+        llm_succeeded=False,
+    )
+
+
+def _normalize_final_delta(
+    delta: GenerationDelta,
+    request: GenerationRequest,
+    *,
+    retrieval_available: bool,
+) -> GenerationDelta:
+    unsafe = (
+        delta.degraded or not _strictly_extractive_cloud_final(delta, request)
+    )
+    if not unsafe:
+        return delta
+    fallback = _local_provisional_delta(
+        request,
+        retrieval_available=retrieval_available,
+    )
+    return GenerationDelta(
+        type="final",
+        request_id=request.request_id,
+        text=fallback.text,
+        knowledge_source_ids=fallback.knowledge_source_ids,
+        meeting_ref_ids=(),
+        degraded=fallback.degraded,
+        status=(
+            "local_final_retrieval_unavailable"
+            if fallback.degraded
+            else "local_final_grounding_fallback"
+        ),
+        generation_origin=(
+            "local_input_fallback"
+            if delta.generation_origin == "local_input_fallback"
+            else "local_retrieval_fallback"
+            if not retrieval_available
+            else "local_grounding_fallback"
+        ),
+        llm_attempted=delta.llm_attempted,
+        llm_succeeded=delta.llm_succeeded,
+    )
+
+
+def _strictly_extractive_cloud_final(
+    delta: GenerationDelta,
+    request: GenerationRequest,
+) -> bool:
+    sources_by_id = {source.source_id: source for source in request.sources}
+    metadata_ids = delta.knowledge_source_ids
+    if (
+        not sources_by_id
+        or not delta.text.strip()
+        or not metadata_ids
+        or len(metadata_ids) != len(set(metadata_ids))
+        or any(identifier not in sources_by_id for identifier in metadata_ids)
+        or delta.meeting_ref_ids
+    ):
+        return False
+
+    exact_citations = tuple(_EVIDENCE_CITATION.findall(delta.text))
+    text_without_exact_citations = _EVIDENCE_CITATION.sub("", delta.text)
+    if (
+        not exact_citations
+        or any(identifier.startswith("M") for identifier in exact_citations)
+        or _CITATION_LIKE.search(text_without_exact_citations)
+        or set(exact_citations) != set(metadata_ids)
+    ):
+        return False
+
+    normalized_text = _POST_SENTENCE_CITATIONS.sub(
+        lambda match: f" {match.group('cites').strip()}{match.group('punct')} ",
+        delta.text,
+    )
+    sentences = tuple(
+        sentence.strip()
+        for sentence in _ANSWER_SENTENCE_BOUNDARY.split(normalized_text)
+        if sentence.strip()
+    )
+    if not sentences:
+        return False
+    for sentence in sentences:
+        sentence_citations = tuple(_EVIDENCE_CITATION.findall(sentence))
+        body = _extractive_normalize(_EVIDENCE_CITATION.sub("", sentence))
+        if not sentence_citations or not body:
+            return False
+        for identifier in sentence_citations:
+            source = sources_by_id.get(identifier)
+            if source is None or not any(
+                body in _extractive_sentences(candidate)
+                for candidate in (source.title, source.content)
+                if candidate.strip()
+            ):
+                return False
+    return True
+
+
+def _extractive_normalize(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    normalized = normalized.translate(str.maketrans("，。；：！？", ",.;:!?"))
+    normalized = " ".join(normalized.split())
+    normalized = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", normalized)
+    normalized = normalized.strip()
+    if normalized and normalized[-1] not in ".!?":
+        normalized += "."
+    return normalized
+
+
+def _extractive_sentences(value: str) -> frozenset[str]:
+    return frozenset(
+        normalized
+        for sentence in _ANSWER_SENTENCE_BOUNDARY.split(value)
+        if (normalized := _extractive_normalize(sentence))
+    )
+
+
+def _bounded_excerpt(value: str, *, chinese: bool, limit: int = 240) -> str:
+    normalized = " ".join(value.split())
+    fallback = "已找到相关证据。" if chinese else "Relevant evidence found."
+    if not normalized:
+        return fallback
+    boundaries = [
+        index + 1
+        for marker in ("。", "！", "？", ".", "!", "?")
+        if 0 <= (index := normalized.find(marker)) < limit
+    ]
+    end = min(boundaries, default=min(len(normalized), max(1, limit - 1)))
+    excerpt = normalized[:end].strip()
+    if not excerpt:
+        return fallback
+    excerpt = excerpt.rstrip(" ,，;；:")
+    if excerpt.endswith(("。", "！", "？", ".", "!", "?")):
+        return excerpt
+    return excerpt + ("。" if chinese else ".")
+
+
+def _contains_cjk(value: str) -> bool:
+    return any("\u3400" <= character <= "\u9fff" for character in value)
 
 
 __all__ = [

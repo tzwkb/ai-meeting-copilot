@@ -212,12 +212,15 @@ class PrioritizedEmbeddingQueue:
             asyncio.PriorityQueue(maxsize=max_pending)
         )
         self._workers: list[asyncio.Task[None]] = []
+        self._put_waiters: dict[asyncio.Task[None], asyncio.Future[None]] = {}
+        self._close_lock = asyncio.Lock()
         self._sequence = 0
+        self._in_flight = 0
         self._closed = False
 
     @property
     def depth(self) -> int:
-        return self._queue.qsize()
+        return self._queue.qsize() + self._in_flight
 
     @property
     def provider_id(self) -> str:
@@ -283,7 +286,27 @@ class PrioritizedEmbeddingQueue:
         future: asyncio.Future[object] = loop.create_future()
         sequence = self._sequence
         self._sequence += 1
-        await self._queue.put((priority, sequence, _EmbeddingJob(kind, texts, future)))
+        queued = (priority, sequence, _EmbeddingJob(kind, texts, future))
+        try:
+            self._queue.put_nowait(queued)
+        except asyncio.QueueFull:
+            put_task = asyncio.create_task(
+                self._queue.put(queued),
+                name=f"embedding-priority-put-{sequence}",
+            )
+            put_settled: asyncio.Future[None] = loop.create_future()
+            self._put_waiters[put_task] = put_settled
+            try:
+                await put_task
+            except asyncio.CancelledError:
+                future.cancel()
+                if self._closed:
+                    raise RuntimeError("embedding queue is closed") from None
+                raise
+            finally:
+                self._put_waiters.pop(put_task, None)
+                if not put_settled.done():
+                    put_settled.set_result(None)
         return await future
 
     def _start_workers(self) -> None:
@@ -297,6 +320,7 @@ class PrioritizedEmbeddingQueue:
     async def _worker(self) -> None:
         while True:
             _, _, job = await self._queue.get()
+            self._in_flight += 1
             try:
                 if job.kind == "query":
                     result: object = await self.provider.embed_query(job.texts[0])
@@ -312,22 +336,35 @@ class PrioritizedEmbeddingQueue:
                 if not job.future.done():
                     job.future.set_exception(error)
             finally:
+                self._in_flight -= 1
                 self._queue.task_done()
 
     async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for worker in self._workers:
-            worker.cancel()
-        if self._workers:
-            await asyncio.gather(*self._workers, return_exceptions=True)
-        self._workers.clear()
-        while not self._queue.empty():
-            _, _, job = self._queue.get_nowait()
-            if not job.future.done():
-                job.future.set_exception(RuntimeError("embedding queue is closed"))
-            self._queue.task_done()
+        async with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            put_waiters = tuple(self._put_waiters.items())
+            for put_task, _settled in put_waiters:
+                put_task.cancel()
+            if put_waiters:
+                await asyncio.gather(
+                    *(put_task for put_task, _settled in put_waiters),
+                    return_exceptions=True,
+                )
+                await asyncio.gather(
+                    *(settled for _put_task, settled in put_waiters)
+                )
+            for worker in self._workers:
+                worker.cancel()
+            if self._workers:
+                await asyncio.gather(*self._workers, return_exceptions=True)
+            self._workers.clear()
+            while not self._queue.empty():
+                _, _, job = self._queue.get_nowait()
+                if not job.future.done():
+                    job.future.set_exception(RuntimeError("embedding queue is closed"))
+                self._queue.task_done()
 
 
 class KnowledgeIndexer:

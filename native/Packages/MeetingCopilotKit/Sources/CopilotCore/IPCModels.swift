@@ -54,6 +54,19 @@ public enum EvidenceStatus: String, Codable, Equatable, Sendable {
     case noKnowledgeEvidence = "no_knowledge_evidence"
 }
 
+public enum GenerationPass: String, Codable, Equatable, Sendable {
+    case initial
+    case quality
+}
+
+public enum GenerationOrigin: String, Codable, Equatable, Sendable {
+    case localProvisional = "local_provisional"
+    case cloudGrounded = "cloud_grounded"
+    case localGroundingFallback = "local_grounding_fallback"
+    case localRetrievalFallback = "local_retrieval_fallback"
+    case localInputFallback = "local_input_fallback"
+}
+
 public enum AudioResetReason: String, Codable, Equatable, Sendable {
     case replayOverflow = "replay_overflow"
     case captureOverrun = "capture_overrun"
@@ -176,13 +189,20 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
     public let knowledgeSourceIDs: [KnowledgeSourceID]
     public let meetingRefs: [MeetingRef]
     public let degraded: Bool
+    public let generationPass: GenerationPass
+    public let generationOrigin: GenerationOrigin
+    public let llmAttempted: Bool
+    public let llmSucceeded: Bool
     public let endSequence: UInt64
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, sessionID = "session_id"
         case utteranceID = "utterance_id", revision, requestID = "request_id"
         case serviceEmittedMonotonicNanos = "service_emitted_monotonic_ns", text
         case evidenceStatus = "evidence_status", knowledgeSourceIDs = "knowledge_source_ids"
-        case meetingRefs = "meeting_refs", degraded, endSequence = "end_sequence"
+        case meetingRefs = "meeting_refs", degraded
+        case generationPass = "generation_pass", generationOrigin = "generation_origin"
+        case llmAttempted = "llm_attempted", llmSucceeded = "llm_succeeded"
+        case endSequence = "end_sequence"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -199,6 +219,10 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
         try container.encode(knowledgeSourceIDs, forKey: .knowledgeSourceIDs)
         try container.encode(meetingRefs, forKey: .meetingRefs)
         try container.encode(degraded, forKey: .degraded)
+        try container.encode(generationPass, forKey: .generationPass)
+        try container.encode(generationOrigin, forKey: .generationOrigin)
+        try container.encode(llmAttempted, forKey: .llmAttempted)
+        try container.encode(llmSucceeded, forKey: .llmSucceeded)
         try container.encode(endSequence, forKey: .endSequence)
     }
 }
@@ -216,6 +240,10 @@ public extension SuggestionEvent {
         knowledgeSourceIDs: [KnowledgeSourceID] = [],
         meetingRefs: [MeetingRef] = [],
         degraded: Bool = false,
+        generationPass: GenerationPass = .initial,
+        generationOrigin: GenerationOrigin = .cloudGrounded,
+        llmAttempted: Bool = true,
+        llmSucceeded: Bool = true,
         endSequence: UInt64
     ) -> SuggestionEvent {
         SuggestionEvent(
@@ -231,6 +259,10 @@ public extension SuggestionEvent {
             knowledgeSourceIDs: knowledgeSourceIDs,
             meetingRefs: meetingRefs,
             degraded: degraded,
+            generationPass: generationPass,
+            generationOrigin: generationOrigin,
+            llmAttempted: llmAttempted,
+            llmSucceeded: llmSucceeded,
             endSequence: endSequence
         )
     }
@@ -433,6 +465,24 @@ public struct HeartbeatCommand: Codable, Equatable, Sendable {
     }
 }
 
+public struct ResourceSnapshotCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let snapshotID: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, snapshotID = "snapshot_id"
+    }
+}
+
+public struct ResourceCloseBarrierCommand: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let barrierID: String
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, barrierID = "barrier_id"
+    }
+}
+
 public struct ReadyEvent: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String; public let serviceVersion: String
     enum CodingKeys: String, CodingKey {
@@ -478,6 +528,85 @@ public struct HeartbeatAckEvent: Codable, Equatable, Sendable {
     }
 }
 
+public struct ResourceSnapshotEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let snapshotID: String
+    public let queueDepth: Int
+    public let orphanConnections: Int
+    public let serviceProcessID: Int32
+    public let serviceRSSMiB: Double
+
+    public init(
+        protocolVersion: Int,
+        type: String,
+        snapshotID: String,
+        queueDepth: Int,
+        orphanConnections: Int,
+        serviceProcessID: Int32,
+        serviceRSSMiB: Double
+    ) {
+        precondition(serviceRSSMiB.isFinite && serviceRSSMiB >= 0)
+        self.protocolVersion = protocolVersion
+        self.type = type
+        self.snapshotID = snapshotID
+        self.queueDepth = queueDepth
+        self.orphanConnections = orphanConnections
+        self.serviceProcessID = serviceProcessID
+        self.serviceRSSMiB = serviceRSSMiB
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, snapshotID = "snapshot_id"
+        case queueDepth = "queue_depth", orphanConnections = "orphan_connections"
+        case serviceProcessID = "service_process_id"
+        case serviceRSSMiB = "service_rss_mib"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        protocolVersion = try container.decode(Int.self, forKey: .protocolVersion)
+        type = try container.decode(String.self, forKey: .type)
+        snapshotID = try container.decode(String.self, forKey: .snapshotID)
+        queueDepth = try container.decode(Int.self, forKey: .queueDepth)
+        orphanConnections = try container.decode(Int.self, forKey: .orphanConnections)
+        serviceProcessID = try container.decode(Int32.self, forKey: .serviceProcessID)
+        let serviceRSSMiB = try container.decode(Double.self, forKey: .serviceRSSMiB)
+        guard serviceRSSMiB.isFinite, serviceRSSMiB >= 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .serviceRSSMiB,
+                in: container,
+                debugDescription: "service_rss_mib must be finite and non-negative"
+            )
+        }
+        self.serviceRSSMiB = serviceRSSMiB
+    }
+}
+
+public struct ResourceCloseBarrierEvent: Codable, Equatable, Sendable {
+    public let protocolVersion: Int
+    public let type: String
+    public let barrierID: String
+    public let lifecycleDrained: Bool
+
+    public init(
+        protocolVersion: Int,
+        type: String,
+        barrierID: String,
+        lifecycleDrained: Bool
+    ) {
+        self.protocolVersion = protocolVersion
+        self.type = type
+        self.barrierID = barrierID
+        self.lifecycleDrained = lifecycleDrained
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion = "protocol_version", type, barrierID = "barrier_id"
+        case lifecycleDrained = "lifecycle_drained"
+    }
+}
+
 public struct AudioAckEvent: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String
     public let acknowledged: SequenceCursor; public let latestSilence: SequenceCursor?
@@ -499,9 +628,17 @@ public struct AudioResetAckEvent: Codable, Equatable, Sendable {
 public struct RetrievalStatusEvent: Codable, Equatable, Sendable {
     public let protocolVersion: Int; public let type: String; public let requestID: String
     public let status: RetrievalStatus; public let knowledgeSourceIDs: [KnowledgeSourceID]
+    public let querySHA256: String?
+    public let snapshotSHA256: String?
+    public let denseTopScore: Double?
+    public let sparseTopScore: Double?
+    public let gatePassed: Bool?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, requestID = "request_id", status
         case knowledgeSourceIDs = "knowledge_source_ids"
+        case querySHA256 = "query_sha256", snapshotSHA256 = "snapshot_sha256"
+        case denseTopScore = "dense_top_score", sparseTopScore = "sparse_top_score"
+        case gatePassed = "gate_passed"
     }
 }
 
@@ -753,6 +890,8 @@ public enum ClientCommand: Codable, Equatable, Sendable {
     case forceGenerate(ForceGenerateCommand)
     case resetAudioStream(ResetAudioStreamCommand)
     case heartbeat(HeartbeatCommand)
+    case resourceSnapshot(ResourceSnapshotCommand)
+    case resourceCloseBarrier(ResourceCloseBarrierCommand)
 
     public init(from decoder: Decoder) throws {
         let type = try validateProtocol(decoder)
@@ -845,6 +984,30 @@ public enum ClientCommand: Codable, Equatable, Sendable {
                 "protocol_version", "type", "heartbeat_id", "client_monotonic_ns",
             ])
             decoded = .heartbeat(try HeartbeatCommand(from: decoder))
+        case "resource_snapshot":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "snapshot_id",
+            ])
+            let value = try ResourceSnapshotCommand(from: decoder)
+            guard !value.snapshotID.isEmpty, value.snapshotID.count <= 64 else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "invalid resource snapshot identity")
+                )
+            }
+            decoded = .resourceSnapshot(value)
+        case "resource_close_barrier":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "barrier_id",
+            ])
+            let value = try ResourceCloseBarrierCommand(from: decoder)
+            guard !value.barrierID.isEmpty, value.barrierID.count <= 64 else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "invalid resource close barrier identity")
+                )
+            }
+            decoded = .resourceCloseBarrier(value)
         default:
             throw DecodingError.dataCorrupted(
                 .init(codingPath: decoder.codingPath, debugDescription: "unknown command type")
@@ -867,6 +1030,8 @@ public enum ClientCommand: Codable, Equatable, Sendable {
         case .forceGenerate(let value): try value.encode(to: encoder)
         case .resetAudioStream(let value): try value.encode(to: encoder)
         case .heartbeat(let value): try value.encode(to: encoder)
+        case .resourceSnapshot(let value): try value.encode(to: encoder)
+        case .resourceCloseBarrier(let value): try value.encode(to: encoder)
         }
     }
 }
@@ -877,6 +1042,8 @@ public enum ServerEvent: Codable, Equatable, Sendable {
     case recoverableMeetings(RecoverableMeetingsEvent)
     case health(HealthEvent)
     case heartbeatAck(HeartbeatAckEvent)
+    case resourceSnapshot(ResourceSnapshotEvent)
+    case resourceCloseBarrier(ResourceCloseBarrierEvent)
     case audioAck(AudioAckEvent)
     case audioResetAck(AudioResetAckEvent)
     case checkpoint(CheckpointMessage)
@@ -918,6 +1085,35 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                 "protocol_version", "type", "heartbeat_id", "service_monotonic_ns",
             ])
             decoded = .heartbeatAck(try HeartbeatAckEvent(from: decoder))
+        case "resource_snapshot":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "snapshot_id", "queue_depth",
+                "orphan_connections", "service_process_id", "service_rss_mib",
+            ])
+            let value = try ResourceSnapshotEvent(from: decoder)
+            guard !value.snapshotID.isEmpty, value.snapshotID.count <= 64,
+                  value.queueDepth >= 0, value.orphanConnections >= 0,
+                  value.serviceProcessID > 0,
+                  value.serviceRSSMiB.isFinite, value.serviceRSSMiB >= 0 else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "invalid resource snapshot")
+                )
+            }
+            decoded = .resourceSnapshot(value)
+        case "resource_close_barrier":
+            try decoder.validateAllowedKeys([
+                "protocol_version", "type", "barrier_id", "lifecycle_drained",
+            ])
+            let value = try ResourceCloseBarrierEvent(from: decoder)
+            guard !value.barrierID.isEmpty, value.barrierID.count <= 64,
+                  value.lifecycleDrained else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: decoder.codingPath,
+                          debugDescription: "invalid resource close barrier")
+                )
+            }
+            decoded = .resourceCloseBarrier(value)
         case "audio_ack":
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "acknowledged", "latest_silence",
@@ -972,12 +1168,31 @@ public enum ServerEvent: Codable, Equatable, Sendable {
         case "retrieval_status":
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "request_id", "status", "knowledge_source_ids",
+                "query_sha256", "snapshot_sha256", "dense_top_score", "sparse_top_score",
+                "gate_passed",
             ])
             let value = try RetrievalStatusEvent(from: decoder)
-            guard !value.requestID.isEmpty else {
+            let diagnosticPresent = value.querySHA256 != nil
+                || value.snapshotSHA256 != nil
+                || value.denseTopScore != nil
+                || value.sparseTopScore != nil
+                || value.gatePassed != nil
+            let diagnosticValid = !diagnosticPresent || (
+                value.status != .started
+                    && value.querySHA256?.range(
+                        of: "^[0-9a-f]{64}$", options: .regularExpression
+                    ) != nil
+                    && value.snapshotSHA256?.range(
+                        of: "^[0-9a-f]{64}$", options: .regularExpression
+                    ) != nil
+                    && value.gatePassed != nil
+                    && (value.denseTopScore?.isFinite ?? true)
+                    && (value.sparseTopScore?.isFinite ?? true)
+            )
+            guard !value.requestID.isEmpty, diagnosticValid else {
                 throw DecodingError.dataCorrupted(
                     .init(codingPath: decoder.codingPath,
-                          debugDescription: "retrieval request_id must be non-empty")
+                          debugDescription: "invalid retrieval status")
                 )
             }
             decoded = .retrievalStatus(value)
@@ -1015,7 +1230,8 @@ public enum ServerEvent: Codable, Equatable, Sendable {
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "session_id", "utterance_id", "revision",
                 "request_id", "service_emitted_monotonic_ns", "text", "evidence_status",
-                "knowledge_source_ids", "meeting_refs", "degraded", "end_sequence",
+                "knowledge_source_ids", "meeting_refs", "degraded", "generation_pass",
+                "generation_origin", "llm_attempted", "llm_succeeded", "end_sequence",
             ])
             try decoder.validateObjectArray("meeting_refs", allowed: [
                 "ref_id", "session_id", "utterance_id", "capture_end_monotonic_ns", "channel",
@@ -1023,7 +1239,15 @@ public enum ServerEvent: Codable, Equatable, Sendable {
             let value = try SuggestionEvent(from: decoder)
             let expected: EvidenceStatus = value.knowledgeSourceIDs.isEmpty
                 ? .noKnowledgeEvidence : .grounded
-            guard !value.requestID.isEmpty, value.evidenceStatus == expected else {
+            let localWithoutLLM = [
+                GenerationOrigin.localProvisional, .localInputFallback,
+            ].contains(value.generationOrigin)
+            let validGenerationAttestation = (!value.llmSucceeded || value.llmAttempted)
+                && (!localWithoutLLM || (!value.llmAttempted && !value.llmSucceeded))
+                && (value.generationOrigin != .cloudGrounded
+                    || (value.llmAttempted && value.llmSucceeded))
+            guard !value.requestID.isEmpty, value.evidenceStatus == expected,
+                  validGenerationAttestation else {
                 throw DecodingError.dataCorrupted(
                     .init(codingPath: decoder.codingPath,
                           debugDescription: "invalid request identity or evidence status")
@@ -1056,6 +1280,8 @@ public enum ServerEvent: Codable, Equatable, Sendable {
         case .recoverableMeetings(let value): try value.encode(to: encoder)
         case .health(let value): try value.encode(to: encoder)
         case .heartbeatAck(let value): try value.encode(to: encoder)
+        case .resourceSnapshot(let value): try value.encode(to: encoder)
+        case .resourceCloseBarrier(let value): try value.encode(to: encoder)
         case .audioAck(let value): try value.encode(to: encoder)
         case .audioResetAck(let value): try value.encode(to: encoder)
         case .checkpoint(let value), .checkpointRestored(let value): try value.encode(to: encoder)
@@ -1212,6 +1438,24 @@ public extension ClientCommand {
             type: "heartbeat",
             heartbeatID: heartbeatID,
             clientMonotonicNanos: clientMonotonicNanos
+        ))
+    }
+
+    static func resourceSnapshot(snapshotID: String) -> ClientCommand {
+        precondition(!snapshotID.isEmpty && snapshotID.count <= 64)
+        return .resourceSnapshot(ResourceSnapshotCommand(
+            protocolVersion: 1,
+            type: "resource_snapshot",
+            snapshotID: snapshotID
+        ))
+    }
+
+    static func resourceCloseBarrier(barrierID: String) -> ClientCommand {
+        precondition(!barrierID.isEmpty && barrierID.count <= 64)
+        return .resourceCloseBarrier(ResourceCloseBarrierCommand(
+            protocolVersion: 1,
+            type: "resource_close_barrier",
+            barrierID: barrierID
         ))
     }
 }

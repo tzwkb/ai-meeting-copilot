@@ -5,7 +5,7 @@ native_driver: native/Packages/MeetingCopilotKit/.build/debug/NativeIntegrationD
 service_root: python-service
 fixture_manifest: benchmarks/fixtures/private/real-endpoint/manifest.json
 provider_id: deepseek
-keychain_service: com.tzwkb.meetingcopilot
+keychain_service: com.tzwkb.meetingcopilot.diagnostic
 endpoint_base_url: https://api.deepseek.com
 model_id: deepseek-v4-flash
 distribution:

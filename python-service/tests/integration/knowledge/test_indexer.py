@@ -412,3 +412,106 @@ async def test_live_query_has_priority_over_queued_document_embedding() -> None:
     assert provider.calls[0] == "document:a"
     assert provider.calls[1] == "query:urgent"
     await queue.aclose()
+
+
+@pytest.mark.asyncio
+async def test_embedding_queue_depth_includes_provider_work_in_flight() -> None:
+    provider = OrderedEmbedding()
+    queue = PrioritizedEmbeddingQueue(provider, max_pending=1, batch_size=1)
+    embedding = asyncio.create_task(queue.embed_documents(("blocked",)))
+    await provider.first_started.wait()
+    try:
+        assert queue.depth == 1
+    finally:
+        provider.release_first.set()
+        await embedding
+        await queue.aclose()
+    assert queue.depth == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_embedding_caller_cannot_start_parallel_provider_work() -> None:
+    provider = OrderedEmbedding()
+    queue = PrioritizedEmbeddingQueue(provider, max_pending=1, batch_size=1)
+    first = asyncio.create_task(queue.embed_documents(("first",)))
+    await provider.first_started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    second = asyncio.create_task(queue.embed_documents(("second",)))
+    await asyncio.sleep(0)
+    try:
+        assert provider.calls == ["document:first"]
+        assert queue.depth == 2
+    finally:
+        provider.release_first.set()
+        await second
+        await queue.aclose()
+    assert provider.calls == ["document:first", "document:second"]
+
+
+@pytest.mark.asyncio
+async def test_close_releases_blocked_producer_without_post_close_enqueue() -> None:
+    provider = OrderedEmbedding()
+    queue = PrioritizedEmbeddingQueue(provider, max_pending=1, batch_size=1)
+    first = asyncio.create_task(queue.embed_documents(("in-flight",)))
+    await provider.first_started.wait()
+    queued = asyncio.create_task(queue.embed_documents(("queued",)))
+    while queue.depth < 2:
+        await asyncio.sleep(0)
+    blocked = asyncio.create_task(queue.embed_documents(("blocked-put",)))
+    await asyncio.sleep(0)
+    tasks = (first, queued, blocked)
+    try:
+        assert not blocked.done()
+
+        await asyncio.wait_for(queue.aclose(), timeout=0.25)
+        results = await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=0.25,
+        )
+
+        assert all(task.done() for task in tasks)
+        assert all(
+            isinstance(result, (asyncio.CancelledError, RuntimeError))
+            for result in results
+        )
+        await asyncio.sleep(0)
+        assert queue.depth == 0
+        with pytest.raises(RuntimeError, match="embedding queue is closed"):
+            await queue.embed_query("after-close")
+    finally:
+        provider.release_first.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_removes_blocked_put_waiter() -> None:
+    provider = OrderedEmbedding()
+    queue = PrioritizedEmbeddingQueue(provider, max_pending=1, batch_size=1)
+    first = asyncio.create_task(queue.embed_documents(("in-flight",)))
+    await provider.first_started.wait()
+    queued = asyncio.create_task(queue.embed_documents(("queued",)))
+    while queue.depth < 2:
+        await asyncio.sleep(0)
+    blocked = asyncio.create_task(queue.embed_documents(("blocked-put",)))
+    await asyncio.sleep(0)
+    try:
+        blocked.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await blocked
+
+        provider.release_first.set()
+        await asyncio.gather(first, queued)
+        await asyncio.wait_for(queue.aclose(), timeout=0.25)
+        assert queue.depth == 0
+    finally:
+        provider.release_first.set()
+        for task in (first, queued, blocked):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(first, queued, blocked, return_exceptions=True)

@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
 import http
 import logging
+import math
+import os
+from pathlib import Path
+import sys
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -45,6 +50,10 @@ from copilot_service.domain.models import (
     ReadyEvent,
     RecoverableMeetingsEvent,
     ResetAudioStreamCommand,
+    ResourceCloseBarrierCommand,
+    ResourceCloseBarrierEvent,
+    ResourceSnapshotCommand,
+    ResourceSnapshotEvent,
     ResumeCheckpointCommand,
     ResumeRecoveredMeetingCommand,
     SequenceCursor,
@@ -75,6 +84,8 @@ PROTOCOL_VERSION: Literal[1] = 1
 MAX_MESSAGE_BYTES = 16 * 1024
 DEFAULT_AUDIO_QUEUE_CAPACITY = 100
 DEFAULT_OUTBOUND_QUEUE_CAPACITY = 256
+_SENDER_CLOSE_TIMEOUT_SECONDS = 0.05
+_RESOURCE_BARRIER_DRAIN_TIMEOUT_SECONDS = 1.0
 _ESSENTIAL_EVENT_TYPES = {
     "audio_ack",
     "audio_reset_ack",
@@ -87,10 +98,85 @@ _ESSENTIAL_EVENT_TYPES = {
     "health",
     "ready",
     "recoverable_meetings",
+    "resource_close_barrier",
     "retrieval_status",
+    "resource_snapshot",
     "suggestion_final",
     "transcript_final",
 }
+
+
+class _ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ("pti_virtual_size", ctypes.c_uint64),
+        ("pti_resident_size", ctypes.c_uint64),
+        ("pti_total_user", ctypes.c_uint64),
+        ("pti_total_system", ctypes.c_uint64),
+        ("pti_threads_user", ctypes.c_uint64),
+        ("pti_threads_system", ctypes.c_uint64),
+        ("pti_policy", ctypes.c_int32),
+        ("pti_faults", ctypes.c_int32),
+        ("pti_pageins", ctypes.c_int32),
+        ("pti_cow_faults", ctypes.c_int32),
+        ("pti_messages_sent", ctypes.c_int32),
+        ("pti_messages_received", ctypes.c_int32),
+        ("pti_syscalls_mach", ctypes.c_int32),
+        ("pti_syscalls_unix", ctypes.c_int32),
+        ("pti_csw", ctypes.c_int32),
+        ("pti_threadnum", ctypes.c_int32),
+        ("pti_numrunning", ctypes.c_int32),
+        ("pti_priority", ctypes.c_int32),
+    ]
+
+
+def _darwin_current_process_rss_bytes() -> int:
+    try:
+        proc_pidinfo = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
+        proc_pidinfo.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        proc_pidinfo.restype = ctypes.c_int
+        info = _ProcTaskInfo()
+        size = ctypes.sizeof(info)
+        copied = proc_pidinfo(os.getpid(), 4, 0, ctypes.byref(info), size)
+    except (AttributeError, OSError, TypeError, ValueError) as error:
+        raise RuntimeError("current process RSS unavailable") from error
+    if copied != size or info.pti_resident_size <= 0:
+        raise RuntimeError("current process RSS unavailable")
+    return int(info.pti_resident_size)
+
+
+def _linux_current_process_rss_bytes(statm_path: Path | None = None) -> int:
+    try:
+        fields = (statm_path or Path("/proc/self/statm")).read_text(
+            encoding="ascii"
+        ).split()
+        resident_pages = int(fields[1])
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (IndexError, OSError, UnicodeError, ValueError) as error:
+        raise RuntimeError("current process RSS unavailable") from error
+    if resident_pages <= 0 or page_size <= 0:
+        raise RuntimeError("current process RSS unavailable")
+    return resident_pages * page_size
+
+
+def _current_process_rss_mib() -> float:
+    if sys.platform == "darwin":
+        resident_bytes = _darwin_current_process_rss_bytes()
+    elif sys.platform.startswith("linux"):
+        resident_bytes = _linux_current_process_rss_bytes()
+    else:
+        raise RuntimeError("current process RSS unavailable")
+    if isinstance(resident_bytes, bool) or resident_bytes <= 0:
+        raise RuntimeError("current process RSS unavailable")
+    value = resident_bytes / (1024 * 1024)
+    if not math.isfinite(value) or value <= 0:
+        raise RuntimeError("current process RSS unavailable")
+    return value
 
 
 class MetricSink(Protocol):
@@ -113,6 +199,8 @@ class IngressAudioFrame:
 
 
 class GatewayApplication(Protocol):
+    def current_resource_queue_depth(self) -> int: ...
+
     async def on_configuration(self, configuration: RuntimeConfiguration) -> None: ...
 
     async def on_command(self, command: ClientCommand) -> Sequence[ServerEvent]: ...
@@ -125,6 +213,9 @@ class GatewayApplication(Protocol):
 
 
 class NullGatewayApplication:
+    def current_resource_queue_depth(self) -> int:
+        return 0
+
     async def on_configuration(self, configuration: RuntimeConfiguration) -> None:
         del configuration
 
@@ -411,6 +502,18 @@ class _OutboundBuffer:
             self._condition.notify_all()
             return item
 
+    async def discard_pending(self, delivered: asyncio.Future[bool]) -> bool:
+        async with self._condition:
+            for index, item in enumerate(self._items):
+                if item.delivered is not delivered:
+                    continue
+                del self._items[index]
+                if not delivered.done():
+                    delivered.set_result(False)
+                self._condition.notify_all()
+                return True
+            return False
+
     async def discard_realtime_deltas(self, session_id: UUID) -> None:
         async with self._condition:
             retained: deque[_QueuedEvent] = deque()
@@ -424,6 +527,10 @@ class _OutboundBuffer:
                 retained.append(item)
             self._items = retained
             self._condition.notify_all()
+
+    async def current_depth(self) -> int:
+        async with self._condition:
+            return len(self._items)
 
     async def close(self) -> None:
         async with self._condition:
@@ -465,6 +572,8 @@ class _ConnectionContext:
         self.processing_lock = asyncio.Lock()
         self.reset_lock = asyncio.Lock()
         self.audio_generation = 0
+        self._sender_in_flight: _QueuedEvent | None = None
+        self._close_lock = asyncio.Lock()
         self.sender_task = asyncio.create_task(self._send_events(), name="ipc-event-sender")
         self.audio_task = asyncio.create_task(self._consume_audio(), name="ipc-audio-ingress")
 
@@ -472,17 +581,48 @@ class _ConnectionContext:
         validated = SERVER_EVENT_ADAPTER.validate_python(event)
         delivered = await self.outbound.put(validated)
         if wait or validated.type in _ESSENTIAL_EVENT_TYPES:
-            return await delivered
+            try:
+                return await asyncio.shield(delivered)
+            except asyncio.CancelledError:
+                if await self.outbound.discard_pending(delivered):
+                    raise
+                return await asyncio.shield(delivered)
         return True
 
-    async def close(self) -> None:
-        self.audio_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self.audio_task
-        await self.outbound.close()
-        self.sender_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self.sender_task
+    async def close(self, *, require_full_drain: bool = False) -> None:
+        async with self._close_lock:
+            self._settle_sender_in_flight(False)
+            self.sender_task.cancel()
+            self.audio_task.cancel()
+            await self.outbound.close()
+            tasks = (self.sender_task, self.audio_task)
+            timeout = (
+                _RESOURCE_BARRIER_DRAIN_TIMEOUT_SECONDS
+                if require_full_drain
+                else _SENDER_CLOSE_TIMEOUT_SECONDS
+            )
+            done, pending = await asyncio.wait(tasks, timeout=timeout)
+            for task in done:
+                _consume_background_task(task)
+            for task in pending:
+                task.add_done_callback(_consume_background_task)
+            if pending:
+                if require_full_drain:
+                    raise RuntimeError("resource lifecycle drain timed out")
+                return
+            while True:
+                try:
+                    queued = self.audio_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                queued.release.set()
+                self.audio_queue.task_done()
+
+    def _settle_sender_in_flight(self, delivered: bool) -> None:
+        item = self._sender_in_flight
+        self._sender_in_flight = None
+        if item is not None and not item.delivered.done():
+            item.delivered.set_result(delivered)
 
     async def _send_events(self) -> None:
         while True:
@@ -490,21 +630,20 @@ class _ConnectionContext:
                 item = await self.outbound.get()
             except RuntimeError:
                 return
+            self._sender_in_flight = item
             try:
                 await self.websocket.send(item.event.model_dump_json())
             except ConnectionClosed:
-                if not item.delivered.done():
-                    item.delivered.set_result(False)
                 await self.outbound.close()
                 return
             except Exception:
-                if not item.delivered.done():
-                    item.delivered.set_result(False)
                 self.gateway._record("ipc_send", "failed", "ipc_send_failed")
                 await self.outbound.close()
                 return
-            if not item.delivered.done():
-                item.delivered.set_result(True)
+            else:
+                self._settle_sender_in_flight(True)
+            finally:
+                self._settle_sender_in_flight(False)
 
     async def _consume_audio(self) -> None:
         while True:
@@ -533,6 +672,11 @@ class _ConnectionContext:
                     return
             finally:
                 self.audio_queue.task_done()
+
+
+def _consume_background_task(task: asyncio.Task[None]) -> None:
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        task.result()
 
 
 def _checkpoint_with_connection_state(
@@ -622,6 +766,7 @@ class IPCGateway:
         self.outbound_queue_capacity = outbound_queue_capacity
         self._connection_lock = asyncio.Lock()
         self._connection: _ConnectionContext | None = None
+        self._live_connections: set[_ConnectionContext] = set()
         self._logger = logging.getLogger(f"copilot_service.ipc.{id(self)}")
         self._logger.handlers = [logging.NullHandler()]
         self._logger.propagate = False
@@ -669,17 +814,18 @@ class IPCGateway:
                 )
                 return False
             event = _checkpoint_with_connection_state(connection, event)
-        if isinstance(event, SuggestionEvent) and event.type == "suggestion_final":
+        try:
+            delivered = await connection.emit(event)
+        except RuntimeError:
+            return False
+        if delivered and isinstance(event, SuggestionEvent) and event.type == "suggestion_final":
             connection.replay_guard.mark_completed(
                 session_id=event.session_id,
                 utterance_id=event.utterance_id,
                 revision=event.revision,
                 end_sequence=event.end_sequence,
             )
-        try:
-            return await connection.emit(event)
-        except RuntimeError:
-            return False
+        return delivered
 
     async def mark_latest_silence(self, cursor: SequenceCursor) -> bool:
         async with self._connection_lock:
@@ -721,14 +867,17 @@ class IPCGateway:
 
     async def _handle_connection(self, websocket: ServerConnection) -> None:
         context = _ConnectionContext(self, websocket)
+        accepted = False
         async with self._connection_lock:
-            if self._connection is not None:
-                await websocket.close(1013, "Service already connected")
-                await context.close()
-                return
-            self._connection = context
-        self._record("ipc_connection", "started")
+            self._live_connections.add(context)
         try:
+            async with self._connection_lock:
+                if self._connection is not None:
+                    await websocket.close(1013, "Service already connected")
+                    return
+                self._connection = context
+                accepted = True
+            self._record("ipc_connection", "started")
             async for message in websocket:
                 if isinstance(message, bytes):
                     await self._handle_audio(context, message)
@@ -741,7 +890,31 @@ class IPCGateway:
             async with self._connection_lock:
                 if self._connection is context:
                     self._connection = None
-            self._record("ipc_connection", "closed")
+                self._live_connections.discard(context)
+            if accepted:
+                self._record("ipc_connection", "closed")
+
+    async def _resource_counts(self, context: _ConnectionContext) -> tuple[int, int]:
+        probe = getattr(self.application, "current_resource_queue_depth", None)
+        if not callable(probe):
+            raise RuntimeError("resource queue probe unavailable")
+        runtime_depth = probe()
+        if (
+            isinstance(runtime_depth, bool)
+            or not isinstance(runtime_depth, int)
+            or runtime_depth < 0
+        ):
+            raise RuntimeError("resource queue probe invalid")
+        queue_depth = (
+            context.audio_queue.qsize()
+            + await context.outbound.current_depth()
+            + runtime_depth
+        )
+        async with self._connection_lock:
+            orphan_connections = sum(
+                candidate is not context for candidate in self._live_connections
+            )
+        return queue_depth, orphan_connections
 
     async def _handle_command(self, context: _ConnectionContext, value: str) -> None:
         try:
@@ -806,6 +979,41 @@ class IPCGateway:
                     service_monotonic_ns=time.monotonic_ns(),
                 )
             )
+            return
+        if isinstance(command, ResourceSnapshotCommand):
+            queue_depth, orphan_connections = await self._resource_counts(context)
+            await context.emit(
+                ResourceSnapshotEvent(
+                    protocol_version=PROTOCOL_VERSION,
+                    type="resource_snapshot",
+                    snapshot_id=command.snapshot_id,
+                    queue_depth=queue_depth,
+                    orphan_connections=orphan_connections,
+                    service_process_id=os.getpid(),
+                    service_rss_mib=_current_process_rss_mib(),
+                )
+            )
+            return
+        if isinstance(command, ResourceCloseBarrierCommand):
+            async with self._connection_lock:
+                if self._connection is not context or context not in self._live_connections:
+                    raise RuntimeError("resource lifecycle unavailable")
+            await context.close(require_full_drain=True)
+            event = SERVER_EVENT_ADAPTER.validate_python(
+                ResourceCloseBarrierEvent(
+                    protocol_version=PROTOCOL_VERSION,
+                    type="resource_close_barrier",
+                    barrier_id=command.barrier_id,
+                    lifecycle_drained=True,
+                )
+            )
+            await context.websocket.send(event.model_dump_json())
+            await context.websocket.close(1000, "Lifecycle drained")
+            async with self._connection_lock:
+                if self._connection is not context:
+                    raise RuntimeError("resource lifecycle ownership changed")
+                self._connection = None
+                self._live_connections.discard(context)
             return
         if isinstance(command, ConfigureRuntimeCommand):
             if context.active_session_id is not None:
@@ -1059,14 +1267,18 @@ class IPCGateway:
                 if event.operation_id != lifecycle_operation_id:
                     raise RuntimeConfigurationError("checkpoint_operation_mismatch")
                 event = _checkpoint_with_connection_state(context, event)
-            if isinstance(event, SuggestionEvent) and event.type == "suggestion_final":
+            delivered = await context.emit(event)
+            if (
+                delivered
+                and isinstance(event, SuggestionEvent)
+                and event.type == "suggestion_final"
+            ):
                 context.replay_guard.mark_completed(
                     session_id=event.session_id,
                     utterance_id=event.utterance_id,
                     revision=event.revision,
                     end_sequence=event.end_sequence,
                 )
-            await context.emit(event)
 
     def _require_configured(self) -> RuntimeConfiguration:
         configured = self._configurator.current

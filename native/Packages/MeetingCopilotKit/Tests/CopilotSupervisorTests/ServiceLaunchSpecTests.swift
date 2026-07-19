@@ -5,19 +5,30 @@ import XCTest
 final class ServiceLaunchSpecTests: XCTestCase {
 #if DEBUG
     func testSourceModeUsesAbsoluteArgumentsWithoutShellInterpolation() throws {
-        let root = URL(fileURLWithPath: "/tmp/repository with spaces", isDirectory: true)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("repository with spaces-\(UUID().uuidString)", isDirectory: true)
+        let python = root.appendingPathComponent("python-service/.venv/bin/python")
+        try FileManager.default.createDirectory(
+            at: python.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        XCTAssertTrue(FileManager.default.createFile(atPath: python.path, contents: Data()))
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: python.path
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+
         let spec = try ServiceLaunchSpec.source(repositoryRoot: root)
-        XCTAssertEqual(spec.executable.path, "/usr/bin/env")
+        XCTAssertEqual(spec.executable.path, python.path)
         XCTAssertEqual(spec.arguments, [
-            "uv", "run", "--locked",
-            "--project", "/tmp/repository with spaces/python-service",
-            "--group", "asr-candidates",
-            "python", "-m", "copilot_service", "--credential-stdin",
+            "-I", "-B", "-m", "copilot_service", "--credential-stdin",
             "--debug-source-profile",
-            "/tmp/repository with spaces/config/debug-runtime-profile.json",
+            root.appendingPathComponent("config/debug-runtime-profile.json").path,
         ])
         XCTAssertFalse(spec.arguments.contains { $0.contains("sh -c") })
-        XCTAssertTrue(spec.resourceRoot.path.hasPrefix("/tmp/repository with spaces"))
+        XCTAssertFalse(spec.environmentAllowlist.contains("PATH"))
+        XCTAssertTrue(spec.resourceRoot.path.hasPrefix(root.path))
         XCTAssertEqual(spec.expectedRuntimeValidationStatus, .provisionalUnvalidated)
     }
 #else
@@ -45,23 +56,32 @@ final class ServiceLaunchSpecTests: XCTestCase {
         let fixture = root
             .appendingPathComponent("python-service/tests/e2e", isDirectory: true)
             .appendingPathComponent("native_driver_fixture.py", isDirectory: false)
+        let python = root.appendingPathComponent("python-service/.venv/bin/python")
         try FileManager.default.createDirectory(
             at: fixture.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
+        try FileManager.default.createDirectory(
+            at: python.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
         try Data().write(to: fixture)
+        XCTAssertTrue(FileManager.default.createFile(atPath: python.path, contents: Data()))
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: python.path
+        )
         defer { try? FileManager.default.removeItem(at: root) }
 
         let spec = try ServiceLaunchSpec.sourceFixture(repositoryRoot: root)
 
         XCTAssertEqual(spec.mode, .sourceFixture)
-        XCTAssertEqual(spec.executable.path, "/usr/bin/env")
+        XCTAssertEqual(spec.executable.path, python.path)
         XCTAssertEqual(spec.arguments, [
-            "uv", "run", "--locked",
-            "--project", root.appendingPathComponent("python-service").path,
-            "python", fixture.path, "--credential-stdin",
+            "-I", "-B", fixture.path, "--credential-stdin",
         ])
         XCTAssertFalse(spec.arguments.contains { $0.contains("sh -c") })
+        XCTAssertFalse(spec.environmentAllowlist.contains("PATH"))
         XCTAssertEqual(spec.expectedRuntimeValidationStatus, .provisionalUnvalidated)
     }
 #endif

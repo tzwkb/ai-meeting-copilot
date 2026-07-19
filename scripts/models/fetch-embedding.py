@@ -206,7 +206,7 @@ def _manifest(
         tokenizer_revision=tokenizer_revision,
         tokenizer_config_sha256=tokenizer_hash,
     )
-    members = [
+    members: list[dict[str, Any]] = [
         {
             "path": path.relative_to(files_root).as_posix(),
             "size": path.stat().st_size,
@@ -268,7 +268,7 @@ async def _run(lock_path: Path, model_key: str, output: Path) -> None:
         files_root = staging / "files"
         files_root.mkdir()
         await _download_files(files, files_root)
-        from tokenizers import Tokenizer
+        from tokenizers import Tokenizer  # type: ignore[import-untyped]
 
         tokenizer = Tokenizer.from_file(str(files_root / "tokenizer.json"))
         tokenizer_hash = tokenizer_fingerprint(tokenizer)

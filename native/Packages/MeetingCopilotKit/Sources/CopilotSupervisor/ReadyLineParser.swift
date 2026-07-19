@@ -9,6 +9,7 @@ public struct ServiceReadyLine: Sendable, Equatable {
     public let port: UInt16
     public let protocolVersion: Int
     public let runtimeValidationStatus: RuntimeValidationStatus
+    public let serviceProcessIdentifier: Int32
 }
 
 public enum ReadyLineParserError: Error, Sendable, Equatable {
@@ -16,6 +17,7 @@ public enum ReadyLineParserError: Error, Sendable, Equatable {
     case invalidShape
     case unsupportedProtocol
     case invalidPort
+    case invalidServiceProcessIdentifier
 }
 
 public enum ReadyLineParser {
@@ -24,11 +26,13 @@ public enum ReadyLineParser {
         let port: Int
         let protocolVersion: Int
         let runtimeValidationStatus: RuntimeValidationStatus
+        let serviceProcessIdentifier: Int64
 
         enum CodingKeys: String, CodingKey, CaseIterable {
             case type, port
             case protocolVersion = "protocol_version"
             case runtimeValidationStatus = "runtime_validation_status"
+            case serviceProcessIdentifier = "service_process_id"
         }
 
         init(from decoder: Decoder) throws {
@@ -43,6 +47,10 @@ public enum ReadyLineParser {
                 RuntimeValidationStatus.self,
                 forKey: .runtimeValidationStatus
             )
+            serviceProcessIdentifier = try container.decode(
+                Int64.self,
+                forKey: .serviceProcessIdentifier
+            )
         }
     }
 
@@ -53,6 +61,7 @@ public enum ReadyLineParser {
         }
         let expectedKeys = Set([
             "type", "port", "protocol_version", "runtime_validation_status",
+            "service_process_id",
         ])
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == expectedKeys else {
@@ -73,10 +82,15 @@ public enum ReadyLineParser {
         guard let port = UInt16(exactly: payload.port), port > 0 else {
             throw ReadyLineParserError.invalidPort
         }
+        guard let serviceProcessIdentifier = Int32(exactly: payload.serviceProcessIdentifier),
+              serviceProcessIdentifier > 0 else {
+            throw ReadyLineParserError.invalidServiceProcessIdentifier
+        }
         return ServiceReadyLine(
             port: port,
             protocolVersion: payload.protocolVersion,
-            runtimeValidationStatus: payload.runtimeValidationStatus
+            runtimeValidationStatus: payload.runtimeValidationStatus,
+            serviceProcessIdentifier: serviceProcessIdentifier
         )
     }
 }

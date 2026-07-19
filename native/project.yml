@@ -38,6 +38,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSAudioCaptureUsageDescription: Capture meeting audio for live suggestions.
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Capture your microphone as meeting context.
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
   AudioTapProbe:
     type: application
     platform: macOS
@@ -65,3 +66,46 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tzwkb.meetingcopilot.uitests
         GENERATE_INFOPLIST_FILE: YES
+  MeetingCopilotTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - App/MeetingRuntimeController.swift
+      - AppTests
+    dependencies:
+      - package: MeetingCopilotKit
+        product: CopilotCore
+      - package: MeetingCopilotKit
+        product: CopilotAudio
+      - package: MeetingCopilotKit
+        product: CopilotIPC
+      - package: MeetingCopilotKit
+        product: CopilotSupervisor
+      - package: MeetingCopilotKit
+        product: CopilotFeature
+      - package: MeetingCopilotKit
+        product: CopilotPlatform
+      - package: MeetingCopilotKit
+        product: CopilotUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tzwkb.meetingcopilot.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  MeetingCopilot:
+    build:
+      targets:
+        MeetingCopilot: all
+    test:
+      config: Debug
+      targets:
+        - MeetingCopilotTests
+        - MeetingCopilotUITests
+  MeetingCopilotUnitTests:
+    build:
+      targets:
+        MeetingCopilot: all
+    test:
+      config: Debug
+      targets:
+        - MeetingCopilotTests

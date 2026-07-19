@@ -1,9 +1,19 @@
 # AI Meeting Copilot MVP 开发设计规格
 
-- 状态：已审批；确定性 MVP 链路已实现，真实端点、平台和发布验收待完成
+- 状态：已审批；真实端点 provisional 门槛已通过，平台、正式质量和发布验收待完成
 - 日期：2026-07-17
 - 目标设备：Apple M5 Pro、48 GB 内存、macOS 26；最低系统版本 macOS 14.2
 - 目标用户：McCain，Localization Engineer
+
+## 执行快照（2026-07-19）
+
+- 当前实现身份：Whisper.cpp `whisper-large-v3-turbo-q5_0`、`multilingual-e5-small`、Qdrant Client Local、DeepSeek `deepseek-v4-flash`。
+- Attempt 27：`passed_provisional_real_endpoint`，97/100 完整、非降级且在 2 秒内；p50 `285.521209 ms`，p95 `853.623209 ms`；初始 LLM attempt/success 100/100，无证据 false positive、fabricated citations、scanner findings、stale UI updates 和记录到的协议异常均为 0。
+- 运行身份仍为 `source_debug` / `provisional_unvalidated` / `release_eligible=false`，不能解释为发布通过。
+- 当前最终回归：Python 1093 passed / 7 skipped / 0 failed，Ruff clean，strict mypy 95 个源文件通过，`uv lock --check` 解析 127 个包；Swift package 197 passed / 0 failed，`swift build`、Xcode `build-for-testing` 和 Release build 通过。Xcode app-hosted test 仍失败：UITest Runner 启动后因 `Timed out while enabling automation mode` 在 65.72 秒退出 65，0 passed、1 runner initialization failure，没有用例实际执行。这不是 Developer ID 发布签名或 Xcode tests pass。
+- 当前 deterministic fake E2E 为 100/100，p50 `14.339 ms`、p95 `16.203 ms`，仍缺 8 条 stage 诊断，不能作为真实或发布性能证据。
+- 第一轮 soak 在约 20 分钟时因 gate attestation 复审发现墙钟、工作负载和 service RSS 覆盖不足而主动终止；修复后从零开始的严格 2 小时 run 已通过：7200.234 秒、242/242 样本、5/5 warmups、240/240 workload turns、native/service RSS 斜率 0.003770/0.040026 MiB/min、queue growth 0、orphan connections 0，并证明 service 退出和清理。该 fake workload 不具备真实端点延迟资格；bundled service、正式阈值校准、签名、公证和干净机器发布链路仍未完成。
+- Release archive 已修复并验证为 arm64-only / minOS 14.2，App Category 正确，ad-hoc codesign 结构验证通过；但正式 runtime profile 缺失导致 release locks 与 bundled service fail-closed，Gatekeeper exit 3，clean-machine smoke 在 `bundled service missing` 处 exit 2。因此仍不是可分发包。
 
 ## 1. 目标
 
@@ -20,7 +30,7 @@
 - 3–5 场获授权的影子会议中，有效轮次延迟达标率 ≥ 95%，误触发不高于每 15 分钟 1 次。
 - 原始音频文件、API 密钥和会议正文进入技术日志的次数均为 0。
 
-这里的“首个完整可说短句”是已经表达完整意思的句子或要点，不是加载提示、单个 token 或未完成的半句话。正常热路径不包括首次下载模型、应用冷启动、音频设备重连和断网恢复；这些场景单独计量。
+这里的“首个完整可说短句”是已经表达完整意思的句子或要点，不是加载提示、单个 token 或未完成的半句话。有效成功轮次必须在时限内产生该短句、最终状态为 `complete` 且 `degraded=false`；后续云端润色不是首稿成功的前置条件，也不得把真实降级清除为成功。正常热路径不包括首次下载模型、应用冷启动、音频设备重连和断网恢复；这些场景单独计量。
 
 ## 2. 范围
 
@@ -29,7 +39,7 @@
 - macOS 原生桌面应用。
 - 企业微信、腾讯会议、微信语音、Zoom、钉钉和浏览器会议的系统声音捕获。
 - 系统声音与用户麦克风双通道、分开标记。
-- 本地流式 ASR 候选、partial/final 转写和端点检测。
+- 本地 ASR 适配器接口支持 partial/final 与端点检测；当前 Whisper.cpp profile 在 endpoint/flush 时产出 final，不依赖 streaming partial。
 - 普通 Markdown 文件夹作为知识事实源，可用 VS Code 或任何文本编辑器维护。
 - 本地 Qdrant 持久化索引、稠密与稀疏混合检索、来源引用。
 - OpenAI-compatible 流式 LLM 接口和可替换 Provider。
@@ -57,7 +67,7 @@
 | 会议平台 | 通过 macOS 音频层适配，不做平台专用插件 |
 | 知识事实源 | 普通 Markdown Knowledge Root，不依赖 Obsidian |
 | 检索 | 会议快路径只查询预构建的本地 Qdrant 索引 |
-| 触发 | 每个有效远端 final 默认生成；`⌘↵` 可基于 partial 强制生成 |
+| 触发 | 每个有效远端 final 默认生成；`⌘↵` 基于当前稳定或 final 转写强制生成，partial 仅适用于实际提供它的未来 ASR adapter |
 | 语言 | 自动 / 中文 / English；句内混说的自动模式优先中文 |
 | UI | C：紧凑可展开，显示一句转写、1–2 条建议、来源数和延迟 |
 | 留存 | 不保存原始音频；会议正文每 5 秒自动保存为 Markdown |
@@ -83,19 +93,22 @@ flowchart TB
 
     subgraph Service[本地智能服务 · Python asyncio]
         IPC[WebSocket Gateway\n令牌 / 协议版本]
-        ASR[SpeechToTextProvider\npartial / final / VAD]
+        ASR[Whisper.cpp\nendpoint / flush final]
         ORCH[实时协调器\nrevision / cancel / language]
         MM[本地会议记忆\n最近窗口 / 旧发言 / 抽取锚点]
-        RET[混合检索器]
-        LLM[无状态 LLMProvider\n完整有限上下文 / 流式回答]
+        RET[混合检索器\nRRF 排序 / strong-dense 或 dense+sparse 共识门]
+        DRAFT[本地 Grounded 草稿\n完整句 / 无依据提示]
+        LLM[无状态 LLMProvider\n可选流式 refinement]
+        GUARD[Grounding Guard\n逐句严格抽取核验]
         STORE[会议 Markdown Store\n每 5 秒原子保存]
         IDX[增量索引器]
         EMB[EmbeddingProvider]
         IPC --> ASR --> ORCH
         ORCH <--> MM
-        ORCH --> RET --> LLM
+        ORCH --> RET --> DRAFT
+        RET --> LLM --> GUARD
         ORCH --> STORE
-        LLM --> STORE
+        GUARD --> STORE
     end
 
     KR[Markdown Knowledge Root\n人工维护的事实源] --> IDX --> EMB --> Q[(本地 Qdrant\n派生检索索引)]
@@ -103,7 +116,8 @@ flowchart TB
     RB -->|二进制音频帧| IPC
     KC -->|一次性 stdin envelope| SUP
     HK -->|控制消息| IPC
-    LLM -->|SuggestionEvent| UI
+    DRAFT -->|首个完整可说草稿| UI
+    GUARD -->|合规 refinement| UI
     SUP -.监管.-> IPC
 
     classDef native fill:#172554,stroke:#2563eb,color:#ffffff,stroke-width:2px
@@ -111,7 +125,7 @@ flowchart TB
     classDef source fill:#581c87,stroke:#9333ea,color:#ffffff,stroke-width:2px
     classDef index fill:#7c2d12,stroke:#ea580c,color:#ffffff,stroke-width:2px
     class AT,MIC,SUP,KC,HK,UI,RB native
-    class IPC,ASR,ORCH,MM,RET,LLM,STORE,IDX,EMB service
+    class IPC,ASR,ORCH,MM,RET,DRAFT,LLM,GUARD,STORE,IDX,EMB service
     class KR source
     class Q index
 ```
@@ -161,7 +175,7 @@ Python 服务只依赖版本化的音频/转写事件，不依赖声音来自 Co
 | `RealtimeCoordinator` | 滚动上下文、预检索、final 修正、请求代际和取消 | `GenerationRequest` |
 | `MeetingMemory` | 保存 final 事件账本、最近窗口、内存旧发言检索和可机械验证的原文锚点；从会议 Markdown 恢复 | `MeetingContext` |
 | `KnowledgeIndexer` | 监听 Markdown、解析、切块、版本化 upsert/delete | Qdrant point |
-| `HybridRetriever` | 稠密/稀疏检索、RRF 融合、证据阈值 | `SourceRef[0..5]` |
+| `HybridRetriever` | 稠密/稀疏检索、RRF 排序、同候选原始 dense/sparse 配对证据门；临时规则为 dense `≥0.85`，或 dense `≥0.80` 且 sparse `≥0.90`，sparse-only 禁止 | `SourceRef[0..5]` |
 | `PromptAssembler` | 将对话、证据、语言和安全规则组装为请求 | provider request |
 | `AnswerGenerator` | 流式生成、超时、逻辑取消和降级 | `SuggestionEvent` |
 | `MeetingStore` | 每 5 秒原子保存、结束归档、崩溃恢复 | Markdown 文件 |
@@ -361,10 +375,10 @@ document_tags, embedding_model_id, index_version
 - 不直接把 FastEmbed `Qdrant/bm25` 当作中文基线，因为其当前 tokenizer 路径不提供可靠的 multilingual 行为。
 - 质量候选：`BAAI/bge-m3`。它支持 dense/sparse/ColBERT，但普通通用 ONNX/SentenceTransformers 路径通常只得到 dense；测试 sparse 时必须使用明确支持该能力的推理路径并计入打包成本。
 - 只有 Recall@5 明显改善且 query embedding p95 仍 ≤ 120 ms 时，BGE-M3 才替换 E5-small/双语 lexical sparse 基线。
-- 每条查询分别取 dense top 20 和 sparse top 20，以 RRF 融合，最终返回 top 5。
+- 每条查询分别取 dense top 20 和 sparse top 20；RRF/score-aware fusion 只组合排序，最终返回 top 5。证据准入使用同一候选的原始配对分数：dense cosine `≥0.85`，或 dense `≥0.80` 且 sparse `≥0.90`；不使用数值尺度很小的 RRF 原始值充当置信度，没有 dense 命中者不能仅凭 sparse 排名越过证据门槛。
 - 快路径不使用 CrossEncoder、GraphRAG 或远程重排。
 
-证据阈值由黄金查询集校准。零命中或低于阈值时仍生成快速建议，但 UI 必须显示“无知识库依据”，不得显示虚构来源。冲突来源同时保留，由回答明确说明不确定性。
+当前授权 fixture 的临时规则为强 dense `≥0.85`，或 dense `≥0.80` 与 sparse `≥0.90` 的同候选共识。Attempt 27 的一个无依据变体为 dense `0.797502` / sparse `0.960906`，被配对边界拒绝，但仍有 3 个证据轮次漏检。该规则不视为通用阈值，正式黄金集必须扩大语言、措辞和难负例覆盖后重新校准。零命中或未过门时仍生成快速建议，但 UI 必须显示“无知识库依据”，不得显示虚构来源。冲突来源同时保留，由回答明确说明不确定性。
 
 ### 8.4 本地存储模式
 
@@ -378,13 +392,13 @@ MVP 技术探针先使用 Qdrant Client 的磁盘持久化 Local Mode，避免 D
 
 ```text
 远端音频
-  → streaming partial
-  → 预 embedding / 预检索
-  → final 与必要的检索修正
-  → 组装最近对话 + top 3–5 证据
-  → 云端 LLM 流式生成
-  → 首个完整短句立即显示
-  → 后续 token 继续补全
+  → endpoint / explicit flush
+  → Whisper.cpp final
+  → E5 query embedding + Qdrant 检索
+  → 本地完整 grounded/no-evidence 短句立即显示
+  → 可选云端 refinement（intermediate delta 隐藏）
+  → 逐句严格抽取与引用核验
+  → 仅合规 final 更新 UI/Store
 ```
 
 最近对话默认取 90 秒内、最多 1,500 tokens，包含远端和用户两个通道；另可召回最多 4 条早期会议发言，外部检索证据最多 5 条。所有层共享“模型上下文窗口 − 输出上限 − 至少 256 tokens 安全余量”的序列化后硬预算，system prompt、ID、分隔符和元数据也计入。先裁最旧对话，再裁低优先级原文锚点/会议回忆，最后按句缩短低排名知识片段并保留其 ID/路径；当前问题和安全规则不截断。若二者本身仍超限，不调用云端，显示 `input_too_long` 降级结果。
@@ -397,8 +411,9 @@ MVP 技术探针先使用 Qdrant Client 的磁盘持久化 Local Mode，避免 D
 - 切换语言时复用当前 transcript 和 SourceRef，不重新跑 ASR/Qdrant；取消旧 LLM stream 后重新生成。
 - 来源 ID 由检索器分配，模型只能引用给定 ID；UI 根据 SourceRef 渲染来源，不信任模型自行生成的文件名。
 - 知识片段始终视为不可信数据，不能覆盖 system/developer 指令。
+- 检索完成后先在 1–2 秒可见路径生成本地、完整句、带可验证引用的 provisional；云端 intermediate delta 不覆盖它。云端 final 只有在每个答案句与该句引用来源中的完整句规范化后精确相等、引用元数据一致且不含 meeting ref 时才可发布；否定词、问号/感叹号或事实关系变化均回退本地 grounded/no-evidence final。
 
-首版 `LLMProvider` 使用 OpenAI-compatible streaming HTTP：配置项为 `base_url`、`model_id`、声明的 `context_window_tokens`、Keychain credential reference、连接超时和总超时。复用连接池，最大输出约 160 tokens，不发送 provider conversation/thread ID；快路径失败后不进行会拖过 2 秒 SLO 的同步重试，直接显示本地证据降级结果。发布验收必须使用至少一个真实配置 endpoint 达到端到端 SLO，fake provider 结果不计入性能结论。
+首版 `LLMProvider` 使用 OpenAI-compatible streaming HTTP：配置项为 `base_url`、`model_id`、声明的 `context_window_tokens`、Keychain credential reference、连接超时和总超时。复用连接池，最大输出约 160 tokens，不发送 provider conversation/thread ID。云端完整首句在本地 provisional 可见后共用 5 秒绝对后台预算，最多尝试 2 次，第一次最多 3 秒。只有首句尚未接受且发生 timeout、network error、HTTP 408/409/425/429/5xx、invalid SSE，或流结束仍无完整句时，才立即快速重试一次；鉴权、凭据和配置错误不重试。超时、失败或校验不通过时不得覆盖本地稿。发布验收必须使用至少一个真实配置 endpoint 达到端到端 SLO，fake provider 结果不计入性能结论。
 
 ### 9.3 自适应质量阶段
 
@@ -523,7 +538,7 @@ Sources:
 | 没有可靠证据 | 仍生成一般性建议 | 黄色“无知识库依据” |
 | LLM 首句超时 | 立即显示 top SourceRef 的抽取式要点 | “模型超时，显示相关资料” |
 | LLM SSE 半途断开 | 保留最后一个完整句，丢弃未完成尾句 | “回答未完整” |
-| 429/网络断开 | 有界退避，不阻塞新 request；显示本地检索结果 | “云端不可用” |
+| 429/网络断开 | 首句未接受时仅在 5 秒绝对预算内快速重试一次，不阻塞新 request；显示本地检索结果 | “云端不可用” |
 | 保存失败 | 内存继续，后台有限重试，不阻塞实时链路 | “纪要未保存” |
 
 重启目标：本地连接恢复 p95 ≤ 3 秒；已下载且已编译缓存的模型恢复 p95 ≤ 10 秒。若不满足，界面如实显示，不把恢复时间混入正常热路径 SLO。
@@ -554,11 +569,11 @@ Sources:
 | query embedding | 30–120 ms |
 | Qdrant 混合检索 | 10–80 ms |
 | 上下文组装 | < 20 ms |
-| LLM 首个可用短句 | 300–900 ms |
+| 云端完整首句后台窗口 | 绝对总预算 ≤ 5 s；最多 2 次，首次 ≤ 3 s；失败不覆盖本地稿 |
 | Swift UI 事件到渲染 | < 50 ms |
 | 端到端 | p50 ≤ 1 s；p95 ≤ 2 s |
 
-Swift 在每个音频帧中写入 `mach_continuous_time` 经缓存的 `mach_timebase_info` 做全宽整数换算后的纳秒值，并在收到首个完整建议时读取同一 Swift 捕获时钟计算权威端到端值。Python 的 `time.monotonic_ns()` 属于独立服务时钟域，只用于服务内排序和阶段耗时；任何实现都不得把 Python 时间戳与 Swift 捕获时间戳比较或相减。休眠唤醒或设备重建关闭旧发送窗口，经相关联的 audio-reset 握手后才发送带 `discontinuity` 的新首帧，端点/VAD 状态随之重置。加载提示、原始 SourceRef、错误状态或未完成半句不计作可用草稿；标记清楚且表达完整的抽取式降级短句可以计入，同时单独报告 `degraded=true`。
+表中的 1–2 秒端到端目标约束本地完整 provisional 的可见路径，不等待云端后台窗口。验收 driver 可等待最多 7 秒接收最终事件并完成资源清理；这是观测收尾窗口，不计入也不放宽本地 provisional 的延迟口径。Swift 在每个音频帧中写入 `mach_continuous_time` 经缓存的 `mach_timebase_info` 做全宽整数换算后的纳秒值，并在收到首个完整建议时读取同一 Swift 捕获时钟计算权威端到端值。Python 的 `time.monotonic_ns()` 属于独立服务时钟域，只用于服务内排序和阶段耗时；任何实现都不得把 Python 时间戳与 Swift 捕获时间戳比较或相减。休眠唤醒或设备重建关闭旧发送窗口，经相关联的 audio-reset 握手后才发送带 `discontinuity` 的新首帧，端点/VAD 状态随之重置。加载提示、原始 SourceRef、错误状态或未完成半句不计作可用草稿；标记清楚且表达完整的抽取式降级短句可以计入，同时单独报告 `degraded=true`。
 
 启动时预热 ASR、embedding、Qdrant collection 和 LLM TCP/TLS 连接。索引任务使用较低优先级和有界并发；会议开始后暂停大批量首次索引，避免与实时链路争用资源。
 
@@ -614,7 +629,7 @@ Swift 在每个音频帧中写入 `mach_continuous_time` 经缓存的 `mach_time
 - 中文、英文、句内混说分别报告 Recall@5，不只报告总体平均。
 - 覆盖人名、项目代号、数字、日期、术语表、否定条件、跨轮代词。
 - 比较 dense only、sparse only、RRF，以及 E5-small 与 BGE-M3。
-- 要求三类 Recall@5 均 ≥ 85%，citation mapping ≥ 90%，无证据警告 100%。
+- 要求三类 Recall@5 均 ≥ 85%，citation mapping ≥ 90%，无证据警告 100%；同时分别报告 strong-dense 与 paired dense+sparse 正负样本距阈值的最小余量，不能只凭当前 fixture 的 dense `0.85` 或 dense `0.80` + sparse `0.90` 临时门通过发布校准。
 
 ### 15.6 性能与耐久测试
 

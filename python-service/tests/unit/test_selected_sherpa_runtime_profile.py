@@ -10,6 +10,7 @@ from copilot_service.config import (
 )
 from copilot_service.ipc.credential_pipe import CredentialVault
 from copilot_service.knowledge.exclusions import ExclusionRules
+from copilot_service.knowledge.indexer import PrioritizedEmbeddingQueue
 from copilot_service.knowledge.root_identity import (
     KnowledgeRootIdentityV1,
     canonical_path_sha256,
@@ -230,5 +231,12 @@ async def test_benchmark_selected_sherpa_profile_serializes_and_reaches_factory(
             "provider_default",
         ]
         assert components.quality_generator is not None
+        assert isinstance(
+            components.quality_embedding_provider,
+            PrioritizedEmbeddingQueue,
+        )
+        assert isinstance(components.quality_embedding_provider.provider, _Embedding)
+        assert components.quality_embedding_provider.depth == 0
+        assert components.quality_embedding_provider is not components.embedding_provider
     finally:
         await runtime_factory._close_reverse(components.closeables)

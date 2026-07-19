@@ -9,12 +9,15 @@ from typing import BinaryIO
 
 import pytest
 
+from copilot_service import bootstrap
 from copilot_service.bootstrap import (
     BootstrapError,
+    ServiceRuntimeSelection,
     _load_service_runtime_selection,
     _ready_line,
     main,
 )
+from copilot_service.config import QualityCalibration
 from copilot_service.ipc.credential_pipe import (
     MAX_CREDENTIAL_ENVELOPE_BYTES,
     CredentialEnvelopeError,
@@ -157,7 +160,66 @@ def test_stdout_ready_line_has_an_exact_nonsecret_field_whitelist() -> None:
         "port": 54321,
         "protocol_version": 1,
         "runtime_validation_status": "provisional_unvalidated",
+        "service_process_id": os.getpid(),
     }
+
+
+@pytest.mark.parametrize(
+    ("debug_source", "expected_require_final"),
+    [(object(), False), (None, True)],
+    ids=["debug-provisional", "release-final"],
+)
+def test_application_factory_binds_calibration_status_to_runtime_mode(
+    debug_source: object | None,
+    expected_require_final: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calibration = QualityCalibration(
+        schema_version=1,
+        validation_status=(
+            "provisional_unvalidated" if debug_source is not None else "final_validated"
+        ),
+        comparator_version="normalized_answer_cosine_v1:model@immutable-revision",
+        material_change_threshold=0.91,
+    )
+    captured: dict[str, object] = {}
+
+    def load_calibration(_path: Path, *, require_final: bool) -> QualityCalibration:
+        captured["require_final"] = require_final
+        return calibration
+
+    def make_runtime(*args: object, **kwargs: object) -> object:
+        captured["runtime_args"] = args
+        captured["runtime_kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr(bootstrap, "load_quality_calibration", load_calibration)
+    monkeypatch.setattr(bootstrap, "RuntimeManager", make_runtime)
+    monkeypatch.setattr(bootstrap, "SelectedRuntimeComponentFactory", lambda: object())
+    monkeypatch.setattr(
+        bootstrap,
+        "DebugSourceRuntimeComponentFactory",
+        lambda _selection: object(),
+    )
+    selection = ServiceRuntimeSelection(
+        profile=object(),  # type: ignore[arg-type]
+        validation_status=(
+            "provisional_unvalidated" if debug_source is not None else "final_validated"
+        ),
+        debug_source=debug_source,  # type: ignore[arg-type]
+    )
+
+    bootstrap._default_application_factory(
+        selection,
+        CredentialVault(),
+        object(),  # type: ignore[arg-type]
+    )
+
+    assert captured["require_final"] is expected_require_final
+    kwargs = captured["runtime_kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["quality_calibration"] is calibration
+    assert kwargs["require_final_quality_calibration"] is expected_require_final
 
 
 def test_packaged_process_rejects_debug_source_profile_before_reading_it(

@@ -85,20 +85,20 @@ class VersionedVectorStore:
             await self.index_state.stage_revision(document_revision, dict(term_counts or {}))
             if crash_after == "after_stage":
                 raise RuntimeError("injected crash after stage")
-            await self.backend.upsert(index_version, points)
-            if crash_after == "after_upsert":
-                raise RuntimeError("injected crash after upsert")
-            stored = await self.backend.retrieve(index_version, point_ids)
-            if {hit.chunk_id for hit in stored} != set(point_ids):
-                raise RuntimeError("inactive vector verification failed")
             async with self.index_lock.write():
+                await self.backend.upsert(index_version, points)
+                if crash_after == "after_upsert":
+                    raise RuntimeError("injected crash after upsert")
+                stored = await self.backend.retrieve(index_version, point_ids)
+                if {hit.chunk_id for hit in stored} != set(point_ids):
+                    raise RuntimeError("inactive vector verification failed")
                 previous = _optional_index_version(
                     await self.index_state.activate_revision(
                         document_revision.document_id, document_revision
                     )
                 )
-            if crash_after == "after_activation":
-                raise RuntimeError("injected crash after activation")
+                if crash_after == "after_activation":
+                    raise RuntimeError("injected crash after activation")
         if crash_after == "during_old_delete":
             raise RuntimeError("injected crash during old delete")
         if deleted_ids:

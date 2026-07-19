@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import sys
 import tempfile
 from collections.abc import AsyncIterator, Sequence
@@ -19,6 +20,7 @@ from copilot_service.ipc.audio_frame import AudioFrameHeader
 from copilot_service.ipc.auth import take_session_token_from_environment
 from copilot_service.ipc.credential_pipe import CredentialVault, read_credential_envelope
 from copilot_service.ipc.gateway import IPCGateway
+from copilot_service.knowledge.indexer import PrioritizedEmbeddingQueue
 from copilot_service.metrics.logger import MetricsLogger
 from copilot_service.providers.protocols import EmbeddedQuery
 from copilot_service.runtime import RuntimeComponents, RuntimeManager
@@ -30,6 +32,10 @@ from copilot_service.vector.models import SourceRef
 class FixtureSpeech:
     def __init__(self) -> None:
         self._session_id = UUID(int=0)
+
+    @property
+    def current_queue_depth(self) -> int:
+        return 0
 
     async def warmup(self) -> None:
         return None
@@ -145,6 +151,9 @@ class FixtureGenerator:
             meeting_ref_ids=(),
             degraded=False,
             status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
         )
         if cancellation.cancelled:
             return
@@ -156,12 +165,18 @@ class FixtureGenerator:
             meeting_ref_ids=(),
             degraded=False,
             status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
         )
 
 
 class FixtureIndexer:
     index_version = "native-full-stack-fixture-v1"
     ready = True
+
+    def __init__(self, embedding_queue: PrioritizedEmbeddingQueue) -> None:
+        self.embedding_queue = embedding_queue
 
     def meeting_started(self) -> None:
         return None
@@ -186,15 +201,16 @@ class FixtureComponentFactory:
         del configuration, credentials, metrics
         speech = FixtureSpeech()
         embedding = FixtureEmbeddingProvider()
-        indexer = FixtureIndexer()
+        embedding_queue = PrioritizedEmbeddingQueue(embedding)
+        indexer = FixtureIndexer(embedding_queue)
         return RuntimeComponents(
             speech=speech,
-            embedding_provider=embedding,
+            embedding_provider=embedding_queue,
             retriever=FixtureRetriever(),
             generator=FixtureGenerator(),
             indexer=indexer,
             clock=SystemClock(),
-            closeables=(speech, embedding, indexer),
+            closeables=(speech, embedding, embedding_queue, indexer),
         )
 
 
@@ -280,6 +296,7 @@ async def run_fixture(*, credential_stdin: bool) -> None:
                         "port": server.port,
                         "protocol_version": 1,
                         "runtime_validation_status": "provisional_unvalidated",
+                        "service_process_id": os.getpid(),
                     },
                     ensure_ascii=True,
                     sort_keys=True,

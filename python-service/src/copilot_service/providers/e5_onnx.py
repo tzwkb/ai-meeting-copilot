@@ -75,7 +75,7 @@ def e5_chunk_schema_spec(
 
 
 class E5OnnxProvider:
-    model_id = "multilingual-e5-small"
+    model_id = E5_MODEL_ID
     dimension = E5_DIMENSION
 
     def __init__(

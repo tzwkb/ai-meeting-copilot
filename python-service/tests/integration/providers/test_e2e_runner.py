@@ -77,8 +77,27 @@ def hard_gates() -> dict[str, float]:
         "ipc_recovery_p95_max_ms": 10_000.0,
         "model_readiness_p95_max_ms": 10_000.0,
         "rss_slope_max_mib_min": 10_000.0,
+        "soak_duration_min_seconds": 7_200.0,
+        "soak_sample_interval_seconds": 30.0,
+        "soak_sample_tolerance_fraction": 0.1,
+        "soak_smoke_tolerance_min_seconds": 0.05,
         "incremental_update_p95_max_ms": 10_000.0,
     }
+
+
+def test_e2e_config_validates_the_release_soak_hard_gates() -> None:
+    runner = load_runner()
+
+    assert runner._validate_hard_gates(hard_gates())["soak_duration_min_seconds"] == 7_200.0
+
+
+def test_e2e_config_rejects_an_overwide_smoke_tolerance() -> None:
+    runner = load_runner()
+    gates = hard_gates()
+    gates["soak_smoke_tolerance_min_seconds"] = 1_000.0
+
+    with pytest.raises(runner.E2EValidationError, match="hard_gates_invalid"):
+        runner._validate_hard_gates(gates)
 
 
 def build_gate(runner: ModuleType, request: dict[str, object]) -> dict[str, object]:

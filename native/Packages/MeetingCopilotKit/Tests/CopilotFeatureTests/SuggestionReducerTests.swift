@@ -54,6 +54,30 @@ final class SuggestionReducerTests: XCTestCase {
         XCTAssertTrue(state.completeSentences.isEmpty)
     }
 
+    func testDegradedDeltaRemainsVisibleThroughNondegradedUpdatesForCurrentRequest() {
+        var state = SuggestionState(currentRequestID: "r1")
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "Retrieval unavailable.",
+            degraded: true
+        )))
+        XCTAssertTrue(state.degraded)
+
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "Remote draft.",
+            degraded: false
+        )))
+        SuggestionReducer.reduce(&state, .suggestionFinal(event(
+            requestID: "r1",
+            text: "Remote final.",
+            degraded: false
+        )))
+        XCTAssertTrue(state.degraded)
+    }
+
     func testTypedTranscriptSeparatesRemoteAndMicrophoneContext() {
         var state = SuggestionState()
         let remote = TranscriptSnippet(
@@ -77,7 +101,8 @@ final class SuggestionReducerTests: XCTestCase {
     private func event(
         type: String = "suggestion_final",
         requestID: String,
-        text: String
+        text: String,
+        degraded: Bool = false
     ) -> SuggestionEvent {
         SuggestionEvent.v1(
             type: type,
@@ -88,6 +113,7 @@ final class SuggestionReducerTests: XCTestCase {
             serviceEmittedMonotonicNanos: 10,
             text: text,
             evidenceStatus: .noKnowledgeEvidence,
+            degraded: degraded,
             endSequence: 12
         )
     }

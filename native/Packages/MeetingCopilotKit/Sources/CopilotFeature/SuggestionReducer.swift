@@ -229,6 +229,7 @@ public enum SuggestionReducer {
             guard event.requestID == state.currentRequestID else { return }
             guard event.type == "suggestion_delta", !event.text.isEmpty else { return }
             state.completeSentences = Array((state.completeSentences + [event.text]).suffix(2))
+            state.degraded = state.degraded || event.degraded
             state.processingNewUtterance = true
         case let .suggestionFinal(event):
             guard event.requestID == state.currentRequestID else { return }
@@ -238,7 +239,7 @@ public enum SuggestionReducer {
             state.suggestion = event.text
             state.completeSentences = []
             state.evidenceStatus = event.evidenceStatus
-            state.degraded = event.degraded
+            state.degraded = state.degraded || event.degraded
             state.processingNewUtterance = false
             state.normalizedErrorCode = nil
         case let .evidence(requestID, external, meeting, indexVersion):

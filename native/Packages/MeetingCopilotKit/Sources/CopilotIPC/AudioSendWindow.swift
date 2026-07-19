@@ -31,6 +31,10 @@ public actor AudioSendWindow {
         self.maximumUnacknowledgedNanos = maximumUnacknowledgedNanos
     }
 
+    public var currentDepth: Int {
+        inFlight.count + pending.count + (pendingReset?.frames.count ?? 0)
+    }
+
     public func enqueue(_ frame: AudioFrame) -> [AudioFrame] {
         guard lastSequence.map({ frame.sequence > $0 }) ?? true,
               acknowledgedSequence.map({ frame.sequence > $0 }) ?? true else { return [] }

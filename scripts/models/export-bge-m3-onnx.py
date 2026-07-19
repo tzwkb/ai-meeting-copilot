@@ -183,7 +183,7 @@ def _run(lock_path: Path, model_key: str, output: Path) -> None:
                 raise ValueError("BGE-M3 exporter emitted native code in model data")
             if source.name.endswith(_RUNTIME_ASSET_SUFFIXES):
                 shutil.copy2(source, files_root / source.name)
-        from tokenizers import Tokenizer
+        from tokenizers import Tokenizer  # type: ignore[import-untyped]
 
         tokenizer = Tokenizer.from_file(str(files_root / "tokenizer.json"))
         tokenizer_hash = tokenizer_fingerprint(tokenizer)

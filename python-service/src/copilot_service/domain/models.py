@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 class AudioChannel(str, Enum):
@@ -19,6 +19,7 @@ class StrictModel(BaseModel):
 
 NonNegativeInt = Annotated[int, Field(ge=0)]
 PositiveInt = Annotated[int, Field(gt=0)]
+FiniteNonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 KnowledgeSourceID = Literal["S1", "S2", "S3", "S4", "S5"]
 MeetingRefID = Literal["M1", "M2", "M3", "M4"]
 OperationID = Annotated[
@@ -71,6 +72,19 @@ class EvidenceStatus(str, Enum):
     NO_KNOWLEDGE_EVIDENCE = "no_knowledge_evidence"
 
 
+class GenerationPass(str, Enum):
+    INITIAL = "initial"
+    QUALITY = "quality"
+
+
+class GenerationOrigin(str, Enum):
+    LOCAL_PROVISIONAL = "local_provisional"
+    CLOUD_GROUNDED = "cloud_grounded"
+    LOCAL_GROUNDING_FALLBACK = "local_grounding_fallback"
+    LOCAL_RETRIEVAL_FALLBACK = "local_retrieval_fallback"
+    LOCAL_INPUT_FALLBACK = "local_input_fallback"
+
+
 class TranscriptEvent(StrictModel):
     protocol_version: Literal[1]
     type: Literal["transcript_partial", "transcript_final"]
@@ -110,6 +124,10 @@ class SuggestionEvent(StrictModel):
     knowledge_source_ids: tuple[KnowledgeSourceID, ...]
     meeting_refs: tuple[MeetingRef, ...]
     degraded: bool
+    generation_pass: GenerationPass
+    generation_origin: GenerationOrigin
+    llm_attempted: StrictBool
+    llm_succeeded: StrictBool
     end_sequence: NonNegativeInt
 
     @model_validator(mode="after")
@@ -121,6 +139,17 @@ class SuggestionEvent(StrictModel):
         )
         if self.evidence_status != expected:
             raise ValueError("evidence_status must be derived from knowledge_source_ids")
+        if self.llm_succeeded and not self.llm_attempted:
+            raise ValueError("llm success requires an attempted provider iteration")
+        if self.generation_origin in {
+            GenerationOrigin.LOCAL_PROVISIONAL,
+            GenerationOrigin.LOCAL_INPUT_FALLBACK,
+        } and (self.llm_attempted or self.llm_succeeded):
+            raise ValueError("non-provider generation origin cannot claim LLM activity")
+        if self.generation_origin is GenerationOrigin.CLOUD_GROUNDED and not (
+            self.llm_attempted and self.llm_succeeded
+        ):
+            raise ValueError("cloud grounded output requires a complete provider sentence")
         return self
 
 
@@ -308,6 +337,18 @@ class HeartbeatCommand(StrictModel):
     client_monotonic_ns: NonNegativeInt
 
 
+class ResourceSnapshotCommand(StrictModel):
+    protocol_version: Literal[1]
+    type: Literal["resource_snapshot"]
+    snapshot_id: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class ResourceCloseBarrierCommand(StrictModel):
+    protocol_version: Literal[1]
+    type: Literal["resource_close_barrier"]
+    barrier_id: Annotated[str, Field(min_length=1, max_length=64)]
+
+
 class ReadyEvent(StrictModel):
     protocol_version: Literal[1]
     type: Literal["ready"]
@@ -351,6 +392,23 @@ class HeartbeatAckEvent(StrictModel):
     service_monotonic_ns: NonNegativeInt
 
 
+class ResourceSnapshotEvent(StrictModel):
+    protocol_version: Literal[1]
+    type: Literal["resource_snapshot"]
+    snapshot_id: Annotated[str, Field(min_length=1, max_length=64)]
+    queue_depth: NonNegativeInt
+    orphan_connections: NonNegativeInt
+    service_process_id: Annotated[int, Field(gt=0)]
+    service_rss_mib: FiniteNonNegativeFloat
+
+
+class ResourceCloseBarrierEvent(StrictModel):
+    protocol_version: Literal[1]
+    type: Literal["resource_close_barrier"]
+    barrier_id: Annotated[str, Field(min_length=1, max_length=64)]
+    lifecycle_drained: Literal[True]
+
+
 class AudioAckEvent(StrictModel):
     protocol_version: Literal[1]
     type: Literal["audio_ack"]
@@ -383,6 +441,46 @@ class RetrievalStatusEvent(StrictModel):
     request_id: Annotated[str, Field(min_length=1)]
     status: Literal["started", "complete", "unavailable"]
     knowledge_source_ids: tuple[KnowledgeSourceID, ...]
+    query_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    snapshot_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    dense_top_score: Annotated[float, Field(allow_inf_nan=False)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    sparse_top_score: Annotated[float, Field(allow_inf_nan=False)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    gate_passed: StrictBool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("query_sha256", "snapshot_sha256")
+    @classmethod
+    def validate_diagnostic_sha256(cls, value: str | None) -> str | None:
+        if value is not None and re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise ValueError("retrieval diagnostic hash must be lowercase SHA-256")
+        return value
+
+    @model_validator(mode="after")
+    def validate_diagnostic_tuple(self) -> "RetrievalStatusEvent":
+        values = (
+            self.query_sha256,
+            self.snapshot_sha256,
+            self.dense_top_score,
+            self.sparse_top_score,
+            self.gate_passed,
+        )
+        if all(value is None for value in values):
+            return self
+        if (
+            self.status == "started"
+            or self.query_sha256 is None
+            or self.snapshot_sha256 is None
+            or self.gate_passed is None
+        ):
+            raise ValueError("retrieval diagnostic tuple is incomplete")
+        return self
 
 
 class KnowledgeEvidence(StrictModel):
@@ -464,7 +562,9 @@ ClientCommand = Annotated[
     | SetLanguageCommand
     | ForceGenerateCommand
     | ResetAudioStreamCommand
-    | HeartbeatCommand,
+    | HeartbeatCommand
+    | ResourceSnapshotCommand
+    | ResourceCloseBarrierCommand,
     Field(discriminator="type"),
 ]
 
@@ -474,6 +574,8 @@ ServerEvent = Annotated[
     | RecoverableMeetingsEvent
     | HealthEvent
     | HeartbeatAckEvent
+    | ResourceSnapshotEvent
+    | ResourceCloseBarrierEvent
     | AudioAckEvent
     | AudioResetAckEvent
     | CheckpointEvent

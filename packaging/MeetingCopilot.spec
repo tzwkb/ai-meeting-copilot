@@ -10,6 +10,7 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 repository_root = Path(os.environ["AMC_REPOSITORY_ROOT"]).resolve()
 runtime_staging = Path(os.environ["AMC_RUNTIME_STAGING"]).resolve()
 profile_path = Path(os.environ["AMC_RUNTIME_PROFILE"]).resolve()
+quality_calibration = Path(os.environ["AMC_QUALITY_CALIBRATION"])
 runtime_manifest = Path(os.environ["AMC_RUNTIME_MANIFEST"]).resolve()
 model_manifest = Path(os.environ["AMC_MODEL_MANIFEST"]).resolve()
 source_manifest = Path(os.environ["AMC_SOURCE_MANIFEST"]).resolve()
@@ -65,6 +66,7 @@ if vector_provider != "qdrant-edge-py":
 
 datas = [
     (str(profile_path), "."),
+    (str(quality_calibration), "."),
     (str(runtime_manifest), "."),
     (str(model_manifest), "."),
     (str(source_manifest), "."),

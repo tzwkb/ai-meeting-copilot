@@ -379,6 +379,10 @@ def _validate_hard_gates(value: object) -> dict[str, float]:
         "ipc_recovery_p95_max_ms",
         "model_readiness_p95_max_ms",
         "rss_slope_max_mib_min",
+        "soak_duration_min_seconds",
+        "soak_sample_interval_seconds",
+        "soak_sample_tolerance_fraction",
+        "soak_smoke_tolerance_min_seconds",
         "incremental_update_p95_max_ms",
     }
     if not isinstance(value, Mapping) or set(value) != expected:
@@ -390,7 +394,15 @@ def _validate_hard_gates(value: object) -> dict[str, float]:
         for item in value.values()
     ):
         raise E2EValidationError("hard_gates_invalid")
-    return {str(key): float(item) for key, item in value.items()}
+    normalized = {str(key): float(item) for key, item in value.items()}
+    if (
+        normalized["soak_duration_min_seconds"] < 7_200.0
+        or not math.isclose(normalized["soak_sample_interval_seconds"], 30.0)
+        or not math.isclose(normalized["soak_sample_tolerance_fraction"], 0.1)
+        or not math.isclose(normalized["soak_smoke_tolerance_min_seconds"], 0.05)
+    ):
+        raise E2EValidationError("hard_gates_invalid")
+    return normalized
 
 
 def _validate_deterministic_manifest(

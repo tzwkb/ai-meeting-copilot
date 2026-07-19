@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "validation_status": "provisional_unvalidated",
+  "comparator_version": "normalized_answer_cosine_v1:intfloat/multilingual-e5-small@614241f622f53c4eeff9890bdc4f31cfecc418b3",
+  "material_change_threshold": 0.92
+}

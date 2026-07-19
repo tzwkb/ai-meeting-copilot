@@ -6,10 +6,24 @@
   the selected device. Process selection and user review remain necessary.
 - Hard termination can lose up to the current five-second persistence window, though the last
   complete Markdown checkpoint remains recoverable.
-- Draft generation depends on the configured network LLM. Local ASR and retrieval can continue,
-  and an extractive fallback may appear, but cloud-quality generation is unavailable offline.
+- The first complete draft does not depend on the network LLM: it is a bounded local evidence
+  excerpt or an explicit no-evidence prompt. Cloud-quality finals and adaptive refinements remain
+  unavailable offline. Cloud streaming deltas are intentionally hidden, so a slow or rejected
+  cloud answer leaves the conservative local draft visible.
+- Cloud finals/refinements are accepted only when every complete cited sentence is a strict
+  extractive match to trusted source text and citation metadata agrees. Correct paraphrases can be
+  rejected; this is an intentional false-negative tradeoff against unsupported meeting answers.
 - Chinese/English mixed speech is supported by design, but accents, overlap, low volume, Bluetooth
   mode changes, and device switching require the recorded platform/device acceptance matrix.
+- The current source-debug ASR is Whisper.cpp `large-v3-turbo-q5_0` on Metal and transcribes the
+  buffered utterance only at endpoint/flush. It does not provide a separately validated streaming
+  partial-latency claim, and the real-endpoint gate's `zh`/`en`/`mixed` counts come from authorized
+  fixture metadata rather than Whisper language classification.
+- The hybrid evidence gate is calibrated only to the current private fixture: dense cosine
+  `>=0.85`, or dense `>=0.80` together with sparse `>=0.90` for the same candidate. Attempt 27
+  rejected one no-evidence variation at dense `0.797502` / sparse `0.960906`, but still missed
+  three evidence turns. Broader documents and wording require a new calibration set; RRF itself is
+  not evidence confidence, and sparse-only candidates remain ineligible.
 - Platform status is not inferred from code or synthetic tests. Enterprise WeChat, Tencent
   Meeting, WeChat voice, Zoom, DingTalk, and browser-meeting results remain unverified until the
   authorized matrix is completed.
@@ -18,7 +32,29 @@
 - Models are first-run downloads. A complete immutable set must pass license and hash checks before
   providers can start; runtime code is bundled and is never installed into Application Support.
 - Distribution requires a signed, notarized arm64 app plus a real macOS 14.2.x clean-machine run.
-  Current repository placeholders do not constitute a distributable release.
+  The current archive is mechanically arm64-only at minOS 14.2 and passes strict local code-sign
+  verification, but it is ad-hoc signed, has no TeamIdentifier, is rejected by Gatekeeper, and its
+  clean-machine smoke stops at `bundled service missing`. `release-locks` is fail-closed because the
+  final runtime profile and distribution map do not exist. These results do not constitute a
+  distributable release.
+- The current Swift package suite passes 197 tests with zero failures; Xcode `build-for-testing` and
+  Release build pass. The app-hosted UI run does not execute a test case: `MeetingCopilotUITests-Runner`
+  starts, then exits 65 after 65.72 seconds with `Timed out while enabling automation mode`; xcresult
+  records 0 passed and one runner initialization failure. This is an unresolved validation-environment
+  gap, not an Xcode test pass or a product release result.
+- Source-debug Attempt 27 reached 97 of 100 complete, non-degraded responses within two seconds at
+  `285.521209 ms` p50 and `853.623209 ms` p95. Initial LLM attempt/success coverage was 100/100,
+  all ten no-evidence turns avoided false positives, and three evidence turns missed retrieval. It
+  remains `provisional_unvalidated` and `release_eligible=false`.
+- The native report's duplicate/incomplete/late/orphan suggestion counters observe events after
+  the WebSocket UI freshness filter. A zero count proves no anomaly reached the recorder; it is not
+  a packet-level proof that the service never emitted an obsolete late event.
+- The corrected strict two-hour soak passed with 242/242 samples, 5/5 warmups, 240/240 workload
+  turns, native/service RSS slopes `0.003770` / `0.040026 MiB/min`, zero queue growth, zero orphan
+  connections, and attested service exit/cleanup. It used a fake deterministic workload and is not
+  evidence of real-endpoint latency, platform capture behavior, or signed-bundle durability. It pins
+  the native driver and records source-fixture/service process identity, but does not cryptographically
+  bind the complete Python source tree, runtime profile, or schemas.
 - IPC has no separate initial-knowledge-index-ready event. Session start is guarded by runtime
   readiness, and validation uses an ordered start/heartbeat barrier plus per-turn SourceRef audits;
   this attests readiness without a fixed delay, but it does not expose detailed indexing progress.

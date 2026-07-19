@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from copilot_service.providers.e5_onnx import (
+    E5_MODEL_ID,
     E5OnnxProvider,
     e5_chunk_schema_spec,
     mean_pool,
@@ -128,7 +129,8 @@ async def test_provider_prefixes_truncates_normalizes_and_returns_immutable_quer
     assert session.last_inputs is not None
     assert session.last_inputs["input_ids"].shape[1] <= 512
     assert len(documents[0]) == adapter.dimension == query.dimension == 384
-    assert query.provider_id == f"{adapter.model_id}@{MODEL_REVISION}"
+    assert adapter.model_id == E5_MODEL_ID
+    assert query.provider_id == f"{E5_MODEL_ID}@{MODEL_REVISION}"
     assert np.isclose(np.linalg.norm(query.vector), 1.0, atol=1e-5)
     with pytest.raises((AttributeError, TypeError)):
         query.vector[0] = 0.0  # type: ignore[index]

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import random
+from dataclasses import replace
 
 import pytest
 
@@ -53,6 +55,20 @@ class MemoryBackend:
         pass
 
 
+class GatedReplacementBackend(MemoryBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.block_replacement = False
+        self.replaced = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def upsert(self, version, points) -> None:
+        self.points.update({point.chunk_id: point for point in points})
+        if self.block_replacement:
+            self.replaced.set()
+            await self.release.wait()
+
+
 async def assert_one_complete_revision(store: VersionedVectorStore) -> None:
     async with store.index_lock.read():
         snapshot = await store.index_state.active_snapshot("v1")
@@ -68,6 +84,50 @@ async def assert_one_complete_revision(store: VersionedVectorStore) -> None:
         revisions = {str(hit.payload["document_revision"]) for hit in active}
         assert len(revisions) <= 1
         assert {hit.chunk_id for hit in active} == set(snapshot.active_chunk_ids)
+
+
+@pytest.mark.asyncio
+async def test_reader_cannot_observe_same_chunk_id_between_upsert_and_activation(
+    tmp_path,
+) -> None:
+    state = IndexState(tmp_path / "index-state.sqlite3")
+    backend = GatedReplacementBackend()
+    store = VersionedVectorStore(
+        backend=backend,
+        index_state=state,
+        index_lock=AsyncRWLock(),
+    )
+    await store.create_version(IndexSchema("v1", 2, "test", "chunk-schema"))
+    original = _points("doc", "r1", ["old"])[0]
+    await store.commit_document(
+        "v1",
+        RevisionCommit("doc", "r1", "v1", (original.chunk_id,)),
+        (original,),
+    )
+    replacement = replace(
+        original,
+        document_revision="r2",
+        content="new",
+        content_hash=hashlib.sha256(b"new").hexdigest(),
+    )
+    backend.block_replacement = True
+    commit_task = asyncio.create_task(
+        store.commit_document(
+            "v1",
+            RevisionCommit("doc", "r2", "v1", (replacement.chunk_id,)),
+            (replacement,),
+        )
+    )
+    await backend.replaced.wait()
+
+    reader_task = asyncio.create_task(assert_one_complete_revision(store))
+    await asyncio.sleep(0)
+    assert not reader_task.done()
+
+    backend.release.set()
+    await commit_task
+    await reader_task
+    await store.aclose()
 
 
 @pytest.mark.asyncio

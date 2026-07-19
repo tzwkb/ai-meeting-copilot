@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import subprocess
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
@@ -351,6 +352,88 @@ async def test_device_and_sleep_clock_resets_acknowledge_before_discontinuity_re
 def test_seeded_sensitive_artifact_scanner_detects_leaks_and_allows_authorized_stores() -> None:
     scanner = load_scanner()
     assert scanner.run_self_test() is True
+
+
+def test_sensitive_artifact_scanner_rejects_failed_live_process_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scanner = load_scanner()
+    monkeypatch.setattr(
+        scanner.subprocess,
+        "run",
+        lambda *args, **kwargs: scanner.subprocess.CompletedProcess(
+            args[0], 9, stdout="partial output\n", stderr="permission denied"
+        ),
+    )
+
+    with pytest.raises(
+        scanner.SensitiveArtifactError, match="process_snapshot_unavailable"
+    ):
+        scanner.current_app_process_arguments()
+
+
+def test_sensitive_artifact_scanner_uses_absolute_ps_and_rejects_empty_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scanner = load_scanner()
+    commands: list[list[str]] = []
+
+    def empty_success(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(scanner.subprocess, "run", empty_success)
+
+    with pytest.raises(
+        scanner.SensitiveArtifactError, match="process_snapshot_unavailable"
+    ):
+        scanner.current_app_process_arguments()
+
+    assert commands == [["/bin/ps", "-axo", "command="]]
+
+
+def test_sensitive_artifact_scanner_matches_real_service_and_native_argv() -> None:
+    scanner = load_scanner()
+    secret = "sk-abcdefgh"
+
+    findings = scanner.scan_process_snapshot(
+        [
+            f"/opt/python3 -m copilot_service --api-key={secret}",
+            (
+                "/work/repository/python-service/.venv/bin/python "
+                f"-m copilot_service --secret={secret}"
+            ),
+            (
+                "/work/repository/native/App/MeetingCopilot "
+                f"--password={secret}"
+            ),
+            (
+                "/work/repository/native/.build/debug/NativeIntegrationDriver "
+                f"--credential={secret}"
+            ),
+        ]
+    )
+
+    assert findings == ["sensitive_process_argument"] * 4
+
+
+def test_sensitive_artifact_scanner_cli_exits_two_when_live_process_snapshot_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scanner = load_scanner()
+    monkeypatch.setattr(
+        scanner.subprocess,
+        "run",
+        lambda *args, **kwargs: scanner.subprocess.CompletedProcess(
+            args[0], 9, stdout="", stderr="permission denied"
+        ),
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["scan-sensitive-artifacts.py", "--root", str(tmp_path)]
+    )
+
+    assert scanner.main() == 2
 
 
 def load_scanner() -> ModuleType:

@@ -15,6 +15,13 @@ from copilot_service.vector.models import SourceRef
 
 
 LanguageMode = Literal["auto", "zh", "en"]
+GenerationOrigin = Literal[
+    "local_provisional",
+    "cloud_grounded",
+    "local_grounding_fallback",
+    "local_retrieval_fallback",
+    "local_input_fallback",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +121,9 @@ class GenerationDelta:
     meeting_ref_ids: tuple[str, ...]
     degraded: bool
     status: str
+    generation_origin: GenerationOrigin
+    llm_attempted: bool
+    llm_succeeded: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +134,9 @@ class GenerationResult:
     meeting_ref_ids: tuple[str, ...]
     degraded: bool
     status: str
+    generation_origin: GenerationOrigin
+    llm_attempted: bool
+    llm_succeeded: bool
 
 
 __all__ = [

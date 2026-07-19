@@ -3,16 +3,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
 
+from copilot_service import runtime_factory
 from copilot_service.clock import SystemClock
 from copilot_service.config import (
     AsrRuntimeProfile,
     EmbeddingRuntimeProfile,
     LLMRuntimeSettings,
+    QualityCalibration,
     RuntimeConfiguration,
     RuntimeConfigurationError,
     RuntimeProfile,
@@ -27,6 +30,7 @@ from copilot_service.domain.models import (
     EndSessionCommand,
     ForceGenerateCommand,
     PauseSessionCommand,
+    RetrievalStatusEvent,
     SetLanguageCommand,
     StartSessionCommand,
     SuggestionEvent,
@@ -37,17 +41,20 @@ from copilot_service.ipc.audio_frame import AudioFrameFlag, AudioFrameHeader
 from copilot_service.ipc.credential_pipe import CredentialVault
 from copilot_service.ipc.gateway import IngressAudioFrame
 from copilot_service.knowledge.exclusions import ExclusionRules
+from copilot_service.knowledge.indexer import PrioritizedEmbeddingQueue
 from copilot_service.knowledge.root_identity import (
     KnowledgeRootIdentityV1,
     canonical_path_sha256,
 )
 from copilot_service.metrics.logger import MetricsLogger
-from copilot_service.orchestration.coordinator import LoadSnapshot
+from copilot_service.orchestration.coordinator import CoordinatorStatus, LoadSnapshot
 from copilot_service.providers.protocols import EmbeddedQuery
+from copilot_service.retrieval.hybrid import RetrievalDiagnostic
 from copilot_service.runtime import RuntimeComponents, RuntimeManager, _RuntimeLoadProbe
 from copilot_service.speech.echo import EchoClassification
 from copilot_service.speech.pipeline import ProcessedTranscript
 from copilot_service.vector.models import SourceRef
+from tests.fakes.clock import FakeClock
 
 
 @pytest.mark.asyncio
@@ -63,6 +70,147 @@ async def test_runtime_load_probe_combines_live_ingress_and_asr_pending() -> Non
         ingress_pending=None,
         asr_pending=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_selected_runtime_gives_initial_cloud_generation_full_background_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configuration = runtime_configuration(tmp_path)
+    configuration = replace(
+        configuration,
+        llm=replace(
+            configuration.llm,
+            connect_timeout_ms=300,
+            total_timeout_ms=5_000,
+        ),
+    )
+
+    class Closeable:
+        async def aclose(self) -> None:
+            return None
+
+    class Indexer(Closeable):
+        index_version = "runtime-deadline-test"
+        embedding_queue = FakeEmbedding()
+
+        def meeting_started(self) -> None:
+            return None
+
+        def meeting_ended(self) -> None:
+            return None
+
+        async def scan(self) -> object:
+            return object()
+
+        async def apply_path(self, _path: Path) -> object:
+            return object()
+
+    generator_arguments: list[dict[str, object]] = []
+
+    def record_generator(_provider: object, **kwargs: object) -> object:
+        generator_arguments.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(runtime_factory, "_embedding_provider", lambda *_: FakeEmbedding())
+    monkeypatch.setattr(runtime_factory, "_asr_provider", lambda *_: object())
+    monkeypatch.setattr(runtime_factory, "SpeechPipeline", lambda _: ScriptedSpeech())
+    monkeypatch.setattr(runtime_factory, "IndexState", lambda *_, **__: object())
+    monkeypatch.setattr(runtime_factory, "SparseCorpus", lambda *_, **__: object())
+    monkeypatch.setattr(runtime_factory, "SparseEncoder", lambda _: object())
+    monkeypatch.setattr(runtime_factory, "QdrantLocalStore", lambda _: Closeable())
+    monkeypatch.setattr(runtime_factory, "VersionedVectorStore", lambda **_: Closeable())
+    monkeypatch.setattr(runtime_factory, "KnowledgeIndexer", lambda **_: Indexer())
+    monkeypatch.setattr(runtime_factory, "HybridRetriever", lambda **_: object())
+    monkeypatch.setattr(
+        runtime_factory,
+        "OpenAICompatibleProvider",
+        lambda *_: Closeable(),
+    )
+    monkeypatch.setattr(runtime_factory, "AnswerGenerator", record_generator)
+    credentials = CredentialVault()
+    credentials.install("fake", "test-key")
+    components = await runtime_factory.SelectedRuntimeComponentFactory(
+        artifact_loader=lambda _: (object(), object()),  # type: ignore[arg-type]
+        require_release_runtime_roles=False,
+    ).create(
+        configuration,
+        credentials,
+        object(),  # type: ignore[arg-type]
+    )
+    try:
+        assert generator_arguments == [
+            {
+                "first_sentence_deadline_seconds": 3.0,
+                "total_deadline_seconds": 5.0,
+                "maximum_first_sentence_attempts": 2,
+            }
+        ]
+    finally:
+        await runtime_factory._close_reverse(components.closeables)
+
+
+@pytest.mark.asyncio
+async def test_runtime_wires_quality_comparison_to_reserved_provider(
+    tmp_path: Path,
+) -> None:
+    configuration = replace(
+        runtime_configuration(tmp_path),
+        adaptive_quality_enabled=True,
+    )
+    metrics = MetricsLogger(tmp_path / "metrics.jsonl")
+    speech = ScriptedSpeech()
+    realtime_provider = TrackingQueriesEmbedding()
+    realtime_queue = PrioritizedEmbeddingQueue(realtime_provider)
+    quality_provider = BlockingDocumentsEmbedding()
+    indexer = FakeIndexer()
+    manager = RuntimeManager(
+        configuration.profile,
+        CredentialVault(),
+        metrics,
+        component_factory=AdaptiveComponentFactory(
+            speech,
+            realtime_queue,
+            quality_provider,
+            indexer,
+        ),
+        quality_calibration=QualityCalibration(
+            schema_version=1,
+            validation_status="provisional_unvalidated",
+            comparator_version=(
+                f"normalized_answer_cosine_v1:{quality_provider.provider_id}"
+            ),
+            material_change_threshold=0.92,
+        ),
+        require_final_quality_calibration=False,
+    )
+    manager.attach_audio_ingress_probe(lambda: 0)
+
+    async def publish(_event: object) -> bool:
+        return True
+
+    manager.attach_publisher(publish)  # type: ignore[arg-type]
+
+    try:
+        await manager.on_configuration(configuration)
+        session_id = uuid4()
+        await manager.on_command(start_command(session_id))
+        await manager.on_audio(audio_frame(session_id, AudioChannel.REMOTE, 0))
+        await asyncio.sleep(0.06)
+        await wait_until(quality_provider.documents_started.is_set)
+
+        assert not quality_provider.release_documents.is_set()
+        assert realtime_provider.queries
+        await manager.on_audio(audio_frame(session_id, AudioChannel.REMOTE, 1))
+        await asyncio.wait_for(realtime_provider.second_query_started.wait(), timeout=1.0)
+
+        assert realtime_provider.second_query_started.is_set()
+        assert not quality_provider.release_documents.is_set()
+    finally:
+        quality_provider.release_documents.set()
+        await manager.aclose()
+        metrics.close()
 
 
 @pytest.mark.asyncio
@@ -140,6 +288,207 @@ async def test_runtime_wires_audio_suggestion_checkpoint_pause_resume_and_finali
 
 
 @pytest.mark.asyncio
+async def test_runtime_attaches_latest_content_free_retrieval_diagnostic_to_completion(
+    tmp_path: Path,
+) -> None:
+    configuration = runtime_configuration(tmp_path)
+    metrics = MetricsLogger(tmp_path / "metrics.jsonl")
+    manager = RuntimeManager(
+        configuration.profile,
+        CredentialVault(),
+        metrics,
+        component_factory=FakeComponentFactory(
+            ScriptedSpeech(),
+            FakeEmbedding(),
+            FakeIndexer(),
+        ),
+    )
+    published: list[object] = []
+
+    async def publish(event: object) -> bool:
+        published.append(event)
+        return True
+
+    manager.attach_publisher(publish)  # type: ignore[arg-type]
+    await manager.on_configuration(configuration)
+    components = manager._require_components()
+    diagnostic = RetrievalDiagnostic(
+        sequence=1,
+        query_sha256="a" * 64,
+        snapshot_sha256="b" * 64,
+        dense_top_score=0.81,
+        sparse_top_score=1.2,
+        gate_passed=True,
+    )
+    manager._components = replace(
+        components,
+        retriever=DiagnosticRetriever(diagnostic),
+    )
+
+    try:
+        await manager._publish_coordinator(CoordinatorStatus("started", "request-1"))
+        await manager._publish_coordinator(
+            CoordinatorStatus(
+                "complete",
+                "request-1",
+                retrieval_diagnostic=diagnostic,
+            )
+        )
+    finally:
+        await manager.aclose()
+        metrics.close()
+
+    events = [event for event in published if isinstance(event, RetrievalStatusEvent)]
+    assert len(events) == 2
+    assert events[0].query_sha256 is None
+    assert events[1].query_sha256 == "a" * 64
+    assert events[1].snapshot_sha256 == "b" * 64
+    assert events[1].dense_top_score == pytest.approx(0.81)
+    assert events[1].sparse_top_score == pytest.approx(1.2)
+    assert events[1].gate_passed is True
+
+
+@pytest.mark.asyncio
+async def test_manual_force_reuses_auto_context_retrieval_diagnostic(
+    tmp_path: Path,
+) -> None:
+    configuration = runtime_configuration(tmp_path)
+    metrics = MetricsLogger(tmp_path / "metrics.jsonl")
+    manager = RuntimeManager(
+        configuration.profile,
+        CredentialVault(),
+        metrics,
+        component_factory=FakeComponentFactory(
+            ScriptedSpeech(),
+            FakeEmbedding(),
+            FakeIndexer(),
+        ),
+    )
+    published: list[object] = []
+
+    async def publish(event: object) -> bool:
+        published.append(event)
+        return True
+
+    manager.attach_publisher(publish)  # type: ignore[arg-type]
+    await manager.on_configuration(configuration)
+    components = manager._require_components()
+    manager._components = replace(
+        components,
+        retriever=DiagnosticRetriever(
+            RetrievalDiagnostic(
+                sequence=1,
+                query_sha256="a" * 64,
+                snapshot_sha256="b" * 64,
+                dense_top_score=0.81,
+                sparse_top_score=1.2,
+                gate_passed=True,
+            )
+        ),
+    )
+
+    try:
+        diagnostic = manager._require_components().retriever.latest_diagnostic
+        await manager._publish_coordinator(CoordinatorStatus("started", "request-auto"))
+        await manager._publish_coordinator(
+            CoordinatorStatus(
+                "complete",
+                "request-auto",
+                retrieval_diagnostic=diagnostic,
+            )
+        )
+        await manager._publish_coordinator(CoordinatorStatus("started", "request-manual"))
+        await manager._publish_coordinator(
+            CoordinatorStatus(
+                "complete",
+                "request-manual",
+                retrieval_diagnostic=diagnostic,
+            )
+        )
+    finally:
+        await manager.aclose()
+        metrics.close()
+
+    completed = [
+        event
+        for event in published
+        if isinstance(event, RetrievalStatusEvent) and event.status == "complete"
+    ]
+    assert [event.request_id for event in completed] == ["request-auto", "request-manual"]
+    assert [event.query_sha256 for event in completed] == ["a" * 64, "a" * 64]
+    assert [event.snapshot_sha256 for event in completed] == ["b" * 64, "b" * 64]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_retrieval_does_not_reuse_previous_request_diagnostic(
+    tmp_path: Path,
+) -> None:
+    configuration = runtime_configuration(tmp_path)
+    metrics = MetricsLogger(tmp_path / "metrics.jsonl")
+    manager = RuntimeManager(
+        configuration.profile,
+        CredentialVault(),
+        metrics,
+        component_factory=FakeComponentFactory(
+            ScriptedSpeech(),
+            FakeEmbedding(),
+            FakeIndexer(),
+        ),
+    )
+    published: list[object] = []
+
+    async def publish(event: object) -> bool:
+        published.append(event)
+        return True
+
+    manager.attach_publisher(publish)  # type: ignore[arg-type]
+    await manager.on_configuration(configuration)
+    components = manager._require_components()
+    manager._components = replace(
+        components,
+        retriever=DiagnosticRetriever(
+            RetrievalDiagnostic(
+                sequence=1,
+                query_sha256="a" * 64,
+                snapshot_sha256="b" * 64,
+                dense_top_score=0.81,
+                sparse_top_score=1.2,
+                gate_passed=True,
+            )
+        ),
+    )
+
+    try:
+        diagnostic = manager._require_components().retriever.latest_diagnostic
+        await manager._publish_coordinator(CoordinatorStatus("started", "request-old"))
+        await manager._publish_coordinator(
+            CoordinatorStatus(
+                "complete",
+                "request-old",
+                retrieval_diagnostic=diagnostic,
+            )
+        )
+        await manager._publish_coordinator(CoordinatorStatus("started", "request-new"))
+        await manager._publish_coordinator(CoordinatorStatus("unavailable", "request-new"))
+    finally:
+        await manager.aclose()
+        metrics.close()
+
+    unavailable = next(
+        event
+        for event in published
+        if isinstance(event, RetrievalStatusEvent)
+        and event.request_id == "request-new"
+        and event.status == "unavailable"
+    )
+    assert unavailable.query_sha256 is None
+    assert unavailable.snapshot_sha256 is None
+    assert unavailable.dense_top_score is None
+    assert unavailable.sparse_top_score is None
+    assert unavailable.gate_passed is None
+
+
+@pytest.mark.asyncio
 async def test_start_session_is_rejected_until_knowledge_index_is_ready(
     tmp_path: Path,
 ) -> None:
@@ -204,6 +553,7 @@ class ScriptedSpeech:
     def __init__(self) -> None:
         self.session_id = UUID(int=0)
         self.closed = False
+        self.current_queue_depth = 0
 
     async def warmup(self) -> None:
         return None
@@ -280,6 +630,29 @@ class FakeEmbedding:
         self.closed = True
 
 
+class TrackingQueriesEmbedding(FakeEmbedding):
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+        self.second_query_started = asyncio.Event()
+
+    async def embed_query(self, text: str) -> EmbeddedQuery:
+        self.queries.append(text)
+        if len(self.queries) >= 2:
+            self.second_query_started.set()
+        return await super().embed_query(text)
+
+
+class BlockingDocumentsEmbedding(TrackingQueriesEmbedding):
+    def __init__(self) -> None:
+        super().__init__()
+        self.documents_started = asyncio.Event()
+        self.release_documents = asyncio.Event()
+
+    async def embed_documents(self, texts: Sequence[str]) -> Sequence[tuple[float, ...]]:
+        self.documents_started.set()
+        await asyncio.shield(self.release_documents.wait())
+        return tuple((1.0, 0.0) for _ in texts)
+
 class FakeRetriever:
     async def query(self, prepared: EmbeddedQuery) -> Sequence[SourceRef]:
         return (
@@ -301,6 +674,11 @@ class FakeRetriever:
         )
 
 
+class DiagnosticRetriever(FakeRetriever):
+    def __init__(self, diagnostic: RetrievalDiagnostic) -> None:
+        self.latest_diagnostic = diagnostic
+
+
 class FakeGenerator:
     async def stream(
         self, request: GenerationRequest, cancellation: CancellationToken
@@ -316,6 +694,9 @@ class FakeGenerator:
             meeting_ref_ids=(),
             degraded=False,
             status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
         )
 
 
@@ -338,6 +719,44 @@ class FakeIndexer:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class AdaptiveComponentFactory:
+    def __init__(
+        self,
+        speech: ScriptedSpeech,
+        realtime_embedding: PrioritizedEmbeddingQueue,
+        quality_embedding: BlockingDocumentsEmbedding,
+        indexer: FakeIndexer,
+    ) -> None:
+        self.speech = speech
+        self.realtime_embedding = realtime_embedding
+        self.quality_embedding = quality_embedding
+        self.indexer = indexer
+
+    async def create(
+        self,
+        configuration: RuntimeConfiguration,
+        credentials: CredentialVault,
+        metrics: MetricsLogger,
+    ) -> RuntimeComponents:
+        del configuration, credentials, metrics
+        return RuntimeComponents(
+            speech=self.speech,
+            embedding_provider=self.realtime_embedding,
+            quality_embedding_provider=self.quality_embedding,
+            retriever=FakeRetriever(),
+            generator=FakeGenerator(),
+            quality_generator=FakeGenerator(),
+            indexer=self.indexer,
+            clock=FakeClock(start_monotonic_ns=1_100_000_000),
+            closeables=(
+                self.speech,
+                self.realtime_embedding,
+                self.quality_embedding,
+                self.indexer,
+            ),
+        )
 
 
 def runtime_configuration(tmp_path: Path) -> RuntimeConfiguration:

@@ -7,7 +7,7 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Never, cast
 
-from copilot_service.bench.json_safety import strict_json_loads
+from copilot_service.bench.json_safety import strict_json_dumps, strict_json_loads
 from copilot_service.config import DebugRuntimeProfileSelection
 from copilot_service.models.manifest import (
     ManifestError,
@@ -19,6 +19,12 @@ from copilot_service.models.manifest import (
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_WHISPER_MODEL_ID = "whisper-large-v3-turbo-q5_0"
+_WHISPER_MODEL_ARTIFACT_ID = "whisper-large-v3-turbo-q5-0"
+_WHISPER_MODEL_PATH = "whisper-model/ggml-large-v3-turbo-q5_0.bin"
+_WHISPER_RUNTIME_ARTIFACT_ID = "whisper-cpp-runtime"
+_WHISPER_RUNTIME_DIRECTORY = "whisper-runtime"
+_WHISPER_BRIDGE_NAME = "libamc_whisper_bridge.dylib"
 
 
 def _fail() -> Never:
@@ -141,11 +147,20 @@ def _regular_file_inventory(root: Path) -> set[str]:
     return inventory
 
 
-def _asr_roles(_: str) -> tuple[str, ...]:
+def _whisper_model_roles(relative: str) -> tuple[str, ...]:
+    if relative != _WHISPER_MODEL_PATH:
+        _fail()
     return ("asr_weights",)
 
 
-def _runtime_roles(_: str) -> tuple[str, ...]:
+def _whisper_runtime_roles(relative: str) -> tuple[str, ...]:
+    path = PurePosixPath(relative)
+    if (
+        len(path.parts) != 2
+        or path.parts[0] != _WHISPER_RUNTIME_DIRECTORY
+        or path.suffix != ".dylib"
+    ):
+        _fail()
     return ("asr_runtime_file",)
 
 
@@ -163,10 +178,44 @@ def _require_asr_identity(
 ) -> None:
     profile = selection.profile.asr
     if (
-        profile.provider != "sherpa-onnx"
-        or profile.runtime_variant != "int8"
+        profile.provider != "whisper-cpp"
+        or profile.model_id != _WHISPER_MODEL_ID
+        or profile.runtime_variant != "metal"
+        or artifact.get("logical_artifact_id") != _WHISPER_MODEL_ARTIFACT_ID
         or artifact.get("provenance_type") != "model_data"
         or artifact.get("source_revision") != profile.revision
+    ):
+        _fail()
+
+
+def _whisper_runtime_recipe_sha256(source_revision: str) -> str:
+    recipe = {
+        "cmake_generator": "Ninja",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.2",
+        "BUILD_SHARED_LIBS": True,
+        "GGML_METAL": True,
+        "WHISPER_COREML": False,
+        "WHISPER_COREML_ALLOW_FALLBACK": False,
+        "WHISPER_BUILD_EXAMPLES": False,
+        "WHISPER_BUILD_TESTS": False,
+        "source_revision": source_revision,
+    }
+    return hashlib.sha256(strict_json_dumps(recipe).encode()).hexdigest()
+
+
+def _require_runtime_identity(
+    artifact: dict[str, Any],
+    selection: DebugRuntimeProfileSelection,
+) -> None:
+    source_revision = selection.artifacts.asr_runtime_manifest.source_revision
+    if (
+        artifact.get("provenance_type") != "runtime_code"
+        or artifact.get("logical_artifact_id") != _WHISPER_RUNTIME_ARTIFACT_ID
+        or artifact.get("source_revision") != source_revision
+        or artifact.get("export_recipe_sha256")
+        != _whisper_runtime_recipe_sha256(source_revision)
     ):
         _fail()
 
@@ -212,14 +261,8 @@ def verify_debug_source_artifacts(
     )
     _require_asr_identity(asr_model, selection)
     asr_root = asr_model_manifest.parent / "extracted"
-    asr_files = _verified_files(asr_model, asr_root, _asr_roles)
-    names = {file.path.name for file in asr_files}
-    if not {
-        "encoder.onnx",
-        "decoder.onnx",
-        "joiner.onnx",
-        "tokens.txt",
-    } <= names:
+    asr_files = _verified_files(asr_model, asr_root, _whisper_model_roles)
+    if len(asr_files) != 1:
         _fail()
 
     embedding_manifest = _manifest_path(
@@ -255,17 +298,11 @@ def verify_debug_source_artifacts(
         ),
         nested=True,
     )
-    if (
-        runtime.get("provenance_type") != "runtime_code"
-        or runtime.get("logical_artifact_id") != "sherpa-onnx-runtime"
-        or runtime.get("source_revision")
-        != selection.artifacts.asr_runtime_manifest.source_revision
-        or runtime.get("wheel_sha256")
-        != list(selection.artifacts.asr_runtime_manifest.wheel_sha256)
-    ):
-        _fail()
+    _require_runtime_identity(runtime, selection)
     runtime_root = runtime_manifest.parent / "extracted"
-    runtime_files = _verified_files(runtime, runtime_root, _runtime_roles)
+    runtime_files = _verified_files(runtime, runtime_root, _whisper_runtime_roles)
+    if sum(file.path.name == _WHISPER_BRIDGE_NAME for file in runtime_files) != 1:
+        _fail()
 
     profile_hash = selection.profile.identity_sha256
     model_set = VerifiedArtifactSet(
@@ -273,7 +310,7 @@ def verify_debug_source_artifacts(
         root=selection.repository_root,
         artifacts=(
             VerifiedArtifact(
-                logical_id=str(asr_model.get("logical_artifact_id", "sherpa-int8")),
+                logical_id=_WHISPER_MODEL_ARTIFACT_ID,
                 provider_roles=("asr_model",),
                 root=asr_root,
                 files=asr_files,
@@ -291,7 +328,7 @@ def verify_debug_source_artifacts(
         root=runtime_root,
         artifacts=(
             VerifiedArtifact(
-                logical_id="sherpa-onnx-runtime",
+                logical_id=_WHISPER_RUNTIME_ARTIFACT_ID,
                 provider_roles=("asr_runtime",),
                 root=runtime_root,
                 files=runtime_files,

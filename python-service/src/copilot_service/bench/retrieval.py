@@ -46,7 +46,7 @@ from copilot_service.knowledge.sparse import SPARSE_MODEL_ID, SPARSE_SCHEMA_VERS
 from copilot_service.providers.bge_m3_onnx import BgeM3OnnxProvider
 from copilot_service.providers.e5_onnx import E5OnnxProvider
 from copilot_service.providers.protocols import EmbeddingProvider
-from copilot_service.retrieval.rrf import reciprocal_rank_fusion
+from copilot_service.retrieval.hybrid import score_aware_hybrid_fusion
 from copilot_service.vector.models import SparseVector
 
 
@@ -569,10 +569,11 @@ def _sparse_rank(
 def _hybrid_rank(
     dense: Sequence[tuple[str, float]], sparse: Sequence[tuple[str, float]]
 ) -> tuple[tuple[str, float], ...]:
-    fused = reciprocal_rank_fusion(
-        [[item[0] for item in dense], [item[0] for item in sparse]], k=60
+    fused = score_aware_hybrid_fusion(dense, sparse, k=60)
+    return tuple(
+        (ranked.item, ranked.dense_score if ranked.dense_score is not None else -1.0)
+        for ranked in fused[:20]
     )
-    return tuple(fused[:20])
 
 
 def _map_gold(
@@ -690,14 +691,21 @@ def _score(run: _CandidateRun, questions: Sequence[_Question]) -> _ScoredCandida
         for question in questions
         if question.no_evidence and run.rankings[question.question_id]
     ]
-    threshold = math.nextafter(max(no_evidence_scores, default=0.0), math.inf)
+    maximum_no_evidence = math.nextafter(
+        max(no_evidence_scores, default=0.0), math.inf
+    )
+    threshold = math.ceil(maximum_no_evidence * 100.0) / 100.0
     threshold = max(0.0, min(1.0, threshold))
     recalls: dict[str, list[bool]] = {"chinese": [], "english": [], "mixed": []}
     citations: list[bool] = []
     warnings: list[bool] = []
     failing: set[str] = set()
     for question in questions:
-        ranking = run.rankings[question.question_id]
+        ranking = tuple(
+            item
+            for item in run.rankings[question.question_id]
+            if item[1] >= threshold
+        )
         ids = [chunk_id for chunk_id, _score_value in ranking[:5]]
         top_score = ranking[0][1] if ranking else 0.0
         if question.no_evidence:

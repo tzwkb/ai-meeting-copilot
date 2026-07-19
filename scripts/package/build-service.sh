@@ -7,6 +7,7 @@ runtime_manifest=""
 source_manifest=""
 model_manifest="$repository_root/packaging/model-assets.lock.json"
 runtime_profile="$repository_root/config/runtime-profile.json"
+quality_calibration="$repository_root/packaging/adaptive-quality-calibration.json"
 dist_root="$repository_root/dist"
 
 fail() {
@@ -15,7 +16,7 @@ fail() {
 }
 
 usage() {
-    printf 'usage: %s --runtime-manifest PATH --source-manifest PATH [--model-manifest PATH] [--runtime-profile PATH] [--dist PATH]\n' "$0" >&2
+    printf 'usage: %s --runtime-manifest PATH --source-manifest PATH [--model-manifest PATH] [--runtime-profile PATH] [--quality-calibration PATH] [--dist PATH]\n' "$0" >&2
 }
 
 while [ "$#" -gt 0 ]; do
@@ -24,6 +25,7 @@ while [ "$#" -gt 0 ]; do
         --source-manifest) [ "$#" -ge 2 ] || { usage; exit 2; }; source_manifest="$2"; shift 2 ;;
         --model-manifest) [ "$#" -ge 2 ] || { usage; exit 2; }; model_manifest="$2"; shift 2 ;;
         --runtime-profile) [ "$#" -ge 2 ] || { usage; exit 2; }; runtime_profile="$2"; shift 2 ;;
+        --quality-calibration) [ "$#" -ge 2 ] || { usage; exit 2; }; quality_calibration="$2"; shift 2 ;;
         --dist) [ "$#" -ge 2 ] || { usage; exit 2; }; dist_root="$2"; shift 2 ;;
         *) usage; exit 2 ;;
     esac
@@ -32,12 +34,14 @@ done
 [ -n "$runtime_manifest" ] || { usage; exit 2; }
 [ -n "$source_manifest" ] || { usage; exit 2; }
 for path in "$runtime_manifest" "$source_manifest" "$model_manifest" "$runtime_profile" \
+    "$quality_calibration" \
     "$repository_root/python-service/uv.lock"; do
     [ -f "$path" ] && [ ! -L "$path" ] || fail "release input unavailable"
 done
 
 cd "$repository_root"
 for path in "$runtime_profile" "$runtime_manifest" "$source_manifest" "$model_manifest" \
+    "$quality_calibration" \
     "$repository_root/python-service/uv.lock"; do
     relative="${path#"$repository_root/"}"
     git ls-files --error-unmatch "$relative" >/dev/null 2>&1 || fail "release input is untracked"
@@ -45,9 +49,73 @@ for path in "$runtime_profile" "$runtime_manifest" "$source_manifest" "$model_ma
     git diff --cached --quiet HEAD -- "$relative" || fail "release input is dirty"
 done
 
+if quality_calibration_status="$(python3 - "$quality_calibration" "$runtime_profile" <<'PY'
+import json
+import math
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as source:
+        value = json.load(source)
+    with open(sys.argv[2], encoding="utf-8") as source:
+        runtime_profile = json.load(source)
+    if set(value) != {
+        "schema_version",
+        "validation_status",
+        "comparator_version",
+        "material_change_threshold",
+    }:
+        raise ValueError
+    threshold = value["material_change_threshold"]
+    if (
+        value["schema_version"] != 1
+        or value["validation_status"] not in {
+            "final_validated",
+            "provisional_unvalidated",
+        }
+        or not isinstance(value["comparator_version"], str)
+        or not value["comparator_version"]
+        or len(value["comparator_version"]) > 512
+        or ":" not in value["comparator_version"]
+        or "@" not in value["comparator_version"]
+        or isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(threshold)
+        or not 0 <= threshold <= 1
+    ):
+        raise ValueError
+    embedding = runtime_profile["embedding"]
+    model_id = embedding["model_id"]
+    revision = embedding["revision"]
+    if (
+        not isinstance(model_id, str)
+        or not model_id
+        or not isinstance(revision, str)
+        or not revision
+    ):
+        raise ValueError
+except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+    raise SystemExit(2)
+expected_comparator = f"normalized_answer_cosine_v1:{model_id}@{revision}"
+if value["comparator_version"] != expected_comparator:
+    raise SystemExit(3)
+print(value["validation_status"])
+PY
+)"; then
+    :
+else
+    validation_status="$?"
+    [ "$validation_status" -ne 3 ] || \
+        fail "quality calibration does not match runtime profile"
+    fail "quality calibration is invalid"
+fi
+[ "$quality_calibration_status" = "final_validated" ] || \
+    fail "quality calibration is not final"
+
 export MACOSX_DEPLOYMENT_TARGET=14.2
 export AMC_REPOSITORY_ROOT="$repository_root"
 export AMC_RUNTIME_PROFILE="$runtime_profile"
+export AMC_QUALITY_CALIBRATION="$quality_calibration"
 export AMC_RUNTIME_MANIFEST="$runtime_manifest"
 export AMC_MODEL_MANIFEST="$model_manifest"
 export AMC_SOURCE_MANIFEST="$source_manifest"

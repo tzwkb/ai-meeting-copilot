@@ -8,13 +8,14 @@ final class ControlMessageContractTests: XCTestCase {
         "list-recoverable-meetings", "resume-recovered-meeting",
         "archive-recovered-meeting", "pause-session", "end-session",
         "set-language", "force-generate", "reset-audio-stream", "heartbeat",
+        "resource-snapshot",
     ]
 
     func testAllGoldenFixturesRoundTrip() throws {
         let urls = try XCTUnwrap(
             Bundle.module.urls(forResourcesWithExtension: "json", subdirectory: nil)
         ).sorted { $0.lastPathComponent < $1.lastPathComponent }
-        XCTAssertEqual(urls.count, 30)
+        XCTAssertEqual(urls.count, 32)
 
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()
@@ -34,6 +35,68 @@ final class ControlMessageContractTests: XCTestCase {
     func testUnknownCommandTypeIsRejected() {
         let data = Data(#"{"protocol_version":1,"type":"future_type"}"#.utf8)
         XCTAssertThrowsError(try JSONDecoder().decode(ClientCommand.self, from: data))
+    }
+
+    func testSuggestionRequiresStrictGenerationAttestation() throws {
+        let data = try fixture(named: "suggestion-final")
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        object["generation_pass"] = "initial"
+        object["generation_origin"] = "cloud_grounded"
+        object["llm_attempted"] = true
+        object["llm_succeeded"] = true
+        let validData = try JSONSerialization.data(withJSONObject: object)
+        guard case let .suggestionFinal(event) = try JSONDecoder().decode(
+            ServerEvent.self,
+            from: validData
+        ) else {
+            return XCTFail("expected suggestion final")
+        }
+        XCTAssertEqual(event.generationPass, .initial)
+        XCTAssertEqual(event.generationOrigin, .cloudGrounded)
+        XCTAssertTrue(event.llmAttempted)
+        XCTAssertTrue(event.llmSucceeded)
+
+        for field in [
+            "generation_pass", "generation_origin", "llm_attempted", "llm_succeeded",
+        ] {
+            var missing = object
+            missing.removeValue(forKey: field)
+            XCTAssertThrowsError(try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: missing)
+            ))
+        }
+        for (field, value) in [
+            ("generation_pass", "retry"),
+            ("generation_origin", "remote_unknown"),
+        ] {
+            var invalid = object
+            invalid[field] = value
+            XCTAssertThrowsError(try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: invalid)
+            ))
+        }
+        var integerBoolean = object
+        integerBoolean["llm_attempted"] = 1
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            ServerEvent.self,
+            from: JSONSerialization.data(withJSONObject: integerBoolean)
+        ))
+        for invalid in [
+            ["llm_attempted": false, "llm_succeeded": true],
+            ["generation_origin": "local_provisional", "llm_attempted": true],
+            ["generation_origin": "cloud_grounded", "llm_succeeded": false],
+        ] as [[String: Any]] {
+            var invalidObject = object
+            invalid.forEach { invalidObject[$0.key] = $0.value }
+            XCTAssertThrowsError(try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: invalidObject)
+            ))
+        }
     }
 
     func testNestedCursorExtraKeyIsRejected() throws {
@@ -269,6 +332,45 @@ final class ControlMessageContractTests: XCTestCase {
         XCTAssertThrowsError(
             try JSONDecoder().decode(ServerEvent.self, from: JSONSerialization.data(withJSONObject: object))
         )
+    }
+
+    func testRetrievalStatusDecodesOnlyCompleteContentFreeDiagnosticTuple() throws {
+        let data = try fixture(named: "retrieval-status")
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        object["query_sha256"] = String(repeating: "a", count: 64)
+        object["snapshot_sha256"] = String(repeating: "b", count: 64)
+        object["dense_top_score"] = 0.81
+        object["sparse_top_score"] = 1.2
+        object["gate_passed"] = true
+
+        guard case let .retrievalStatus(event) = try JSONDecoder().decode(
+            ServerEvent.self,
+            from: JSONSerialization.data(withJSONObject: object)
+        ) else {
+            return XCTFail("expected retrieval status")
+        }
+        XCTAssertEqual(event.querySHA256, String(repeating: "a", count: 64))
+        XCTAssertEqual(event.snapshotSHA256, String(repeating: "b", count: 64))
+        XCTAssertEqual(event.denseTopScore, 0.81)
+        XCTAssertEqual(event.sparseTopScore, 1.2)
+        XCTAssertEqual(event.gatePassed, true)
+
+        for field in ["query_sha256", "snapshot_sha256", "gate_passed"] {
+            var incomplete = object
+            incomplete.removeValue(forKey: field)
+            XCTAssertThrowsError(try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: incomplete)
+            ))
+        }
+        var started = object
+        started["status"] = "started"
+        XCTAssertThrowsError(try JSONDecoder().decode(
+            ServerEvent.self,
+            from: JSONSerialization.data(withJSONObject: started)
+        ))
     }
 
     private func fixture(named name: String) throws -> Data {

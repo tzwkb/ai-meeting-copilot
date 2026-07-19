@@ -114,6 +114,10 @@ def suggestion_final(
             )
         ],
         "degraded": False,
+        "generation_pass": "initial",
+        "generation_origin": "cloud_grounded",
+        "llm_attempted": True,
+        "llm_succeeded": True,
         "end_sequence": end_sequence,
     }
     payload.update(overrides)

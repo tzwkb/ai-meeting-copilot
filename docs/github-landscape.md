@@ -25,7 +25,7 @@
 1. 音频层优先参考 MIT 项目 OpenWhispr/Meetily，不基于无许可证的 meeting-copilot 复制代码。
 2. 知识库可参考 ObsidianRAG 的增量索引与来源引用，但快路径关闭 CrossEncoder 和 GraphRAG。
 3. 普通 Markdown 文件夹是事实源；会议时查询预构建的本地索引，不直接扫描 Knowledge Root。
-4. 对方讲话期间使用 partial transcript 提前检索，终句确定后只更新查询并启动 LLM 流式生成。
+4. 当前 Whisper.cpp profile 在 endpoint/flush 时产出 final；final 到达后执行 E5/Qdrant 检索并先显示本地完整 grounded/no-evidence 草稿。partial 预检索只保留为未来支持 streaming partial 的 ASR adapter 优化，不是当前链路。
 5. Natively 仅作为市场与功能参考，不读取或复用其实现。
 
 ## 推荐基线

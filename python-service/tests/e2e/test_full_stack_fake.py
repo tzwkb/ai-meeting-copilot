@@ -11,7 +11,11 @@ import pytest
 import yaml
 
 from copilot_service.clock import SystemClock
-from copilot_service.config import RuntimeConfiguration, RuntimeConfigurator
+from copilot_service.config import (
+    QualityCalibration,
+    RuntimeConfiguration,
+    RuntimeConfigurator,
+)
 from copilot_service.domain.cancellation import CancellationToken
 from copilot_service.domain.models import AudioChannel, EvidenceStatus, SuggestionEvent
 from copilot_service.generation.models import GenerationDelta, GenerationRequest
@@ -31,6 +35,7 @@ from tests.integration.ipc.test_gateway import (
     _receive,
 )
 from tests.integration.knowledge.test_indexer import IndexerStack, build_stack
+from tests.integration.knowledge.test_indexer import FakeEmbedding
 from tests.unit.test_config import _runtime_profile
 
 
@@ -152,9 +157,10 @@ async def test_real_loopback_gateway_composes_fake_selected_runtime_and_restores
             assert isinstance(memory_only, SuggestionEvent)
             assert memory_only.knowledge_source_ids == ()
             assert memory_only.evidence_status is EvidenceStatus.NO_KNOWLEDGE_EVIDENCE
-            assert len(memory_only.meeting_refs) == 1
-            assert memory_only.meeting_refs[0].channel is AudioChannel.REMOTE
-            assert memory_only.meeting_refs[0].capture_end_monotonic_ns == 1_000_000_000
+            assert memory_only.text == "知识库暂未找到匹配证据；先核对问题范围。"
+            assert memory_only.meeting_refs == ()
+            assert memory_only.degraded is False
+            assert "Earlier context confirms the owner" not in memory_only.text
 
             await connection.send(
                 json.dumps({
@@ -246,7 +252,7 @@ async def test_real_loopback_gateway_composes_fake_selected_runtime_and_restores
     assert "## Transcript State" in markdown
     assert "## Suggestions State" in markdown
     assert "Orion" in markdown
-    assert "Ship Thursday" in markdown
+    assert first_source_refs[0].content in markdown
     assert "audio_path" not in markdown
     assert ".pcm" not in markdown
 
@@ -261,6 +267,7 @@ class SelectedComponentFactory:
         self.stack = stack
         self.speech = speech
         self.generator = generator
+        self.quality_embedding = FakeEmbedding()
 
     async def create(
         self,
@@ -276,7 +283,8 @@ class SelectedComponentFactory:
             generator=self.generator,
             indexer=self.stack.indexer,
             clock=SystemClock(),
-            closeables=(self.speech, self.stack.indexer),
+            closeables=(self.speech, self.quality_embedding, self.stack.indexer),
+            quality_embedding_provider=self.quality_embedding,
         )
 
 
@@ -366,7 +374,7 @@ class ScriptedStreamingGenerator:
             text = "Earlier context confirms the owner. [M1]"
         else:
             meeting_refs = ()
-            text = "Ship Thursday by region. [S1]"
+            text = f"{request.sources[0].content} [{request.sources[0].source_id}]"
         yield GenerationDelta(
             type="delta",
             request_id=request.request_id,
@@ -375,6 +383,9 @@ class ScriptedStreamingGenerator:
             meeting_ref_ids=meeting_refs,
             degraded=False,
             status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
         )
         await asyncio.sleep(0)
         if cancellation.cancelled:
@@ -387,6 +398,9 @@ class ScriptedStreamingGenerator:
             meeting_ref_ids=meeting_refs,
             degraded=False,
             status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
         )
 
 
@@ -405,6 +419,15 @@ async def start_runtime(
         component_factory=SelectedComponentFactory(stack, speech, generator),
         checkpoint_interval_seconds=3600.0,
         meeting_id_factory=lambda: "meeting-full-stack-fake",
+        quality_calibration=QualityCalibration(
+            schema_version=1,
+            validation_status="provisional_unvalidated",
+            comparator_version=(
+                "normalized_answer_cosine_v1:fake-model@" + "1" * 40
+            ),
+            material_change_threshold=0.92,
+        ),
+        require_final_quality_calibration=False,
     )
     gateway = IPCGateway(
         expected_token="test-session-token",

@@ -6,10 +6,10 @@
     "schema_version": 1,
     "protocol_version": 1,
     "asr": {
-      "provider": "sherpa-onnx",
-      "model_id": "zipformer-bilingual-zh-en-2023-02-20",
-      "revision": "98590b7ed6443e77b714204da2757d75e1a642f4",
-      "runtime_variant": "int8",
+      "provider": "whisper-cpp",
+      "model_id": "whisper-large-v3-turbo-q5_0",
+      "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "runtime_variant": "metal",
       "first_usable_partial_p95_ms": null,
       "endpoint_silence_ms": 275,
       "minimum_speech_ms": 200,
@@ -24,9 +24,9 @@
       "tokenizer_revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
       "document_normalization_schema_id": "normalized-document-v1",
       "chunk_schema_id": "eb8a5ac88400ae4b652193a3ce53065655079996e89c0a382e0ac3998c38bd7b",
-      "sparse_encoder": "bm25",
+      "sparse_encoder": "bilingual-lexical-v1",
       "sparse_schema_version": 1,
-      "evidence_threshold": 0.65
+      "evidence_threshold": 0.8
     },
     "vector_store": {
       "provider": "qdrant-client-local",
@@ -35,17 +35,13 @@
   },
   "artifacts": {
     "asr_model_manifest": {
-      "path": "artifacts/asr/sherpa-zipformer/models/int8/artifact-manifest.json",
-      "sha256": "34901c1d5357e1de2bad549a8d6a0b32ea67a501126a01595093046eddbdbd01"
+      "path": "artifacts/asr/whisper-cpp/models/q5_0/artifact-manifest.json",
+      "sha256": "1d6f255133f6c2c9ac01fc0e6f8f7f9fdb5ff7ce67f9fcebb9ac8194cdf823ff"
     },
     "asr_runtime_manifest": {
-      "path": "artifacts/asr/sherpa-zipformer/runtime/artifact-manifest.json",
-      "sha256": "09509a0b8581f30cfb55b76d521ee44c8ef3868f59d597bfdeac71e6d6c365df",
-      "source_revision": "13d0ae6c539d2809d32f5eaa3ef1db0c459d0b24",
-      "wheel_sha256": [
-        "a107153c933eaedf35cb0e6af9ffd9a2298133add4de192b8ca176c8d9d25181",
-        "c4a44bf1787fdde5166bb2bbf6064810be33e87b0cb61a7c4e83b81506287e9a"
-      ]
+      "path": "artifacts/asr/whisper-cpp/runtime/libwhisper/artifact-manifest.json",
+      "sha256": "e0d86faa09460e89edb2dc07dc1fd0d8c5283ecb46d6309b461bab21a9d1386f",
+      "source_revision": "a8d002cfd879315632a579e73f0148d06959de36"
     },
     "embedding_model_manifest": {
       "path": "artifacts/embedding/e5/artifact-manifest.json",

@@ -21,10 +21,10 @@
           "additionalProperties": false,
           "required": ["provider", "model_id", "revision", "runtime_variant", "first_usable_partial_p95_ms", "endpoint_silence_ms", "minimum_speech_ms", "confidence_threshold", "reset_policy"],
           "properties": {
-            "provider": {"const": "sherpa-onnx"},
-            "model_id": {"type": "string", "minLength": 1},
+            "provider": {"const": "whisper-cpp"},
+            "model_id": {"const": "whisper-large-v3-turbo-q5_0"},
             "revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
-            "runtime_variant": {"const": "int8"},
+            "runtime_variant": {"const": "metal"},
             "first_usable_partial_p95_ms": {"type": "null"},
             "endpoint_silence_ms": {"enum": [200, 275, 350]},
             "minimum_speech_ms": {"type": "integer", "minimum": 180, "maximum": 250},
@@ -44,9 +44,9 @@
             "tokenizer_revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
             "document_normalization_schema_id": {"const": "normalized-document-v1"},
             "chunk_schema_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "sparse_encoder": {"const": "bm25"},
+            "sparse_encoder": {"const": "bilingual-lexical-v1"},
             "sparse_schema_version": {"const": 1},
-            "evidence_threshold": {"type": "number", "minimum": 0, "maximum": 1}
+            "evidence_threshold": {"const": 0.8}
           }
         },
         "vector_store": {
@@ -69,18 +69,11 @@
         "asr_runtime_manifest": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["path", "sha256", "source_revision", "wheel_sha256"],
+          "required": ["path", "sha256", "source_revision"],
           "properties": {
             "path": {"type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\).+$"},
             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
-            "wheel_sha256": {
-              "type": "array",
-              "minItems": 2,
-              "maxItems": 2,
-              "uniqueItems": true,
-              "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-            }
+            "source_revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"}
           }
         },
         "embedding_model_manifest": {"$ref": "#/$defs/manifestReference"}

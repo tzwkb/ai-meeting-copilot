@@ -258,6 +258,14 @@ public actor WebSocketIPCClient {
         serverRejectionCode = nil
     }
 
+    public func currentResourceQueueDepth() async -> Int {
+        let audioDepth = await sendWindow?.currentDepth ?? 0
+        let resetDepth = pendingResetID == nil ? 0 : 1
+        let resumeDepth = pendingResume?.retainedFrames.count ?? 0
+        return audioDepth + coalescedEvents.count + outstandingHeartbeats.count
+            + resetDepth + resumeDepth
+    }
+
     private func receiveLoop() async {
         while !Task.isCancelled {
             do {

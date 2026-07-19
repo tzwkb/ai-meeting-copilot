@@ -27,6 +27,7 @@ CLIENT_FIXTURES = {
     "force-generate.json",
     "reset-audio-stream.json",
     "heartbeat.json",
+    "resource-snapshot.json",
 }
 
 
@@ -171,6 +172,58 @@ def test_grounded_suggestion_requires_knowledge_source() -> None:
         SuggestionEvent.model_validate(payload)
 
 
+def test_suggestion_requires_strict_content_free_generation_attestation() -> None:
+    payload = _fixture("suggestion-final.json")
+    payload.update({
+        "generation_pass": "initial",
+        "generation_origin": "cloud_grounded",
+        "llm_attempted": True,
+        "llm_succeeded": True,
+    })
+
+    event = SuggestionEvent.model_validate(payload)
+    assert event.generation_pass == "initial"
+    assert event.generation_origin == "cloud_grounded"
+    assert event.llm_attempted is True
+    assert event.llm_succeeded is True
+
+    for field in (
+        "generation_pass",
+        "generation_origin",
+        "llm_attempted",
+        "llm_succeeded",
+    ):
+        invalid = dict(payload)
+        invalid.pop(field)
+        with pytest.raises(ValidationError):
+            SuggestionEvent.model_validate(invalid)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("generation_pass", "retry"),
+        ("generation_origin", "remote_unknown"),
+        ("llm_attempted", 1),
+        ("llm_succeeded", 1),
+    ],
+)
+def test_suggestion_rejects_invalid_generation_attestation(
+    field: str, value: object
+) -> None:
+    payload = _fixture("suggestion-final.json")
+    payload.update({
+        "generation_pass": "initial",
+        "generation_origin": "cloud_grounded",
+        "llm_attempted": True,
+        "llm_succeeded": True,
+    })
+    payload[field] = value
+
+    with pytest.raises(ValidationError):
+        SuggestionEvent.model_validate(payload)
+
+
 @pytest.mark.parametrize(
     ("name", "status"),
     [("health.json", "future_health"), ("retrieval-status.json", "future_retrieval")],
@@ -195,6 +248,38 @@ def test_retrieval_status_rejects_missing_request_id() -> None:
     del payload["request_id"]
     with pytest.raises(ValidationError):
         SERVER_EVENT_ADAPTER.validate_python(payload)
+
+
+def test_retrieval_status_accepts_only_complete_content_free_diagnostic_tuple() -> None:
+    payload = _fixture("retrieval-status.json")
+    payload.update(
+        {
+            "query_sha256": "a" * 64,
+            "snapshot_sha256": "b" * 64,
+            "dense_top_score": 0.81,
+            "sparse_top_score": 1.2,
+            "gate_passed": True,
+        }
+    )
+
+    event = SERVER_EVENT_ADAPTER.validate_python(payload)
+
+    assert event.query_sha256 == "a" * 64
+    assert event.snapshot_sha256 == "b" * 64
+    assert event.dense_top_score == pytest.approx(0.81)
+    assert event.sparse_top_score == pytest.approx(1.2)
+    assert event.gate_passed is True
+
+    for field in ("query_sha256", "snapshot_sha256", "gate_passed"):
+        incomplete = dict(payload)
+        incomplete.pop(field)
+        with pytest.raises(ValidationError):
+            SERVER_EVENT_ADAPTER.validate_python(incomplete)
+
+    started = dict(payload)
+    started["status"] = "started"
+    with pytest.raises(ValidationError):
+        SERVER_EVENT_ADAPTER.validate_python(started)
 
 
 def test_capture_and_service_clocks_are_not_cross_compared() -> None:

@@ -178,6 +178,25 @@ class RuntimeProfile(RuntimeComponentProfile):
         return self
 
 
+class QualityCalibration(_FrozenModel):
+    schema_version: Literal[1]
+    validation_status: Literal["final_validated", "provisional_unvalidated"]
+    comparator_version: str
+    material_change_threshold: float = Field(
+        ge=0,
+        le=1,
+        allow_inf_nan=False,
+        strict=True,
+    )
+
+    @field_validator("comparator_version")
+    @classmethod
+    def validate_comparator_version(cls, value: str) -> str:
+        if not value or len(value) > 512 or ":" not in value or "@" not in value:
+            raise ValueError("quality comparator version must be immutable and provider-bound")
+        return value
+
+
 def _validate_repository_relative_path(value: str) -> str:
     if not value or value.startswith("/") or "\\" in value:
         raise ValueError("debug artifact path must be repository-relative")
@@ -204,9 +223,8 @@ class DebugSourceManifest(_FrozenModel):
         return value
 
 
-class DebugSherpaRuntimeManifest(DebugSourceManifest):
+class DebugRuntimeManifest(DebugSourceManifest):
     source_revision: str
-    wheel_sha256: tuple[str, str]
 
     @field_validator("source_revision")
     @classmethod
@@ -215,17 +233,10 @@ class DebugSherpaRuntimeManifest(DebugSourceManifest):
             raise ValueError("debug runtime revision must be immutable")
         return value
 
-    @field_validator("wheel_sha256")
-    @classmethod
-    def validate_wheel_hashes(cls, value: tuple[str, str]) -> tuple[str, str]:
-        if any(_SHA256.fullmatch(item) is None for item in value) or len(set(value)) != 2:
-            raise ValueError("debug runtime wheel hashes must be distinct SHA-256 values")
-        return value
-
 
 class DebugSourceArtifacts(_FrozenModel):
     asr_model_manifest: DebugSourceManifest
-    asr_runtime_manifest: DebugSherpaRuntimeManifest
+    asr_runtime_manifest: DebugRuntimeManifest
     embedding_model_manifest: DebugSourceManifest
 
 
@@ -384,6 +395,24 @@ def load_runtime_profile(
         root = Path(project_root) if project_root is not None else Path(path).resolve().parents[1]
         _verify_profile_provenance(profile, root.resolve())
     return profile
+
+
+def load_quality_calibration(
+    path: Path,
+    *,
+    require_final: bool,
+) -> QualityCalibration:
+    try:
+        raw = _load_json_object(Path(path))
+    except RuntimeProfileError as error:
+        raise RuntimeProfileError("quality_calibration_unavailable") from error
+    try:
+        calibration = QualityCalibration.model_validate(raw)
+    except ValueError as error:
+        raise RuntimeProfileError("quality_calibration_invalid") from error
+    if require_final and calibration.validation_status != "final_validated":
+        raise RuntimeProfileError("quality_calibration_not_final")
+    return calibration
 
 
 def load_debug_runtime_profile(
@@ -733,11 +762,12 @@ __all__ = [
     "AsrRuntimeProfile",
     "DebugRuntimeProfileDocument",
     "DebugRuntimeProfileSelection",
-    "DebugSherpaRuntimeManifest",
+    "DebugRuntimeManifest",
     "DebugSourceArtifacts",
     "DebugSourceManifest",
     "EmbeddingRuntimeProfile",
     "LLMRuntimeSettings",
+    "QualityCalibration",
     "RecoveryCatalog",
     "RuntimeConfiguration",
     "RuntimeConfigurationError",
@@ -747,5 +777,6 @@ __all__ = [
     "RuntimeProfileError",
     "VectorStoreRuntimeProfile",
     "load_debug_runtime_profile",
+    "load_quality_calibration",
     "load_runtime_profile",
 ]

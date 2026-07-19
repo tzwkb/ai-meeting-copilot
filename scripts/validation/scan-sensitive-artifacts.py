@@ -37,7 +37,9 @@ _LEGACY_NAMES = {
     "report.md",
 }
 _APP_PROCESS = re.compile(
-    r"(?:MeetingCopilot|AI Meeting Copilot|copilot-service|NativeIntegrationDriver)",
+    r"(?:MeetingCopilot|AI[- _]Meeting[- _]Copilot|copilot[-_]service|"
+    r"NativeIntegrationDriver|(?:^|\s)\S*/python-service(?:/|\s)|"
+    r"(?:^|\s)\S*/native/(?:App|Packages)(?:/|\s))",
     re.IGNORECASE,
 )
 
@@ -142,15 +144,15 @@ def default_runtime_paths(root: Path) -> list[Path]:
 
 def current_app_process_arguments() -> list[str]:
     result = subprocess.run(
-        ["ps", "-axo", "command="],
+        ["/bin/ps", "-axo", "command="],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         check=False,
         text=True,
     )
-    if result.returncode != 0:
-        return []
+    if result.returncode != 0 or not result.stdout.strip():
+        raise SensitiveArtifactError("process_snapshot_unavailable")
     return result.stdout.splitlines()
 
 

@@ -1,3 +1,4 @@
+from array import array
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 import sys
@@ -172,6 +173,39 @@ async def test_whisper_adapter_ignores_silence_and_releases_shared_binding_once(
     await provider.aclose()
     await provider.aclose()
     assert binding.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_whisper_adapter_transcribes_once_at_endpoint() -> None:
+    binding = WhisperBindingFake()
+    provider = WhisperCppProvider(
+        library_path="unused",
+        model_path="unused",
+        revision="full-revision",
+        runtime_variant="metal",
+        endpoint_silence_ms=200,
+        binding=binding,
+        session_id=SESSION,
+    )
+    speech = array("h", [1_000] * 320).tobytes()
+
+    try:
+        for sequence in range(10):
+            assert await provider.push_audio(
+                frame(AudioChannel.REMOTE, sequence, sequence * 20_000_000), speech
+            ) == ()
+        assert binding.calls == 0
+
+        events = ()
+        for sequence in range(10, 20):
+            events = await provider.push_audio(
+                frame(AudioChannel.REMOTE, sequence, sequence * 20_000_000), PCM
+            )
+
+        assert binding.calls == 1
+        assert [event.type for event in events] == ["transcript_final"]
+    finally:
+        await provider.aclose()
 
 
 class SherpaBindingFake:

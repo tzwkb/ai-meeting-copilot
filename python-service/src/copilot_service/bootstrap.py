@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from copilot_service.config import (
     RuntimeComponentProfile,
     RuntimeConfigurator,
     RuntimeProfile,
+    load_quality_calibration,
     load_debug_runtime_profile,
     load_runtime_profile,
 )
@@ -38,6 +40,9 @@ from copilot_service.runtime_factory import (
 
 
 _DEFAULT_PROFILE = bundled_resource_path("runtime-profile.json")
+_DEFAULT_QUALITY_CALIBRATION = bundled_resource_path(
+    "adaptive-quality-calibration.json"
+)
 _DEFAULT_METRICS = (
     Path.home()
     / "Library"
@@ -78,6 +83,11 @@ def _default_application_factory(
     credentials: CredentialVault,
     metrics: MetricsLogger,
 ) -> GatewayApplication:
+    require_final_calibration = selection.debug_source is None
+    quality_calibration = load_quality_calibration(
+        _DEFAULT_QUALITY_CALIBRATION,
+        require_final=require_final_calibration,
+    )
     component_factory = (
         DebugSourceRuntimeComponentFactory(selection.debug_source)
         if selection.debug_source is not None
@@ -88,6 +98,8 @@ def _default_application_factory(
         credentials,
         metrics,
         component_factory=component_factory,
+        quality_calibration=quality_calibration,
+        require_final_quality_calibration=require_final_calibration,
     )
 
 
@@ -103,6 +115,7 @@ def _ready_line(
             "port": port,
             "protocol_version": 1,
             "runtime_validation_status": validation_status,
+            "service_process_id": os.getpid(),
         },
         ensure_ascii=True,
         sort_keys=True,

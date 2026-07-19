@@ -334,6 +334,7 @@ final class MeetingRuntimeController {
     private var outputURL: URL?
     private var securityScopedURLs: [URL] = []
     private var supervisor: CopilotServiceSupervisor?
+    private var quarantinedSupervisor: CopilotServiceSupervisor?
     private var bridge: MeetingServiceBridge?
     private var client: WebSocketIPCClient?
     private var replayBuffer: AudioReplayBuffer?
@@ -341,7 +342,7 @@ final class MeetingRuntimeController {
     private var heartbeatTask: Task<Void, Never>?
     private var supervisorStateTask: Task<Void, Never>?
     private var sessionActionTask: Task<Void, Never>?
-    private var runtimeTeardownTask: Task<Void, Never>?
+    private var runtimeTeardownTask: Task<Bool, Never>?
     private var serviceRecoveryInProgress = false
     private var recoveredMeetingAwaitingAttach = false
     private var captureEndBySequence: [UInt64: UInt64] = [:]
@@ -433,6 +434,7 @@ final class MeetingRuntimeController {
 
     var isConfigurationLocked: Bool {
         sessionActionTask != nil || serviceRecoveryInProgress
+            || runtimeTeardownTask != nil || quarantinedSupervisor != nil
             || hasUnfinishedMeeting || recoveredMeetingAwaitingAttach
     }
 
@@ -712,9 +714,13 @@ final class MeetingRuntimeController {
 
     func shutdown() async {
         if let activeAction = sessionActionTask {
-            activeAction.cancel()
-            scheduleRuntimeTeardown()
-            await activeAction.value
+            let sessionBeforeTeardown = sessionController
+            await Self.settleSessionActionForShutdown(
+                activeAction,
+                sessionBeforeTeardown: sessionBeforeTeardown,
+                beginRuntimeTeardown: { self.scheduleRuntimeTeardown() },
+                sessionAfterAction: { self.sessionController }
+            )
             sessionActionTask = nil
         } else if let sessionController,
                   canFinishForShutdown(sessionController.state) {
@@ -723,6 +729,30 @@ final class MeetingRuntimeController {
         await teardownRuntime()
         stopAccessing(knowledgeSelection?.canonicalURL)
         stopAccessing(outputURL)
+    }
+
+    static func settleSessionActionForShutdown(
+        _ activeAction: Task<Void, Never>,
+        sessionBeforeTeardown: MeetingSessionController?,
+        beginRuntimeTeardown: @MainActor () -> Void,
+        sessionAfterAction: @MainActor () -> MeetingSessionController?
+    ) async {
+        activeAction.cancel()
+        beginRuntimeTeardown()
+        await activeAction.value
+        var finished: Set<ObjectIdentifier> = []
+        for session in [sessionBeforeTeardown, sessionAfterAction()].compactMap({ $0 }) {
+            guard finished.insert(ObjectIdentifier(session)).inserted else { continue }
+            let canFinish: Bool
+            if case .storageError = session.state {
+                canFinish = true
+            } else {
+                canFinish = session.state == .active || session.state == .paused
+            }
+            if canFinish {
+                try? await session.end()
+            }
+        }
     }
 
     private func startMeetingNow() async {
@@ -769,17 +799,29 @@ final class MeetingRuntimeController {
                 ?? normalized(error, fallback: "meeting_start_failed")
             lastRuntimeErrorCode = nil
             await teardownRuntime()
+            let finalCode = statusCode == "service_cleanup_failed"
+                ? "service_cleanup_failed"
+                : code
             overlayModel.captureStatus = .idle
             overlayModel.controlStatus = .error
-            overlayModel.send(.failed(requestID: nil, code: code))
-            statusCode = code
+            overlayModel.send(.failed(requestID: nil, code: finalCode))
+            statusCode = finalCode
         }
     }
 
     private func prepareRuntimeIfNeeded() async throws {
         if let runtimeTeardownTask {
-            await runtimeTeardownTask.value
+            let cleanupAttested = await runtimeTeardownTask.value
             self.runtimeTeardownTask = nil
+            guard cleanupAttested else {
+                throw MeetingSessionError.service("service_cleanup_failed")
+            }
+        }
+        if let quarantinedSupervisor {
+            guard await quarantinedSupervisor.stopAndAttestExit() else {
+                throw MeetingSessionError.service("service_cleanup_failed")
+            }
+            self.quarantinedSupervisor = nil
         }
         if sessionController != nil { return }
         guard let knowledgeSelection, let outputURL else {
@@ -805,7 +847,7 @@ final class MeetingRuntimeController {
             modelID: modelID,
             contextWindowTokens: contextWindowTokens,
             connectTimeoutMilliseconds: 500,
-            totalTimeoutMilliseconds: 3_000,
+            totalTimeoutMilliseconds: 5_000,
             credentialReferenceID: providerID
         )
         let configuration = try ClientCommand.configureRuntime(
@@ -1140,8 +1182,11 @@ final class MeetingRuntimeController {
     private func teardownRuntime() async {
         scheduleRuntimeTeardown()
         if let runtimeTeardownTask {
-            await runtimeTeardownTask.value
+            let cleanupAttested = await runtimeTeardownTask.value
             self.runtimeTeardownTask = nil
+            if !cleanupAttested {
+                statusCode = "service_cleanup_failed"
+            }
         }
     }
 
@@ -1149,12 +1194,23 @@ final class MeetingRuntimeController {
         heartbeatTask?.cancel()
         supervisorStateTask?.cancel()
         let client = self.client
-        let supervisor = self.supervisor
+        let activeSupervisor = self.supervisor
         let previous = runtimeTeardownTask
         runtimeTeardownTask = Task { @MainActor in
-            await previous?.value
+            _ = await previous?.value
             await client?.close()
-            await supervisor?.stop()
+            let target = activeSupervisor ?? self.quarantinedSupervisor
+            self.quarantinedSupervisor = nil
+            let cleanupAttested = await target?.stopAndAttestExit() ?? true
+            if cleanupAttested {
+                if self.statusCode == "service_cleanup_failed" {
+                    self.statusCode = nil
+                }
+            } else {
+                self.quarantinedSupervisor = target
+                self.statusCode = "service_cleanup_failed"
+            }
+            return cleanupAttested
         }
         heartbeatTask = nil
         supervisorStateTask = nil

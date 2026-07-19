@@ -105,7 +105,7 @@ while [ "$attempt" -lt 50 ]; do
     sleep 0.1
 done
 printf '%s' "$ready_line" | grep -Eq \
-    '^\{"port":[0-9]+,"protocol_version":1,"runtime_validation_status":"final_validated","type":"ready"\}$' || \
+    '^\{"port":[0-9]+,"protocol_version":1,"runtime_validation_status":"final_validated","service_process_id":[1-9][0-9]*,"type":"ready"\}$' || \
     fail "packaged service ready contract invalid"
 port="$(printf '%s' "$ready_line" | sed -E 's/^\{"port":([0-9]+),.*$/\1/')"
 AI_MEETING_COPILOT_SESSION_TOKEN="$token" \

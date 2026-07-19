@@ -34,7 +34,12 @@ final class WebSocketIPCClientTests: XCTestCase {
         )
 
         let configure = Task { try await client.configure(command) }
-        await Task.yield()
+        for _ in 0..<1_000 {
+            if await !transport.sent.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let sentBeforeRejection = await transport.sent
+        XCTAssertEqual(sentBeforeRejection.count, 1)
         await client.handleIncoming(.text(
             #"{"protocol_version":1,"type":"error","code":"knowledge_root_identity_mismatch","message":"Command was rejected.","retryable":false}"#
         ))

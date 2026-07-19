@@ -60,20 +60,19 @@ public struct ServiceLaunchSpec: Sendable, Equatable {
         let root = repositoryRoot.standardizedFileURL
         guard root.path.hasPrefix("/") else { throw ServiceLaunchSpecError.nonAbsolutePath }
         let project = root.appendingPathComponent("python-service", isDirectory: true)
+        let executable = try sourcePythonExecutable(project: project)
         let debugProfile = root
             .appendingPathComponent("config", isDirectory: true)
             .appendingPathComponent("debug-runtime-profile.json", isDirectory: false)
         return ServiceLaunchSpec(
             mode: .source,
-            executable: URL(fileURLWithPath: "/usr/bin/env", isDirectory: false),
+            executable: executable,
             arguments: [
-                "uv", "run", "--locked", "--project", project.path,
-                "--group", "asr-candidates",
-                "python", "-m", "copilot_service", "--credential-stdin",
+                "-I", "-B", "-m", "copilot_service", "--credential-stdin",
                 "--debug-source-profile", debugProfile.path,
             ],
             resourceRoot: root,
-            environmentAllowlist: Self.defaultEnvironmentAllowlist
+            environmentAllowlist: Self.sourceEnvironmentAllowlist
         )
 #else
         throw ServiceLaunchSpecError.sourceModeUnavailable
@@ -85,6 +84,7 @@ public struct ServiceLaunchSpec: Sendable, Equatable {
         let root = repositoryRoot.standardizedFileURL
         guard root.path.hasPrefix("/") else { throw ServiceLaunchSpecError.nonAbsolutePath }
         let project = root.appendingPathComponent("python-service", isDirectory: true)
+        let executable = try sourcePythonExecutable(project: project)
         let fixture = project
             .appendingPathComponent("tests", isDirectory: true)
             .appendingPathComponent("e2e", isDirectory: true)
@@ -94,13 +94,12 @@ public struct ServiceLaunchSpec: Sendable, Equatable {
               !isDirectory.boolValue else { throw ServiceLaunchSpecError.serviceMissing }
         return ServiceLaunchSpec(
             mode: .sourceFixture,
-            executable: URL(fileURLWithPath: "/usr/bin/env", isDirectory: false),
+            executable: executable,
             arguments: [
-                "uv", "run", "--locked", "--project", project.path,
-                "python", fixture.path, "--credential-stdin",
+                "-I", "-B", fixture.path, "--credential-stdin",
             ],
             resourceRoot: root,
-            environmentAllowlist: Self.defaultEnvironmentAllowlist
+            environmentAllowlist: Self.sourceEnvironmentAllowlist
         )
 #else
         throw ServiceLaunchSpecError.sourceModeUnavailable
@@ -110,4 +109,32 @@ public struct ServiceLaunchSpec: Sendable, Equatable {
     private static let defaultEnvironmentAllowlist: Set<String> = [
         "HOME", "LANG", "LC_ALL", "PATH", "TMPDIR",
     ]
+
+    private static let sourceEnvironmentAllowlist: Set<String> = [
+        "HOME", "LANG", "LC_ALL", "TMPDIR",
+    ]
+
+    private static func sourcePythonExecutable(project: URL) throws -> URL {
+        let venv = project.appendingPathComponent(".venv", isDirectory: true)
+        let values = try? venv.resourceValues(forKeys: [
+            .isDirectoryKey, .isSymbolicLinkKey,
+        ])
+        guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+            throw ServiceLaunchSpecError.serviceMissing
+        }
+        let executable = venv
+            .appendingPathComponent("bin", isDirectory: true)
+            .appendingPathComponent("python", isDirectory: false)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(
+            atPath: executable.path,
+            isDirectory: &isDirectory
+        ), !isDirectory.boolValue else {
+            throw ServiceLaunchSpecError.serviceMissing
+        }
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw ServiceLaunchSpecError.serviceNotExecutable
+        }
+        return executable
+    }
 }

@@ -20,6 +20,7 @@ from copilot_service.knowledge.indexer import (
     IndexPathResult,
     IndexScanResult,
     KnowledgeIndexer,
+    PrioritizedEmbeddingQueue,
     derive_index_version,
 )
 from copilot_service.knowledge.markdown_loader import MarkdownLoader
@@ -91,6 +92,9 @@ def _first_draft_thinking_mode(
 class _StartupIndexer(Protocol):
     index_version: str
 
+    @property
+    def embedding_queue(self) -> object: ...
+
     def meeting_started(self) -> None: ...
 
     def meeting_ended(self) -> None: ...
@@ -138,6 +142,10 @@ class _KnowledgeRuntime:
     @property
     def ready(self) -> bool:
         return self._ready
+
+    @property
+    def embedding_queue(self) -> object:
+        return self._indexer.embedding_queue
 
     def meeting_started(self) -> None:
         self._indexer.meeting_started()
@@ -344,6 +352,17 @@ class SelectedRuntimeComponentFactory:
             clock = SystemClock()
             embedding = _embedding_provider(models, configuration)
             resources.append(embedding)
+            quality_embedding: PrioritizedEmbeddingQueue | None = None
+            if configuration.adaptive_quality_enabled:
+                quality_embedding_provider = _embedding_provider(models, configuration)
+                resources.append(quality_embedding_provider)
+                quality_embedding = PrioritizedEmbeddingQueue(
+                    quality_embedding_provider,
+                    max_pending=1,
+                    batch_size=2,
+                    workers=1,
+                )
+                resources.append(quality_embedding)
             asr = _asr_provider(models, runtime, configuration, clock)
             speech = SpeechPipeline(asr)
             resources.append(speech)
@@ -449,8 +468,9 @@ class SelectedRuntimeComponentFactory:
             total_deadline = configuration.llm.total_timeout_ms / 1_000
             generator = AnswerGenerator(
                 llm,
-                first_sentence_deadline_seconds=min(1.0, total_deadline),
+                first_sentence_deadline_seconds=min(3.0, total_deadline),
                 total_deadline_seconds=total_deadline,
+                maximum_first_sentence_attempts=2,
             )
             quality_generator = None
             if (
@@ -487,6 +507,7 @@ class SelectedRuntimeComponentFactory:
                 clock=clock,
                 closeables=tuple(resources),
                 quality_generator=quality_generator,
+                quality_embedding_provider=quality_embedding,
             )
         except asyncio.CancelledError:
             await _close_reverse(resources)

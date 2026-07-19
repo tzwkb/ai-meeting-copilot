@@ -17,6 +17,7 @@ class ControlledIndexer:
 
     def __init__(self, results: tuple[IndexScanResult, ...]) -> None:
         self._results = results
+        self.embedding_queue = object()
         self.scan_started = tuple(asyncio.Event() for _ in results)
         self.scan_release = tuple(asyncio.Event() for _ in results)
         self.applied: list[Path] = []
@@ -95,6 +96,13 @@ def scan_result(*, activated: bool, failed_files: int = 0) -> IndexScanResult:
         failed_files=failed_files,
         activated=activated,
     )
+
+
+def test_runtime_exposes_the_indexers_live_embedding_queue() -> None:
+    indexer = ControlledIndexer((scan_result(activated=True),))
+    runtime = _KnowledgeRuntime(indexer, ControlledWatcher())
+
+    assert runtime.embedding_queue is indexer.embedding_queue
 
 
 @pytest.mark.asyncio

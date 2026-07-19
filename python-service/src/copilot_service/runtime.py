@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from copilot_service.clock import Clock
 from copilot_service.config import (
+    QualityCalibration,
     RuntimeComponentProfile,
     RuntimeConfiguration,
     RuntimeConfigurationError,
@@ -55,6 +56,9 @@ IngressPendingProbe = Callable[[], int | None]
 
 
 class SpeechRuntime(Protocol):
+    @property
+    def current_queue_depth(self) -> int | None: ...
+
     async def warmup(self) -> None: ...
 
     async def push_audio(
@@ -90,6 +94,9 @@ class KnowledgeIndexRuntime(Protocol):
     index_version: str
 
     @property
+    def embedding_queue(self) -> object: ...
+
+    @property
     def ready(self) -> bool: ...
 
     def meeting_started(self) -> None: ...
@@ -115,6 +122,7 @@ class RuntimeComponents:
     clock: Clock
     closeables: tuple[AsyncCloseable, ...]
     quality_generator: Generator | None = None
+    quality_embedding_provider: EmbeddingProvider | None = None
 
 
 class RuntimeComponentFactory(Protocol):
@@ -161,7 +169,8 @@ class RuntimeManager:
         checkpoint_interval_seconds: float = 5.0,
         meeting_id_factory: Callable[[], str] | None = None,
         quality_fast_latency_budget_ms: float = 2_000.0,
-        quality_material_change_threshold: float = 0.92,
+        quality_calibration: QualityCalibration | None = None,
+        require_final_quality_calibration: bool = True,
     ) -> None:
         if checkpoint_interval_seconds <= 0:
             raise ValueError("checkpoint interval must be positive")
@@ -174,9 +183,8 @@ class RuntimeManager:
         self._quality_admission = QualityAdmission(
             fast_latency_budget_ms=quality_fast_latency_budget_ms
         )
-        if not 0 <= quality_material_change_threshold <= 1:
-            raise ValueError("quality material-change threshold must be between zero and one")
-        self._quality_material_change_threshold = quality_material_change_threshold
+        self._quality_calibration = quality_calibration
+        self._require_final_quality_calibration = require_final_quality_calibration
         self._ingress_pending_probe: IngressPendingProbe | None = None
         self._issued_meeting_ids: set[str] = set()
         self._configuration: RuntimeConfiguration | None = None
@@ -196,6 +204,40 @@ class RuntimeManager:
         if self._ingress_pending_probe is not None:
             raise RuntimeError("runtime audio ingress probe is already attached")
         self._ingress_pending_probe = probe
+
+    def current_resource_queue_depth(self) -> int:
+        components = self._components
+        if components is None:
+            raise RuntimeError("resource queue probe unavailable: runtime components")
+
+        total = _resource_queue_depth(
+            getattr(components.speech, "current_queue_depth", None),
+            component="speech",
+        )
+        counted: set[int] = set()
+        embedding_queues = [
+            components.embedding_provider,
+            getattr(components.indexer, "embedding_queue", None),
+        ]
+        if components.quality_embedding_provider is not None:
+            embedding_queues.append(components.quality_embedding_provider)
+        for queue in embedding_queues:
+            identity = id(queue)
+            if identity in counted:
+                continue
+            counted.add(identity)
+            total += _resource_queue_depth(
+                getattr(queue, "depth", None),
+                component="embedding",
+            )
+
+        session = self._session
+        if session is not None:
+            total += _resource_queue_depth(
+                getattr(session.memory, "current_embedding_queue_depth", None),
+                component="meeting memory",
+            )
+        return total
 
     async def on_configuration(self, configuration: RuntimeConfiguration) -> None:
         self._require_open()
@@ -500,6 +542,23 @@ class RuntimeManager:
         *,
         language: str,
     ) -> RealtimeCoordinator:
+        semantic_comparator = None
+        quality_calibration = None
+        if configuration.adaptive_quality_enabled:
+            quality_calibration = self._quality_calibration
+            if quality_calibration is None:
+                raise RuntimeConfigurationError("quality_calibration_unavailable")
+            if (
+                self._require_final_quality_calibration
+                and quality_calibration.validation_status != "final_validated"
+            ):
+                raise RuntimeConfigurationError("quality_calibration_not_final")
+            quality_embedding = components.quality_embedding_provider
+            if quality_embedding is None or quality_embedding is components.embedding_provider:
+                raise RuntimeConfigurationError("quality_comparator_unavailable")
+            semantic_comparator = EmbeddingAnswerSemanticComparator(quality_embedding)
+            if semantic_comparator.version != quality_calibration.comparator_version:
+                raise RuntimeConfigurationError("quality_calibration_mismatch")
         return RealtimeCoordinator(
             embedding_provider=components.embedding_provider,
             retriever=components.retriever,
@@ -514,13 +573,17 @@ class RuntimeManager:
             clock=components.clock,
             language=language,
             adaptive_quality_enabled=configuration.adaptive_quality_enabled,
-            material_change_threshold=self._quality_material_change_threshold,
+            generation_hard_deadline_seconds=(
+                configuration.llm.total_timeout_ms / 1_000 + 0.25
+            ),
+            auto_generation_handoff_seconds=0.05,
             quality_admission=self._quality_admission,
             load_probe=_RuntimeLoadProbe(
                 self._ingress_pending_probe,
                 components.speech,
             ),
-            semantic_comparator=EmbeddingAnswerSemanticComparator(components.embedding_provider),
+            semantic_comparator=semantic_comparator,
+            quality_calibration=quality_calibration,
             metrics=self._metrics,
         )
 
@@ -559,11 +622,12 @@ class RuntimeManager:
             return candidate
         raise RuntimeConfigurationError("meeting_id_unavailable")
 
-    async def _publish_coordinator(self, event: SuggestionEvent | CoordinatorStatus) -> None:
+    async def _publish_coordinator(self, event: SuggestionEvent | CoordinatorStatus) -> bool:
         if isinstance(event, SuggestionEvent):
-            await self._publish(event)
+            return await self._publish(event)
         elif event.status in {"started", "complete", "unavailable"} and event.request_id:
-            await self._publish(
+            diagnostic = self._retrieval_diagnostic_payload(event.retrieval_diagnostic)
+            delivered = await self._publish(
                 RetrievalStatusEvent.model_validate(
                     {
                         "protocol_version": 1,
@@ -571,12 +635,13 @@ class RuntimeManager:
                         "request_id": event.request_id,
                         "status": event.status,
                         "knowledge_source_ids": event.knowledge_source_ids,
+                        **diagnostic,
                     }
                 )
             )
             if event.status != "started":
                 components = self._require_components()
-                await self._publish(
+                evidence_delivered = await self._publish(
                     EvidenceDetailEvent.model_validate(
                         {
                             "protocol_version": 1,
@@ -603,6 +668,35 @@ class RuntimeManager:
                         }
                     )
                 )
+                return delivered and evidence_delivered
+            return delivered
+        return True
+
+    def _retrieval_diagnostic_payload(
+        self,
+        candidate: object | None,
+    ) -> dict[str, object]:
+        if candidate is None:
+            return {}
+        sequence = getattr(candidate, "sequence", None)
+        query_sha256 = getattr(candidate, "query_sha256", None)
+        snapshot_sha256 = getattr(candidate, "snapshot_sha256", None)
+        gate_passed = getattr(candidate, "gate_passed", None)
+        if (
+            not isinstance(sequence, int)
+            or isinstance(sequence, bool)
+            or not isinstance(query_sha256, str)
+            or not isinstance(snapshot_sha256, str)
+            or not isinstance(gate_passed, bool)
+        ):
+            return {}
+        return {
+            "query_sha256": query_sha256,
+            "snapshot_sha256": snapshot_sha256,
+            "dense_top_score": getattr(candidate, "dense_top_score", None),
+            "sparse_top_score": getattr(candidate, "sparse_top_score", None),
+            "gate_passed": gate_passed,
+        }
 
     async def _publish_speech_status(self, status: SpeechStatus) -> None:
         await self._publish(
@@ -782,6 +876,12 @@ def _last_session_id(recovered: RecoveredMeeting) -> UUID | None:
 def _pending_depth(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
+    return value
+
+
+def _resource_queue_depth(value: object, *, component: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RuntimeError(f"resource queue probe invalid: {component}")
     return value
 
 

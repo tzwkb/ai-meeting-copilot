@@ -18,7 +18,7 @@
 - Keep the existing length-prefixed stdin envelope from Swift to Python.
 - Never reset or modify ~/Library/Keychains/login.keychain-db.
 - Delete only /Users/spellbook/Library/Keychains/AI-Meeting-Copilot.keychain-db, after the new file is successfully read.
-- The worktree contains prior uncommitted changes. Do not create implementation commits that capture unrelated hunks; use task-scoped tests and git diff --check as checkpoints.
+- The worktree contains prior MVP changes. After the fresh baseline suites pass, create one local baseline checkpoint commit; subsequent tasks commit only their task-scoped files or staged hunks. Do not push, merge, or publish.
 
 ## File Map
 

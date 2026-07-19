@@ -8,6 +8,7 @@ import pytest
 
 from copilot_service.config import RuntimeProfileError, load_debug_runtime_profile
 from copilot_service.debug_runtime import verify_debug_source_artifacts
+from copilot_service.knowledge.sparse import SPARSE_MODEL_ID
 from copilot_service.models.manifest import ManifestError
 from copilot_service.runtime_factory import DebugSourceRuntimeComponentFactory
 
@@ -23,13 +24,38 @@ def _file_entry(root: Path, relative: str, contents: bytes) -> dict[str, object]
     return {"path": relative, "size": len(contents), "sha256": _sha256(path)}
 
 
+def _whisper_runtime_recipe_sha256(source_revision: str) -> str:
+    recipe = {
+        "cmake_generator": "Ninja",
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.2",
+        "BUILD_SHARED_LIBS": True,
+        "GGML_METAL": True,
+        "WHISPER_COREML": False,
+        "WHISPER_COREML_ALLOW_FALLBACK": False,
+        "WHISPER_BUILD_EXAMPLES": False,
+        "WHISPER_BUILD_TESTS": False,
+        "source_revision": source_revision,
+    }
+    return hashlib.sha256(
+        json.dumps(
+            recipe,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode()
+    ).hexdigest()
+
+
 def _write_debug_tree(root: Path) -> Path:
     asr_model = root / "artifacts/asr/model"
     asr_model_files = [
-        _file_entry(asr_model / "extracted", "sherpa-int8/encoder.onnx", b"encoder"),
-        _file_entry(asr_model / "extracted", "sherpa-int8/decoder.onnx", b"decoder"),
-        _file_entry(asr_model / "extracted", "sherpa-int8/joiner.onnx", b"joiner"),
-        _file_entry(asr_model / "extracted", "sherpa-int8/tokens.txt", b"tokens"),
+        _file_entry(
+            asr_model / "extracted",
+            "whisper-model/ggml-large-v3-turbo-q5_0.bin",
+            b"weights",
+        ),
     ]
     asr_model_manifest = asr_model / "artifact-manifest.json"
     asr_model_manifest.write_text(
@@ -37,7 +63,7 @@ def _write_debug_tree(root: Path) -> Path:
             {
                 "schema_version": 1,
                 "artifact": {
-                    "logical_artifact_id": "sherpa-zipformer-int8",
+                    "logical_artifact_id": "whisper-large-v3-turbo-q5-0",
                     "provenance_type": "model_data",
                     "source_revision": "a" * 40,
                     "files": asr_model_files,
@@ -51,21 +77,30 @@ def _write_debug_tree(root: Path) -> Path:
     runtime_files = [
         _file_entry(
             asr_runtime / "extracted",
-            "sherpa_onnx/__init__.py",
-            b"__version__ = '1.13.2'\n",
-        )
+            "whisper-runtime/libamc_whisper_bridge.dylib",
+            b"bridge",
+        ),
+        _file_entry(
+            asr_runtime / "extracted",
+            "whisper-runtime/libggml-metal.dylib",
+            b"metal",
+        ),
+        _file_entry(
+            asr_runtime / "extracted",
+            "whisper-runtime/libwhisper.dylib",
+            b"whisper",
+        ),
     ]
     asr_runtime_manifest = asr_runtime / "artifact-manifest.json"
-    runtime_wheel_hashes = ("1" * 64, "2" * 64)
     asr_runtime_manifest.write_text(
         json.dumps(
             {
                 "schema_version": 1,
                 "artifact": {
-                    "logical_artifact_id": "sherpa-onnx-runtime",
+                    "logical_artifact_id": "whisper-cpp-runtime",
                     "provenance_type": "runtime_code",
                     "source_revision": "b" * 40,
-                    "wheel_sha256": list(runtime_wheel_hashes),
+                    "export_recipe_sha256": _whisper_runtime_recipe_sha256("b" * 40),
                     "files": runtime_files,
                 },
             }
@@ -110,10 +145,10 @@ def _write_debug_tree(root: Path) -> Path:
                     "schema_version": 1,
                     "protocol_version": 1,
                     "asr": {
-                        "provider": "sherpa-onnx",
-                        "model_id": "zipformer-bilingual-zh-en-2023-02-20",
+                        "provider": "whisper-cpp",
+                        "model_id": "whisper-large-v3-turbo-q5_0",
                         "revision": "a" * 40,
-                        "runtime_variant": "int8",
+                        "runtime_variant": "metal",
                         "first_usable_partial_p95_ms": None,
                         "endpoint_silence_ms": 275,
                         "minimum_speech_ms": 200,
@@ -128,9 +163,9 @@ def _write_debug_tree(root: Path) -> Path:
                         "tokenizer_revision": "d" * 40,
                         "document_normalization_schema_id": "normalized-document-v1",
                         "chunk_schema_id": "e" * 64,
-                        "sparse_encoder": "bm25",
+                        "sparse_encoder": SPARSE_MODEL_ID,
                         "sparse_schema_version": 1,
-                        "evidence_threshold": 0.65,
+                        "evidence_threshold": 0.8,
                     },
                     "vector_store": {
                         "provider": "qdrant-client-local",
@@ -146,7 +181,6 @@ def _write_debug_tree(root: Path) -> Path:
                         "path": "artifacts/asr/runtime/artifact-manifest.json",
                         "sha256": _sha256(asr_runtime_manifest),
                         "source_revision": "b" * 40,
-                        "wheel_sha256": list(runtime_wheel_hashes),
                     },
                     "embedding_model_manifest": {
                         "path": "artifacts/embedding/e5/artifact-manifest.json",
@@ -169,14 +203,15 @@ def test_debug_profile_is_explicitly_provisional_and_contains_no_fake_promotion(
 
     assert selected.validation_status == "provisional_unvalidated"
     assert selected.usage_scope == "debug_source_only"
-    assert selected.profile.asr.provider == "sherpa-onnx"
-    assert selected.profile.asr.runtime_variant == "int8"
+    assert selected.profile.asr.provider == "whisper-cpp"
+    assert selected.profile.asr.runtime_variant == "metal"
     assert selected.profile.asr.first_usable_partial_p95_ms is None
     assert selected.profile.embedding.provider == "e5-onnx"
     assert selected.profile.vector_store.provider == "qdrant-client-local"
     raw = json.loads(config.read_text(encoding="utf-8"))
     assert "baseline_ids" not in raw["profile"]
     assert "selected_artifact_sha256" not in raw["profile"]
+    assert "wheel_sha256" not in raw["artifacts"]["asr_runtime_manifest"]
 
 
 @pytest.mark.parametrize(
@@ -250,9 +285,19 @@ def test_debug_artifact_gate_verifies_selected_real_files_and_fails_closed(
 
     models, runtime = verify_debug_source_artifacts(selected)
 
-    assert len(models.by_role("asr_model")) == 1
+    asr_model = models.by_role("asr_model")
+    asr_runtime = runtime.by_role("asr_runtime")
+    assert len(asr_model) == 1
     assert len(models.by_role("embedding_model")) == 1
-    assert len(runtime.by_role("asr_runtime")) == 1
+    assert len(asr_runtime) == 1
+    assert asr_model[0].logical_id == "whisper-large-v3-turbo-q5-0"
+    assert [file.runtime_roles for file in asr_model[0].files] == [
+        ("asr_weights",)
+    ]
+    assert asr_runtime[0].logical_id == "whisper-cpp-runtime"
+    assert {file.runtime_roles for file in asr_runtime[0].files} == {
+        ("asr_runtime_file",)
+    }
 
     tokenizer = tmp_path / "artifacts/embedding/e5/files/tokenizer.json"
     tokenizer.write_bytes(b"tampered")
@@ -278,13 +323,35 @@ def test_debug_artifact_gate_rejects_symlinked_manifest_parent(
 def test_debug_artifact_gate_rejects_self_consistent_manifest_rewrite(
     tmp_path: Path,
 ) -> None:
-    selected = load_debug_runtime_profile(
-        _write_debug_tree(tmp_path), project_root=tmp_path
-    )
+    config = _write_debug_tree(tmp_path)
     manifest = tmp_path / "artifacts/asr/runtime/artifact-manifest.json"
     rewritten = json.loads(manifest.read_text(encoding="utf-8"))
     rewritten["artifact"]["source_revision"] = "f" * 40
+    rewritten["artifact"]["export_recipe_sha256"] = _whisper_runtime_recipe_sha256(
+        "f" * 40
+    )
     manifest.write_text(json.dumps(rewritten), encoding="utf-8")
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    raw["artifacts"]["asr_runtime_manifest"]["sha256"] = _sha256(manifest)
+    config.write_text(json.dumps(raw), encoding="utf-8")
+    selected = load_debug_runtime_profile(config, project_root=tmp_path)
+
+    with pytest.raises(ManifestError, match="debug_artifact_mismatch"):
+        verify_debug_source_artifacts(selected)
+
+
+def test_debug_artifact_gate_rejects_non_metal_runtime_recipe(
+    tmp_path: Path,
+) -> None:
+    config = _write_debug_tree(tmp_path)
+    manifest = tmp_path / "artifacts/asr/runtime/artifact-manifest.json"
+    rewritten = json.loads(manifest.read_text(encoding="utf-8"))
+    rewritten["artifact"]["export_recipe_sha256"] = "f" * 64
+    manifest.write_text(json.dumps(rewritten), encoding="utf-8")
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    raw["artifacts"]["asr_runtime_manifest"]["sha256"] = _sha256(manifest)
+    config.write_text(json.dumps(raw), encoding="utf-8")
+    selected = load_debug_runtime_profile(config, project_root=tmp_path)
 
     with pytest.raises(ManifestError, match="debug_artifact_mismatch"):
         verify_debug_source_artifacts(selected)
@@ -294,9 +361,30 @@ def test_debug_artifact_gate_rejects_unlisted_files(tmp_path: Path) -> None:
     selected = load_debug_runtime_profile(
         _write_debug_tree(tmp_path), project_root=tmp_path
     )
-    extra = tmp_path / "artifacts/asr/runtime/extracted/sherpa_onnx/__pycache__/extra.pyc"
-    extra.parent.mkdir()
+    extra = tmp_path / "artifacts/asr/runtime/extracted/whisper-runtime/extra.dylib"
+    extra.parent.mkdir(exist_ok=True)
     extra.write_bytes(b"unlisted")
+
+    with pytest.raises(ManifestError, match="debug_artifact_mismatch"):
+        verify_debug_source_artifacts(selected)
+
+
+def test_debug_artifact_gate_rejects_runtime_non_dylib_role(tmp_path: Path) -> None:
+    config = _write_debug_tree(tmp_path)
+    manifest = tmp_path / "artifacts/asr/runtime/artifact-manifest.json"
+    rewritten = json.loads(manifest.read_text(encoding="utf-8"))
+    rewritten["artifact"]["files"].append(
+        _file_entry(
+            manifest.parent / "extracted",
+            "whisper-runtime/README.txt",
+            b"unexpected",
+        )
+    )
+    manifest.write_text(json.dumps(rewritten), encoding="utf-8")
+    raw = json.loads(config.read_text(encoding="utf-8"))
+    raw["artifacts"]["asr_runtime_manifest"]["sha256"] = _sha256(manifest)
+    config.write_text(json.dumps(raw), encoding="utf-8")
+    selected = load_debug_runtime_profile(config, project_root=tmp_path)
 
     with pytest.raises(ManifestError, match="debug_artifact_mismatch"):
         verify_debug_source_artifacts(selected)
@@ -330,4 +418,6 @@ def test_committed_debug_profile_names_only_the_provisional_real_stack() -> None
         selected.profile.asr.runtime_variant,
         selected.profile.embedding.provider,
         selected.profile.vector_store.provider,
-    ) == ("sherpa-onnx", "int8", "e5-onnx", "qdrant-client-local")
+    ) == ("whisper-cpp", "metal", "e5-onnx", "qdrant-client-local")
+    assert selected.profile.embedding.sparse_encoder == SPARSE_MODEL_ID
+    assert selected.profile.embedding.evidence_threshold == 0.8

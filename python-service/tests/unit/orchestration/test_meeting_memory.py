@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +31,45 @@ def event(number: int, text: str, capture_end_ns: int):
         capture_start_monotonic_ns=max(0, capture_end_ns - 1_000_000_000),
         capture_end_monotonic_ns=capture_end_ns,
     )
+
+
+class BlockingEmbeddingProvider(FakeEmbeddingProvider):
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def embed_documents(
+        self, texts: Sequence[str]
+    ) -> Sequence[tuple[float, ...]]:
+        self.started.set()
+        await self.release.wait()
+        return await super().embed_documents(texts)
+
+
+@pytest.mark.asyncio
+async def test_embedding_queue_depth_reports_current_items_not_capacity() -> None:
+    memory = MeetingMemory(FakeEmbeddingProvider(), embedding_queue_capacity=17)
+
+    assert memory.current_embedding_queue_depth == 0
+
+    memory._embedding_queue.put_nowait((0, 1, "pending"))
+    assert memory.current_embedding_queue_depth == 1
+    await memory.aclose()
+
+
+@pytest.mark.asyncio
+async def test_embedding_queue_depth_includes_provider_work_in_flight() -> None:
+    embedding = BlockingEmbeddingProvider()
+    memory = MeetingMemory(embedding)
+    await memory.append_final(event(1, "blocked", 1_000_000_000))
+    await embedding.started.wait()
+    try:
+        assert memory.current_embedding_queue_depth == 1
+    finally:
+        embedding.release.set()
+        await memory.wait_for_embeddings()
+        await memory.aclose()
+    assert memory.current_embedding_queue_depth == 0
 
 
 @pytest.mark.asyncio

@@ -14,10 +14,21 @@ enum NativeIntegrationDriver {
             let runner = IntegrationScenarioRunner(
                 executor: SupervisorScenarioExecutor(options: options)
             )
-            let report = try await runner.run(
-                scenario: options.scenario,
-                repetitions: options.repetitions
-            )
+            let report: IntegrationReport
+            if let duration = options.soakDurationSeconds,
+               let interval = options.soakSampleIntervalSeconds,
+               let tolerance = options.soakSampleToleranceSeconds {
+                report = try await runner.runPersistentSoak(
+                    durationSeconds: duration,
+                    sampleIntervalSeconds: interval,
+                    sampleToleranceSeconds: tolerance
+                )
+            } else {
+                report = try await runner.run(
+                    scenario: options.scenario,
+                    repetitions: options.repetitions
+                )
+            }
             if let reportURL = options.report {
                 try FileManager.default.createDirectory(
                     at: reportURL.deletingLastPathComponent(),

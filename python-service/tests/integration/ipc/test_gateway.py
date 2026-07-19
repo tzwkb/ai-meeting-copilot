@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
@@ -8,7 +9,7 @@ from uuid import UUID
 
 import pytest
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
 
 from copilot_service.config import RuntimeConfigurator
 from copilot_service.domain.models import (
@@ -24,15 +25,18 @@ from copilot_service.ipc.audio_frame import (
     AudioFrameFlag,
     AudioFrameHeader,
 )
+from copilot_service.ipc import gateway as gateway_module
 from copilot_service.ipc.gateway import (
     MAX_MESSAGE_BYTES,
     GatewayApplication,
     IPCGateway,
     IngressAudioFrame,
     MeetingRestorer,
+    _ConnectionContext,
     _OutboundBuffer,
+    _QueuedAudio,
 )
-from copilot_service.ipc.messages import decode_server_event
+from copilot_service.ipc.messages import CLIENT_COMMAND_ADAPTER, decode_server_event
 from copilot_service.knowledge.root_identity import canonical_path_sha256
 from copilot_service.storage.meeting_markdown import RecoveredMeeting
 from copilot_service.storage.meeting_store import MeetingStore
@@ -96,6 +100,220 @@ class RunningGateway:
     application: FakeGatewayApplication
     port: int
     close: Any
+
+
+@dataclass(slots=True)
+class BlockingWebSocket:
+    send_started: asyncio.Event = field(default_factory=asyncio.Event)
+    allow_send: asyncio.Event = field(default_factory=asyncio.Event)
+    sent: list[str] = field(default_factory=list)
+
+    async def send(self, message: str) -> None:
+        self.send_started.set()
+        await self.allow_send.wait()
+        self.sent.append(message)
+
+
+@dataclass(slots=True)
+class CancellationResistantWebSocket:
+    send_started: asyncio.Event = field(default_factory=asyncio.Event)
+    release_send: asyncio.Event = field(default_factory=asyncio.Event)
+    sent: list[str] = field(default_factory=list)
+
+    async def send(self, message: str) -> None:
+        self.send_started.set()
+        while not self.release_send.is_set():
+            try:
+                await self.release_send.wait()
+            except asyncio.CancelledError:
+                continue
+        self.sent.append(message)
+
+
+@dataclass(slots=True)
+class FailingWebSocket:
+    async def send(self, message: str) -> None:
+        del message
+        raise RuntimeError("send failed")
+
+
+@dataclass(slots=True)
+class LifecycleBarrierWebSocket:
+    send_started: asyncio.Event = field(default_factory=asyncio.Event)
+    release_send: asyncio.Event = field(default_factory=asyncio.Event)
+    sent: list[str] = field(default_factory=list)
+    closed: bool = False
+    context: _ConnectionContext | None = None
+    sender_done_at_barrier: bool | None = None
+    audio_done_at_barrier: bool | None = None
+    audio_depth_at_barrier: int | None = None
+    outbound_depth_at_barrier: int | None = None
+    connection_owned_at_barrier: bool | None = None
+
+    async def send(self, message: str) -> None:
+        event = decode_server_event(message)
+        if event.type != "resource_close_barrier":
+            self.send_started.set()
+            await self.release_send.wait()
+        else:
+            assert self.context is not None
+            self.sender_done_at_barrier = self.context.sender_task.done()
+            self.audio_done_at_barrier = self.context.audio_task.done()
+            self.audio_depth_at_barrier = self.context.audio_queue.qsize()
+            self.outbound_depth_at_barrier = await self.context.outbound.current_depth()
+            self.connection_owned_at_barrier = (
+                self.context.gateway._connection is self.context
+                and self.context in self.context.gateway._live_connections
+            )
+        self.sent.append(message)
+
+    async def close(self, code: int, reason: str) -> None:
+        assert code == 1000
+        assert reason == "Lifecycle drained"
+        self.closed = True
+
+
+def _connection_context(websocket: Any) -> _ConnectionContext:
+    gateway = IPCGateway(
+        expected_token=TOKEN,
+        configurator=RuntimeConfigurator(_runtime_profile()),
+        application=FakeGatewayApplication(),
+        outbound_queue_capacity=4,
+    )
+    return _ConnectionContext(gateway, websocket)
+
+
+def _activate_replay_guard(context: _ConnectionContext) -> None:
+    context.active_session_id = SESSION_ID
+    context.replay_guard.active_session_id = SESSION_ID
+
+
+def _final_may_trigger(context: _ConnectionContext, event: Any) -> bool:
+    return context.replay_guard.may_trigger_final(
+        session_id=event.session_id,
+        utterance_id=event.utterance_id,
+        revision=event.revision,
+        end_sequence=event.end_sequence,
+    )
+
+
+async def test_resource_close_barrier_follows_in_flight_sender_and_audio_drain() -> None:
+    websocket = LifecycleBarrierWebSocket()
+    context = _connection_context(websocket)
+    websocket.context = context
+    application = context.gateway.application
+    assert isinstance(application, FakeGatewayApplication)
+    application.audio_gate.clear()
+    release_audio = asyncio.Event()
+    release_audio.set()
+    context.audio_queue.put_nowait(
+        _QueuedAudio(
+            frame=IngressAudioFrame(
+                session_id=SESSION_ID,
+                header=AudioFrameHeader(
+                    channel=AudioChannel.REMOTE,
+                    flags=0,
+                    sequence=0,
+                    capture_monotonic_ns=1_000_000_000,
+                    sample_count=320,
+                    payload_bytes=640,
+                ),
+                pcm_s16le=bytes(640),
+            ),
+            release=release_audio,
+            generation=0,
+        )
+    )
+    await application.audio_frames.get()
+    context.audio_queue.put_nowait(
+        _QueuedAudio(
+            frame=IngressAudioFrame(
+                session_id=SESSION_ID,
+                header=AudioFrameHeader(
+                    channel=AudioChannel.REMOTE,
+                    flags=0,
+                    sequence=1,
+                    capture_monotonic_ns=1_000_000_001,
+                    sample_count=320,
+                    payload_bytes=640,
+                ),
+                pcm_s16le=bytes(640),
+            ),
+            release=release_audio,
+            generation=0,
+        )
+    )
+    await context.emit(remote_partial(text="sender blocker"))
+    await websocket.send_started.wait()
+    context.gateway._connection = context
+    context.gateway._live_connections.add(context)
+    command = CLIENT_COMMAND_ADAPTER.validate_python(
+        {
+            "protocol_version": 1,
+            "type": "resource_close_barrier",
+            "barrier_id": "barrier-in-flight",
+        }
+    )
+
+    dispatch = asyncio.create_task(context.gateway._dispatch_command(context, command))
+    try:
+        await asyncio.sleep(0)
+        assert websocket.sent == []
+
+        websocket.release_send.set()
+        await asyncio.wait_for(dispatch, timeout=0.5)
+
+        assert websocket.sender_done_at_barrier is True
+        assert websocket.audio_done_at_barrier is True
+        assert websocket.audio_depth_at_barrier == 0
+        assert websocket.outbound_depth_at_barrier == 0
+        assert websocket.connection_owned_at_barrier is True
+        assert websocket.closed is True
+    finally:
+        websocket.release_send.set()
+        application.audio_gate.set()
+        if not dispatch.done():
+            dispatch.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await dispatch
+        await context.close()
+
+
+async def test_resource_close_barrier_times_out_without_false_attestation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gateway_module,
+        "_RESOURCE_BARRIER_DRAIN_TIMEOUT_SECONDS",
+        0.01,
+    )
+    websocket = CancellationResistantWebSocket()
+    context = _connection_context(websocket)
+    await context.emit(remote_partial(text="cancellation-resistant sender"))
+    await websocket.send_started.wait()
+    context.gateway._connection = context
+    context.gateway._live_connections.add(context)
+    command = CLIENT_COMMAND_ADAPTER.validate_python(
+        {
+            "protocol_version": 1,
+            "type": "resource_close_barrier",
+            "barrier_id": "barrier-timeout",
+        }
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="resource lifecycle drain timed out"):
+            await asyncio.wait_for(
+                context.gateway._dispatch_command(context, command),
+                timeout=0.2,
+            )
+        assert [decode_server_event(value).type for value in websocket.sent] == []
+        assert context.gateway._connection is context
+    finally:
+        websocket.release_send.set()
+        await context.close()
+        context.gateway._connection = None
+        context.gateway._live_connections.discard(context)
 
 
 async def _start_gateway(
@@ -270,6 +488,35 @@ async def test_correct_handshake_negotiates_exact_protocol(
     async with _connect(running_gateway.port) as connection:
         assert connection.subprotocol == "ai-meeting-copilot.v1"
         await _hello(connection)
+
+
+async def test_resource_close_barrier_is_delivered_before_live_connection_closes(
+    running_gateway: RunningGateway,
+) -> None:
+    async with _connect(running_gateway.port) as connection:
+        await _hello(connection)
+        await connection.send(
+            json.dumps(
+                {
+                    "protocol_version": 1,
+                    "type": "resource_close_barrier",
+                    "barrier_id": "barrier-live-connection",
+                }
+            )
+        )
+
+        barrier = await _receive(connection)
+        assert barrier.type == "resource_close_barrier"
+        assert barrier.lifecycle_drained is True
+        with pytest.raises(ConnectionClosedOK):
+            await connection.recv()
+
+    for _ in range(10):
+        if running_gateway.gateway._live_connections == set():
+            break
+        await asyncio.sleep(0)
+    assert running_gateway.gateway._connection is None
+    assert running_gateway.gateway._live_connections == set()
 
 
 async def test_gateway_accepts_commands_heartbeat_audio_ack_and_idempotent_reset(
@@ -593,6 +840,249 @@ async def test_outbound_buffer_coalesces_deltas_but_never_drops_finals() -> None
     assert queued_first.event.text == "first"
     assert queued_second.event.text == "second"
     await buffer.close()
+
+
+async def test_cancelled_essential_emit_retracts_exact_queued_event() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    try:
+        assert await context.emit(remote_partial(text="sender blocker")) is True
+        await websocket.send_started.wait()
+
+        retained = asyncio.create_task(
+            context.emit(suggestion_final(request_id="retained"))
+        )
+        cancelled = asyncio.create_task(
+            context.emit(suggestion_final(request_id="cancelled"))
+        )
+        while await context.outbound.current_depth() < 2:
+            await asyncio.sleep(0)
+
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert await context.outbound.current_depth() == 1
+
+        websocket.allow_send.set()
+        assert await retained is True
+        await asyncio.sleep(0)
+
+        sent = [decode_server_event(payload) for payload in websocket.sent]
+        assert [event.type for event in sent] == [
+            "transcript_partial",
+            "suggestion_final",
+        ]
+        assert sent[1].request_id == "retained"
+    finally:
+        await context.close()
+
+
+async def test_cancelled_essential_emit_returns_delivery_after_dequeue() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    try:
+        emitting = asyncio.create_task(
+            context.emit(suggestion_final(request_id="already-dequeued"))
+        )
+        await websocket.send_started.wait()
+
+        emitting.cancel()
+        await asyncio.sleep(0)
+        assert not emitting.done()
+
+        websocket.allow_send.set()
+        assert await emitting is True
+        assert len(websocket.sent) == 1
+        sent = decode_server_event(websocket.sent[0])
+        assert sent.type == "suggestion_final"
+        assert sent.request_id == "already-dequeued"
+    finally:
+        await context.close()
+
+
+async def test_cancelled_dequeued_public_final_finishes_false_when_connection_closes() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    _activate_replay_guard(context)
+    context.gateway._connection = context
+    event = suggestion_final(request_id="closed-in-flight")
+    publishing = asyncio.create_task(context.gateway.publish(event))
+    try:
+        await websocket.send_started.wait()
+
+        publishing.cancel()
+        await asyncio.sleep(0)
+        assert not publishing.done()
+
+        await context.close()
+        await asyncio.sleep(0)
+
+        assert publishing.done()
+        assert await publishing is False
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+    finally:
+        if not publishing.done():
+            publishing.cancel()
+            await asyncio.sleep(0)
+            publishing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await publishing
+        if not context.sender_task.done():
+            await context.close()
+
+
+async def test_close_fail_closed_bounds_cancellation_resistant_in_flight_final() -> None:
+    websocket = CancellationResistantWebSocket()
+    context = _connection_context(websocket)
+    _activate_replay_guard(context)
+    context.gateway._connection = context
+    event = suggestion_final(request_id="cancellation-resistant-close")
+    publishing = asyncio.create_task(context.gateway.publish(event))
+    close_task: asyncio.Task[None] | None = None
+    try:
+        await websocket.send_started.wait()
+
+        close_task = asyncio.create_task(context.close())
+        closed, delivered = await asyncio.wait_for(
+            asyncio.gather(
+                asyncio.shield(close_task),
+                asyncio.shield(publishing),
+            ),
+            timeout=0.25,
+        )
+
+        assert closed is None
+        assert delivered is False
+        assert not context.sender_task.done()
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+
+        websocket.release_send.set()
+        done, _pending = await asyncio.wait((context.sender_task,), timeout=0.5)
+        assert context.sender_task in done
+        assert await publishing is False
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+    finally:
+        websocket.release_send.set()
+        if close_task is not None and not close_task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await close_task
+        if not publishing.done():
+            publishing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await publishing
+        if not context.sender_task.done():
+            await context.close()
+
+
+async def test_sender_cancellation_settles_dequeued_essential_emit_false() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    emitting = asyncio.create_task(
+        context.emit(suggestion_final(request_id="cancelled-sender"))
+    )
+    try:
+        await websocket.send_started.wait()
+
+        context.sender_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await context.sender_task
+
+        assert await emitting is False
+    finally:
+        if not emitting.done():
+            emitting.cancel()
+        await context.close()
+
+
+async def test_send_error_settles_dequeued_essential_emit_false() -> None:
+    context = _connection_context(FailingWebSocket())
+    try:
+        assert (
+            await context.emit(suggestion_final(request_id="failed-sender")) is False
+        )
+    finally:
+        await context.close()
+
+
+async def test_public_publish_marks_final_only_after_successful_delivery() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    _activate_replay_guard(context)
+    context.gateway._connection = context
+    event = suggestion_final(request_id="public-success")
+    try:
+        publishing = asyncio.create_task(context.gateway.publish(event))
+        await websocket.send_started.wait()
+
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+
+        websocket.allow_send.set()
+        assert await publishing is True
+        assert _final_may_trigger(context, event) is False
+        assert context.replay_guard.completed_cursor is not None
+    finally:
+        await context.close()
+
+
+async def test_retracted_public_final_does_not_advance_replay_guard() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    _activate_replay_guard(context)
+    context.gateway._connection = context
+    event = suggestion_final(request_id="public-retracted")
+    try:
+        assert await context.emit(remote_partial(text="sender blocker")) is True
+        await websocket.send_started.wait()
+        publishing = asyncio.create_task(context.gateway.publish(event))
+        while await context.outbound.current_depth() < 1:
+            await asyncio.sleep(0)
+
+        publishing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await publishing
+
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+        websocket.allow_send.set()
+    finally:
+        await context.close()
+
+
+async def test_emit_events_marks_final_only_after_successful_delivery() -> None:
+    websocket = BlockingWebSocket()
+    context = _connection_context(websocket)
+    _activate_replay_guard(context)
+    event = suggestion_final(request_id="command-success")
+    try:
+        emitting = asyncio.create_task(context.gateway._emit_events(context, (event,)))
+        await websocket.send_started.wait()
+
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+
+        websocket.allow_send.set()
+        await emitting
+        assert _final_may_trigger(context, event) is False
+        assert context.replay_guard.completed_cursor is not None
+    finally:
+        await context.close()
+
+
+async def test_failed_emit_events_final_does_not_advance_replay_guard() -> None:
+    context = _connection_context(FailingWebSocket())
+    _activate_replay_guard(context)
+    event = suggestion_final(request_id="command-failed")
+    try:
+        await context.gateway._emit_events(context, (event,))
+
+        assert _final_may_trigger(context, event) is True
+        assert context.replay_guard.completed_cursor is None
+    finally:
+        await context.close()
 
 
 async def test_audio_reset_discards_queued_partials_but_preserves_finals() -> None:

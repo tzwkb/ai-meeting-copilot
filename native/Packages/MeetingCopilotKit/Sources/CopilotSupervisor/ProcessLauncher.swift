@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 
@@ -15,6 +16,8 @@ public enum ProcessLauncherError: Error, Sendable, Equatable {
     case randomTokenFailed
     case invalidCredential
     case credentialEnvelopeTooLarge
+    case processGroupSetupFailed
+    case processCleanupFailed
     case launchFailed
     case readyLineTooLong
     case readyStreamClosed
@@ -31,9 +34,13 @@ public struct NoopDiagnosticSink: ContentFreeDiagnosticSink {
 
 public protocol LaunchedService: Sendable {
     var sessionToken: Data { get }
+    var processIdentifier: Int32 { get }
+    var processGroupIdentifier: Int32 { get }
+    func isProcessGroupAlive() -> Bool
     func readReadyLine(maxBytes: Int) async throws -> String
     func waitForExit() async -> Int32
     func terminate()
+    func kill()
 }
 
 public protocol ProcessLaunching: Sendable {
@@ -65,6 +72,8 @@ public final class ProcessLauncher: ProcessLaunching, @unchecked Sendable {
             }
             credential = nil
         }
+        var credentialEnvelope = try makeCredentialEnvelope(credential)
+        defer { credentialEnvelope.resetBytes(in: 0..<credentialEnvelope.count) }
         var token = Data(repeating: 0, count: 32)
         let randomStatus = token.withUnsafeMutableBytes { bytes in
             SecRandomCopyBytes(kSecRandomDefault, bytes.count, bytes.baseAddress!)
@@ -86,11 +95,26 @@ public final class ProcessLauncher: ProcessLaunching, @unchecked Sendable {
         process.standardOutput = stdout
         process.standardError = stderr
 
+        var processGroupValidated = false
         do {
             try process.run()
-            try writeCredentialEnvelope(&credential, to: stdin.fileHandleForWriting)
+            let processIdentifier = process.processIdentifier
+            guard processIdentifier > 1,
+                  Darwin.getpgid(processIdentifier) == processIdentifier else {
+                throw ProcessLauncherError.processGroupSetupFailed
+            }
+            processGroupValidated = true
+            try stdin.fileHandleForWriting.write(contentsOf: credentialEnvelope)
+            try stdin.fileHandleForWriting.close()
         } catch {
-            if process.isRunning { process.terminate() }
+            try? stdin.fileHandleForWriting.close()
+            if process.processIdentifier > 1,
+               !Self.cleanupSpawnFailure(
+                   process,
+                   processGroupValidated: processGroupValidated
+               ) {
+                throw ProcessLauncherError.processCleanupFailed
+            }
             if let launcherError = error as? ProcessLauncherError {
                 throw launcherError
             }
@@ -107,26 +131,18 @@ public final class ProcessLauncher: ProcessLaunching, @unchecked Sendable {
         }
         return ProcessHandle(
             process: process,
+            processGroupIdentifier: process.processIdentifier,
             sessionToken: token,
             stdout: stdout.fileHandleForReading,
             stderr: stderrHandle
         )
     }
 
-    private func writeCredentialEnvelope(
-        _ credential: inout ProviderCredential?,
-        to handle: FileHandle
-    ) throws {
-        defer {
-            if let byteCount = credential?.secret.count {
-                credential?.secret.resetBytes(in: 0..<byteCount)
-            }
-            credential = nil
-            try? handle.close()
-        }
+    private func makeCredentialEnvelope(
+        _ credential: ProviderCredential?
+    ) throws -> Data {
         guard let credential else {
-            try handle.write(contentsOf: Data(repeating: 0, count: 4))
-            return
+            return Data(repeating: 0, count: 4)
         }
         guard !credential.providerID.isEmpty,
               let secret = String(data: credential.secret, encoding: .utf8),
@@ -140,8 +156,56 @@ public final class ProcessLauncher: ProcessLaunching, @unchecked Sendable {
             throw ProcessLauncherError.credentialEnvelopeTooLarge
         }
         var length = UInt32(payload.count).bigEndian
-        try withUnsafeBytes(of: &length) { try handle.write(contentsOf: Data($0)) }
-        try handle.write(contentsOf: payload)
+        var envelope = withUnsafeBytes(of: &length) { Data($0) }
+        envelope.append(payload)
+        return envelope
+    }
+
+    private static func cleanupSpawnFailure(
+        _ process: Process,
+        processGroupValidated: Bool
+    ) -> Bool {
+        let processIdentifier = process.processIdentifier
+        if processGroupValidated {
+            _ = signalProcessGroup(processIdentifier, signal: SIGTERM)
+        } else if process.isRunning {
+            process.terminate()
+        }
+        if waitForSpawnCleanup(
+            process,
+            processGroupIdentifier: processGroupValidated ? processIdentifier : nil,
+            iterations: 25
+        ) {
+            return true
+        }
+        if processGroupValidated {
+            _ = signalProcessGroup(processIdentifier, signal: SIGKILL)
+        } else if process.isRunning {
+            _ = Darwin.kill(processIdentifier, SIGKILL)
+        }
+        return waitForSpawnCleanup(
+            process,
+            processGroupIdentifier: processGroupValidated ? processIdentifier : nil,
+            iterations: 100
+        )
+    }
+
+    private static func waitForSpawnCleanup(
+        _ process: Process,
+        processGroupIdentifier: Int32?,
+        iterations: Int
+    ) -> Bool {
+        for _ in 0..<iterations {
+            let processAlive = process.isRunning
+            let groupAlive = processGroupIdentifier.map(processGroupIsAlive) ?? false
+            if !processAlive && !groupAlive {
+                process.waitUntilExit()
+                return true
+            }
+            usleep(10_000)
+        }
+        return !process.isRunning
+            && !(processGroupIdentifier.map(processGroupIsAlive) ?? false)
     }
 
     private static func base64URL(_ bytes: Data) -> String {
@@ -154,15 +218,29 @@ public final class ProcessLauncher: ProcessLaunching, @unchecked Sendable {
 
 private final class ProcessHandle: LaunchedService, @unchecked Sendable {
     let sessionToken: Data
+    var processIdentifier: Int32 { process.processIdentifier }
+    let processGroupIdentifier: Int32
     private let process: Process
     private let stdout: FileHandle
     private let stderr: FileHandle
+    private let exitTask: Task<Int32, Never>
 
-    init(process: Process, sessionToken: Data, stdout: FileHandle, stderr: FileHandle) {
+    init(
+        process: Process,
+        processGroupIdentifier: Int32,
+        sessionToken: Data,
+        stdout: FileHandle,
+        stderr: FileHandle
+    ) {
         self.process = process
+        self.processGroupIdentifier = processGroupIdentifier
         self.sessionToken = sessionToken
         self.stdout = stdout
         self.stderr = stderr
+        exitTask = Task.detached { [process] in
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
     }
 
     func readReadyLine(maxBytes: Int) async throws -> String {
@@ -185,15 +263,38 @@ private final class ProcessHandle: LaunchedService, @unchecked Sendable {
     }
 
     func waitForExit() async -> Int32 {
-        await Task.detached { [process] in
-            process.waitUntilExit()
-            return process.terminationStatus
-        }.value
+        await exitTask.value
+    }
+
+    func isProcessGroupAlive() -> Bool {
+        processGroupIsAlive(processGroupIdentifier)
     }
 
     func terminate() {
         stdout.readabilityHandler = nil
         stderr.readabilityHandler = nil
-        if process.isRunning { process.terminate() }
+        _ = signalProcessGroup(processGroupIdentifier, signal: SIGTERM)
     }
+
+    func kill() {
+        stdout.readabilityHandler = nil
+        stderr.readabilityHandler = nil
+        _ = signalProcessGroup(processGroupIdentifier, signal: SIGKILL)
+    }
+}
+
+private func processGroupIsAlive(_ processGroupIdentifier: Int32) -> Bool {
+    guard processGroupIdentifier > 1 else { return false }
+    if Darwin.kill(-processGroupIdentifier, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+@discardableResult
+private func signalProcessGroup(
+    _ processGroupIdentifier: Int32,
+    signal: Int32
+) -> Bool {
+    guard processGroupIdentifier > 1 else { return false }
+    if Darwin.kill(-processGroupIdentifier, signal) == 0 { return true }
+    return errno == ESRCH
 }

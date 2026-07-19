@@ -98,6 +98,7 @@ class MeetingMemory:
             maxsize=embedding_queue_capacity
         )
         self._embedding_task: asyncio.Task[None] | None = None
+        self._embedding_in_flight = 0
         self._snapshot: MeetingMemorySnapshotV1 | None = None
         self._uncompacted: list[TranscriptEvent] = []
         self._compaction_lock = asyncio.Lock()
@@ -119,6 +120,10 @@ class MeetingMemory:
     @property
     def transcript_bytes(self) -> int:
         return self._transcript_bytes
+
+    @property
+    def current_embedding_queue_depth(self) -> int:
+        return self._embedding_queue.qsize() + self._embedding_in_flight
 
     async def append_final(
         self,
@@ -363,6 +368,9 @@ class MeetingMemory:
     async def _run_embedding_worker(self) -> None:
         while True:
             item = await self._embedding_queue.get()
+            in_flight = item is not None
+            if in_flight:
+                self._embedding_in_flight += 1
             try:
                 if item is None:
                     return
@@ -380,6 +388,8 @@ class MeetingMemory:
             except Exception:
                 pass
             finally:
+                if in_flight:
+                    self._embedding_in_flight -= 1
                 self._embedding_queue.task_done()
 
     def _lexical_ranks(
