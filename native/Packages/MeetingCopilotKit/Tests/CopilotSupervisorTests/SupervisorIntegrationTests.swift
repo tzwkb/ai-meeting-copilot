@@ -717,13 +717,19 @@ final class SupervisorIntegrationTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         let python = root.appendingPathComponent("python-service/.venv/bin/python")
+        let profile = root.appendingPathComponent("config/debug-runtime-profile.json")
         try FileManager.default.createDirectory(
             at: python.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: profile.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         guard FileManager.default.createFile(atPath: python.path, contents: Data()) else {
             throw CocoaError(.fileWriteUnknown)
         }
+        try Data("{}".utf8).write(to: profile)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o755],
             ofItemAtPath: python.path
