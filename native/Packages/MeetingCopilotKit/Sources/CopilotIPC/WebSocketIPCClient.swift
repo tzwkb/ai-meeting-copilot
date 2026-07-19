@@ -131,6 +131,9 @@ public actor WebSocketIPCClient {
     private var pendingSessionStart: PendingSessionStart?
     private var closeOperations: Set<UUID> = []
     private var serverRejectionCode: String?
+    private var connectTerminalSuccessHookForTesting: (@Sendable () async -> Void)?
+    private var connectPollCompletedHookForTesting: (@Sendable () async -> Void)?
+    private var checkpointResetPreparationHookForTesting: (@Sendable () async -> Void)?
 
     private var isClosing: Bool { !closeOperations.isEmpty }
 
@@ -157,6 +160,24 @@ public actor WebSocketIPCClient {
         self.sessionStartPollInterval = sessionStartPollInterval
         self.sessionStartRetryInterval = sessionStartRetryInterval
         self.connectionDrainTimeout = connectionDrainTimeout
+    }
+
+    func installConnectTerminalSuccessHookForTesting(
+        _ hook: @escaping @Sendable () async -> Void
+    ) {
+        connectTerminalSuccessHookForTesting = hook
+    }
+
+    func installConnectPollCompletedHookForTesting(
+        _ hook: @escaping @Sendable () async -> Void
+    ) {
+        connectPollCompletedHookForTesting = hook
+    }
+
+    func installCheckpointResetPreparationHookForTesting(
+        _ hook: @escaping @Sendable () async -> Void
+    ) {
+        checkpointResetPreparationHookForTesting = hook
     }
 
     public func connect(endpoint: URL, sessionToken: Data) async throws {
@@ -263,7 +284,12 @@ public actor WebSocketIPCClient {
             guard generation == connectionGeneration else { throw CancellationError() }
             switch state {
             case .authenticated, .configured:
-                pendingSessionStart = nil
+                if let connectTerminalSuccessHookForTesting {
+                    await connectTerminalSuccessHookForTesting()
+                    guard generation == connectionGeneration else {
+                        throw CancellationError()
+                    }
+                }
                 checkpointRestoreState = nil
                 checkpointRestoreEpochAvailable = true
                 return
@@ -282,6 +308,12 @@ public actor WebSocketIPCClient {
                 throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
             }
             if state == .recovering { break }
+            if let connectPollCompletedHookForTesting {
+                await connectPollCompletedHookForTesting()
+                guard generation == connectionGeneration else {
+                    throw CancellationError()
+                }
+            }
             try? await Task.sleep(for: .milliseconds(10))
         }
         state = .recovering
@@ -956,6 +988,9 @@ public actor WebSocketIPCClient {
                     return
                 }
                 await requestRecovery(.transportClosed)
+                guard interruptedReset.connectionGeneration == connectionGeneration else {
+                    return
+                }
             }
             if pendingSessionStart != nil {
                 pendingSessionStart?.errorCodes.append(value.code)
@@ -1247,14 +1282,6 @@ public actor WebSocketIPCClient {
                 window: sendWindow
             )
             pendingAudioReset = reset
-            await sendWindow.beginReset(resetID: resetID, resumeFromSequence: resume)
-            for frame in plan.frames {
-                try ensureCheckpointReplay(epoch)
-                guard isPendingAudioReset(reset) else { throw CancellationError() }
-                _ = await sendWindow.enqueue(frame)
-            }
-            try ensureCheckpointReplay(epoch)
-            guard isPendingAudioReset(reset) else { throw CancellationError() }
             pendingCheckpointResetReplay = PendingCheckpointResetReplay(
                 resetID: resetID,
                 sessionID: pending.sessionID,
@@ -1262,6 +1289,17 @@ public actor WebSocketIPCClient {
                 epoch: epoch,
                 restored: restored
             )
+            await sendWindow.beginReset(resetID: resetID, resumeFromSequence: resume)
+            if let checkpointResetPreparationHookForTesting {
+                await checkpointResetPreparationHookForTesting()
+            }
+            for frame in plan.frames {
+                try ensureCheckpointReplay(epoch)
+                guard isPendingAudioReset(reset) else { throw CancellationError() }
+                _ = await sendWindow.enqueue(frame)
+            }
+            try ensureCheckpointReplay(epoch)
+            guard isPendingAudioReset(reset) else { throw CancellationError() }
             try ensureCheckpointReplay(epoch)
             try await sendTransportMessage(.text(codec.encode(.resetAudioStream(
                 resetID: resetID,

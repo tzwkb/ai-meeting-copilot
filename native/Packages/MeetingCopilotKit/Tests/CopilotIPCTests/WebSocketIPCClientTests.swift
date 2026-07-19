@@ -2348,6 +2348,88 @@ final class WebSocketIPCClientTests: XCTestCase {
         await client.close()
     }
 
+    func testResetErrorFromOldGenerationDoesNotRejectReconnect() async throws {
+        let sessionID = UUID()
+        let transport = FirstCloseBlockingEpochTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        addTeardownBlock {
+            await transport.releaseFirstClose()
+            await client.close()
+        }
+        let firstConnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForSentCount(1)
+        await transport.deliver(.text(ready()), generation: 1)
+        try await firstConnect.value
+        let configuration = try runtimeConfigurationCommand()
+        let configure = Task { try await client.configure(configuration) }
+        try await transport.waitForSentCount(2)
+        await transport.deliver(
+            .text(#"{"protocol_version":1,"type":"config_applied","config_revision":1}"#),
+            generation: 1
+        )
+        try await configure.value
+        await transport.clearSent()
+        await client.activateSession(sessionID)
+        let reconnectPollMilestone = EventBarrier()
+        await client.installConnectPollCompletedHookForTesting {
+            await reconnectPollMilestone.signal()
+        }
+        try await client.requestAudioReset(
+            reason: .captureOverrun,
+            droppedAfterSequence: 9,
+            resumeFromSequence: 10
+        )
+
+        let staleError = #"{"protocol_version":1,"type":"error","code":"stale_reset_error","message":"Old reset failed.","retryable":false}"#
+        let oldHandler = Task {
+            await client.handleIncoming(.text(staleError))
+        }
+        try await transport.waitForFirstCloseStarted()
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        for _ in 0..<1_000 {
+            if await client.state == .connecting { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let connectingState = await client.state
+        XCTAssertEqual(connectingState, .connecting)
+
+        await transport.releaseFirstClose()
+        await oldHandler.value
+        try await transport.waitForConnectCount(2)
+        for _ in 0..<1_000 {
+            if await reconnectPollMilestone.hasSignaled { break }
+            if await transport.closeCountValue() >= 3 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let staleErrorClosedReconnect = await transport.closeCountValue() >= 3
+        if staleErrorClosedReconnect {
+            _ = try? await reconnect.value
+            XCTFail("an old-generation reset error rejected the new connection")
+            return
+        }
+        let reconnectCompletedCleanPoll = await reconnectPollMilestone.hasSignaled
+        guard reconnectCompletedCleanPoll else {
+            XCTFail("reconnect did not complete a rejection-free poll")
+            return
+        }
+
+        await transport.deliver(.text(ready()), generation: 2)
+        try await reconnect.value
+        let reconnectedState = await client.state
+        XCTAssertEqual(reconnectedState, .authenticated)
+        await client.close()
+    }
+
     func testReconnectDrainTimeoutStillCancelsInterruptedAudioReset() async throws {
         let sessionID = UUID()
         let transport = BlockedReplayReconnectTransport(
@@ -2730,6 +2812,51 @@ final class WebSocketIPCClientTests: XCTestCase {
         await client.close()
     }
 
+    func testCancellingOverflowRestoreDuringResetPreparationClearsQuarantine() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let resetPreparationGate = SuspensionGate()
+        let client = WebSocketIPCClient(transport: transport)
+        await client.installCheckpointResetPreparationHookForTesting {
+            await resetPreparationGate.wait()
+        }
+        try await establishConfiguredConnection(client, transport: transport)
+        addTeardownBlock { await resetPreparationGate.release() }
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: .v1(sessionID: sessionID, sequence: 60),
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        let token = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: (50...100).map {
+                frame(
+                    sequence: UInt64($0),
+                    timestamp: UInt64($0) * AudioFrame.durationNanos
+                )
+            }
+        )
+        let restoredMessage = checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )
+        let incoming = Task {
+            await client.handleIncoming(.text(restoredMessage))
+        }
+        try await resetPreparationGate.waitUntilEntered()
+
+        await client.cancelCheckpointRestore(token)
+        await resetPreparationGate.release()
+        await incoming.value
+
+        let depth = await client.currentResourceQueueDepth()
+        XCTAssertEqual(depth, 0, "cancelled reset preparation must clear quarantine")
+    }
+
     func testResourceDiagnosticsRemainAvailableAfterAuthenticationBeforeConfiguration() async throws {
         let transport = EpochControlledWebSocketTransport()
         let client = WebSocketIPCClient(transport: transport)
@@ -2802,13 +2929,24 @@ final class WebSocketIPCClientTests: XCTestCase {
     func testConnectCompletesWhenConfigurationFinishesBeforeHandshakePollResumes() async throws {
         let transport = EpochControlledWebSocketTransport()
         let readyBarrier = EventBarrier()
+        let connectTerminalGate = SuspensionGate()
         let completion = CompletionRecorder()
         let client = WebSocketIPCClient(
             transport: transport,
             eventSink: { event in
                 if case .ready = event { await readyBarrier.signal() }
-            }
+            },
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
         )
+        await client.installConnectTerminalSuccessHookForTesting {
+            await connectTerminalGate.wait()
+        }
+        addTeardownBlock {
+            await connectTerminalGate.release()
+            await client.close()
+        }
         let connect = Task(priority: .background) {
             try await client.connect(
                 endpoint: URL(string: "ws://127.0.0.1:1")!,
@@ -2818,7 +2956,8 @@ final class WebSocketIPCClientTests: XCTestCase {
         }
         try await transport.waitForReceiver(generation: 1)
         await transport.deliver(.text(ready()), generation: 1)
-        await readyBarrier.wait()
+        try await readyBarrier.waitUntilSignaled()
+        try await connectTerminalGate.waitUntilEntered()
         let authenticatedState = await client.state
         let completedBeforeConfiguration = await completion.completed
         XCTAssertEqual(authenticatedState, .authenticated)
@@ -2828,8 +2967,16 @@ final class WebSocketIPCClientTests: XCTestCase {
         )
 
         let configuration = try runtimeConfigurationCommand()
+        let sessionID = UUID()
         let configureBaseline = await transport.sentCountValue()
-        let configure = Task { try await client.configure(configuration) }
+        let configureAndStart = Task(priority: .high) {
+            try await client.configure(configuration)
+            try await client.startSession(
+                sessionID: sessionID,
+                meetingTitle: "Race",
+                language: "auto"
+            )
+        }
         try await assertConfigureRuntimeSent(
             after: configureBaseline,
             transport: transport
@@ -2840,8 +2987,24 @@ final class WebSocketIPCClientTests: XCTestCase {
             .text(#"{"protocol_version":1,"type":"config_applied","config_revision":1}"#),
             generation: 1
         )
-        try await configure.value
+        let heartbeatMessage = try await transport.waitForSentMessage(
+            after: configureBaseline + 2
+        )
+        let heartbeatObject = try XCTUnwrap(textObjects([heartbeatMessage]).first)
+        XCTAssertEqual(heartbeatObject["type"] as? String, "heartbeat")
+        let heartbeatID = try XCTUnwrap(heartbeatObject["heartbeat_id"] as? String)
+        let completedWithPendingStart = await completion.completed
+        XCTAssertFalse(
+            completedWithPendingStart,
+            "the race setup requires connect to finish after start owns its barrier"
+        )
+        await connectTerminalGate.release()
         try await connect.value
+        await transport.deliver(
+            .text(heartbeatAck(heartbeatID)),
+            generation: 1
+        )
+        try await configureAndStart.value
         let completedAfterConfiguration = await completion.completed
         XCTAssertTrue(
             completedAfterConfiguration,
@@ -3168,17 +3331,46 @@ private actor CompletionRecorder {
 
 private actor EventBarrier {
     private var signaled = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var hasSignaled: Bool { signaled }
 
     func signal() {
         signaled = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
     }
 
+    func waitUntilSignaled() async throws {
+        for _ in 0..<1_000 {
+            if signaled { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+}
+
+private actor SuspensionGate {
+    private var entered = false
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
     func wait() async {
-        if signaled { return }
-        await withCheckedContinuation { waiters.append($0) }
+        entered = true
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func waitUntilEntered() async throws {
+        for _ in 0..<1_000 {
+            if entered { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+
+    func release() {
+        released = true
+        let continuation = continuation
+        self.continuation = nil
+        continuation?.resume()
     }
 }
 
@@ -3269,6 +3461,95 @@ private actor EpochControlledWebSocketTransport: WebSocketTransporting {
     }
     func failNextSend() { shouldFailNextSend = true }
     func cancelNextSend() { shouldCancelNextSend = true }
+}
+
+private actor FirstCloseBlockingEpochTransport: WebSocketTransporting {
+    private var generation = 0
+    private var connectCount = 0
+    private var closeCount = 0
+    private var sent: [WebSocketTransportMessage] = []
+    private var incoming: [Int: [WebSocketTransportMessage]] = [:]
+    private var receivers: [Int: [CheckedContinuation<WebSocketTransportMessage, Error>]] = [:]
+    private var firstCloseStarted = false
+    private var firstCloseReleased = false
+    private var firstCloseContinuation: CheckedContinuation<Void, Never>?
+
+    func connect(endpoint _: URL, sessionToken _: Data) async throws {
+        generation += 1
+        connectCount += 1
+    }
+
+    func send(_ message: WebSocketTransportMessage) async throws {
+        sent.append(message)
+    }
+
+    func receive() async throws -> WebSocketTransportMessage {
+        let receiveGeneration = generation
+        if var queued = incoming[receiveGeneration], !queued.isEmpty {
+            let message = queued.removeFirst()
+            incoming[receiveGeneration] = queued
+            return message
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            receivers[receiveGeneration, default: []].append(continuation)
+        }
+    }
+
+    func close() async {
+        closeCount += 1
+        let pending = receivers.values.flatMap { $0 }
+        receivers.removeAll()
+        pending.forEach { $0.resume(throwing: WebSocketTransportError.closed) }
+        guard closeCount == 1 else { return }
+        firstCloseStarted = true
+        guard !firstCloseReleased else { return }
+        await withCheckedContinuation { firstCloseContinuation = $0 }
+    }
+
+    func deliver(_ message: WebSocketTransportMessage, generation: Int) {
+        guard var pending = receivers[generation], !pending.isEmpty else {
+            incoming[generation, default: []].append(message)
+            return
+        }
+        let continuation = pending.removeFirst()
+        receivers[generation] = pending
+        continuation.resume(returning: message)
+    }
+
+    func clearSent() { sent.removeAll(keepingCapacity: true) }
+
+    func waitForSentCount(_ expected: Int) async throws {
+        for _ in 0..<1_000 {
+            if sent.count >= expected { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+
+    func waitForConnectCount(_ expected: Int) async throws {
+        for _ in 0..<1_000 {
+            if connectCount >= expected { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+
+    func waitForFirstCloseStarted() async throws {
+        for _ in 0..<1_000 {
+            if firstCloseStarted { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+
+    func releaseFirstClose() {
+        firstCloseReleased = true
+        let continuation = firstCloseContinuation
+        firstCloseContinuation = nil
+        continuation?.resume()
+    }
+
+    func closeCountValue() -> Int { closeCount }
 }
 
 private actor BlockedConnectWebSocketTransport: WebSocketTransporting {
