@@ -61,7 +61,10 @@ public actor WebSocketIPCClient {
     private var heartbeatRecoveryRequested = false
     private var pendingResume: PendingResume?
     private var pendingSessionStart: PendingSessionStart?
+    private var closeOperations: Set<UUID> = []
     private var serverRejectionCode: String?
+
+    private var isClosing: Bool { !closeOperations.isEmpty }
 
     public private(set) var state: IPCClientState = .disconnected
     public private(set) var checkpoint: CheckpointMessage?
@@ -167,6 +170,11 @@ public actor WebSocketIPCClient {
         meetingTitle: String,
         language: String
     ) async throws {
+        guard !isClosing else {
+            throw WebSocketIPCClientError.serverRejected(
+                "session_start_transport_lost"
+            )
+        }
         guard pendingSessionStart == nil else {
             throw WebSocketIPCClientError.serverRejected(
                 "session_start_already_pending"
@@ -356,6 +364,9 @@ public actor WebSocketIPCClient {
     }
 
     public func close() async {
+        let closeOperationID = UUID()
+        closeOperations.insert(closeOperationID)
+        defer { closeOperations.remove(closeOperationID) }
         receiveTask?.cancel()
         receiveTask = nil
         coalescingTask?.cancel()

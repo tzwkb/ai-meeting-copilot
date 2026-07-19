@@ -490,6 +490,74 @@ final class WebSocketIPCClientTests: XCTestCase {
         await closing.value
     }
 
+    func testSessionStartRejectsNewStartsUntilEveryInFlightCloseCompletes() async throws {
+        let transport = BlockingCloseWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let firstClose = Task { await client.close() }
+        try await transport.waitForCloseCount(1)
+        let secondClose = Task { await client.close() }
+        try await transport.waitForCloseCount(2)
+
+        let firstStart = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "During two closes",
+                language: "auto"
+            )
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        var sent = await transport.sent
+        var objects = try textObjects(sent)
+        let firstInjectedHeartbeat = objects.last?["heartbeat_id"] as? String ?? "late-1"
+        await client.handleIncoming(.text(heartbeatAck(firstInjectedHeartbeat)))
+        do {
+            try await firstStart.value
+            XCTFail("start must fail while close is in flight")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("session_start_transport_lost")
+            )
+        }
+        XCTAssertTrue(sent.isEmpty)
+
+        await transport.releaseClose()
+        await firstClose.value
+
+        let secondStart = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "During remaining close",
+                language: "auto"
+            )
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        sent = await transport.sent
+        objects = try textObjects(sent)
+        let secondInjectedHeartbeat = objects.last?["heartbeat_id"] as? String ?? "late-2"
+        await client.handleIncoming(.text(heartbeatAck(secondInjectedHeartbeat)))
+        do {
+            try await secondStart.value
+            XCTFail("one completed close must not clear another close's gate")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("session_start_transport_lost")
+            )
+        }
+        XCTAssertTrue(sent.isEmpty)
+
+        await transport.releaseClose()
+        await secondClose.value
+        let state = await client.state
+        XCTAssertEqual(state, .disconnected)
+    }
+
     func testConfigurationSurfacesServerRejectionWithoutWaitingForTimeout() async throws {
         let transport = RecordingWebSocketTransport()
         let client = WebSocketIPCClient(transport: transport)
@@ -1011,19 +1079,19 @@ private actor SendFailureThenReceiveFailureTransport: WebSocketTransporting {
 
 private actor BlockingCloseWebSocketTransport: WebSocketTransporting {
     private(set) var sent: [WebSocketTransportMessage] = []
-    private var closeStarted = false
+    private(set) var closeCount = 0
     private var closeStartWaiters: [CheckedContinuation<Void, Never>] = []
-    private var closeContinuation: CheckedContinuation<Void, Never>?
+    private var closeContinuations: [CheckedContinuation<Void, Never>] = []
 
     func connect(endpoint: URL, sessionToken: Data) async throws {}
     func send(_ message: WebSocketTransportMessage) async throws { sent.append(message) }
     func receive() async throws -> WebSocketTransportMessage { throw WebSocketTransportError.closed }
 
     func close() async {
-        closeStarted = true
+        closeCount += 1
         closeStartWaiters.forEach { $0.resume() }
         closeStartWaiters.removeAll()
-        await withCheckedContinuation { closeContinuation = $0 }
+        await withCheckedContinuation { closeContinuations.append($0) }
     }
 
     func waitForSentCount(_ expectedCount: Int) async throws {
@@ -1035,12 +1103,20 @@ private actor BlockingCloseWebSocketTransport: WebSocketTransporting {
     }
 
     func waitForCloseStarted() async {
-        if closeStarted { return }
+        if closeCount > 0 { return }
         await withCheckedContinuation { closeStartWaiters.append($0) }
     }
 
     func releaseClose() {
-        closeContinuation?.resume()
-        closeContinuation = nil
+        guard !closeContinuations.isEmpty else { return }
+        closeContinuations.removeFirst().resume()
+    }
+
+    func waitForCloseCount(_ expectedCount: Int) async throws {
+        for _ in 0..<1_000 {
+            if closeCount >= expectedCount { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
     }
 }
