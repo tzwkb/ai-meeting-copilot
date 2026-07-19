@@ -7,6 +7,39 @@ final class KnowledgeRootIdentityControllerTests: XCTestCase {
     private let volumeA = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
     private let volumeB = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
 
+    func testFileStoreRoundTripsWithPrivateMacOSPermissions() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            UUID().uuidString,
+            isDirectory: true
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("knowledge-roots.json")
+        let store = FileKnowledgeRootIdentityStore(fileURL: fileURL)
+        let record = StoredKnowledgeRootIdentity(
+            rootUUID: UUID(),
+            volumeUUID: volumeA,
+            identityKind: .launchFallback,
+            identityProofSHA256: String(repeating: "a", count: 64),
+            canonicalPathSHA256: String(repeating: "b", count: 64),
+            canonicalPath: "/vault",
+            bookmarkData: Data("bookmark".utf8)
+        )
+
+        try store.save([record])
+
+        XCTAssertEqual(try store.load(), [record])
+        let directoryMode = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions]
+                as? NSNumber
+        )
+        let fileMode = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: fileURL.path)[.posixPermissions]
+                as? NSNumber
+        )
+        XCTAssertEqual(directoryMode.intValue & 0o777, 0o700)
+        XCTAssertEqual(fileMode.intValue & 0o777, 0o600)
+    }
+
     func testStableDocumentIdentitySurvivesRestartAndSameVolumeMove() throws {
         let store = MemoryIdentityStore()
         let resolver = FakeRootResolver(volume: volumeA, documentIdentifier: "document-7")

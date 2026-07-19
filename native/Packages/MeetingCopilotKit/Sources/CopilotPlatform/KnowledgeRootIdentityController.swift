@@ -176,12 +176,22 @@ public final class FileKnowledgeRootIdentityStore: KnowledgeRootIdentityStoring,
     public func save(_ records: [StoredKnowledgeRootIdentity]) throws {
         lock.lock()
         defer { lock.unlock() }
+        let directory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: directory.path
         )
         let data = try JSONEncoder().encode(records)
-        try data.write(to: fileURL, options: [.atomic, .completeFileProtection])
+        try data.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: fileURL.path
+        )
     }
 }
 
