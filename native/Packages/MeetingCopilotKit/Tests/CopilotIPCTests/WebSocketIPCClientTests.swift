@@ -62,14 +62,24 @@ final class WebSocketIPCClientTests: XCTestCase {
         let heartbeatID = try XCTUnwrap(
             textObjects(sent)[1]["heartbeat_id"] as? String
         )
+        let completion = CompletionRecorder()
+        let completionObserver = Task {
+            do {
+                try await start.value
+            } catch {}
+            await completion.record()
+        }
 
         await client.handleIncoming(.text(heartbeatAck("periodic-heartbeat")))
         try await Task.sleep(for: .milliseconds(10))
         let sentAfterWrongAck = await transport.sent
+        let completedAfterWrongAck = await completion.completed
         XCTAssertEqual(sentAfterWrongAck.count, 2)
+        XCTAssertFalse(completedAfterWrongAck)
 
         await client.handleIncoming(.text(heartbeatAck(heartbeatID)))
         try await start.value
+        await completionObserver.value
     }
 
     func testSessionStartSurfacesNonTransientErrorImmediately() async throws {
@@ -114,8 +124,10 @@ final class WebSocketIPCClientTests: XCTestCase {
             transport: transport,
             sessionStartTimeout: .milliseconds(20),
             sessionStartPollInterval: .milliseconds(1),
-            sessionStartRetryInterval: .milliseconds(1)
+            sessionStartRetryInterval: .seconds(1)
         )
+        let clock = ContinuousClock()
+        let startedAt = clock.now
 
         do {
             try await client.startSession(
@@ -130,6 +142,7 @@ final class WebSocketIPCClientTests: XCTestCase {
                 .serverRejected("knowledge_index_start_timeout")
             )
         }
+        XCTAssertLessThan(startedAt.duration(to: clock.now), .milliseconds(200))
         do {
             try await client.sendAudioFrame(frame(sequence: 0, timestamp: 0))
             XCTFail("timed-out start must not activate audio")
@@ -233,19 +246,32 @@ final class WebSocketIPCClientTests: XCTestCase {
                 language: "auto"
             )
         }
-
-        try await waitForSentCount(2, transport: transport)
-        var messages = try textObjects(await transport.sent)
-        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
-        await client.handleIncoming(.text(heartbeatAck(
-            try XCTUnwrap(messages[1]["heartbeat_id"] as? String)
-        )))
-        try await waitForSentCount(4, transport: transport)
-        messages = try textObjects(await transport.sent)
-        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
-        await client.handleIncoming(.text(heartbeatAck(
-            try XCTUnwrap(messages[3]["heartbeat_id"] as? String)
-        )))
+        let responder = Task {
+            var nextHeartbeatIndex = 1
+            var responseCount = 0
+            while true {
+                let sent = await transport.sent
+                while nextHeartbeatIndex < sent.count {
+                    guard case let .text(value) = sent[nextHeartbeatIndex],
+                          let object = try? JSONSerialization.jsonObject(
+                            with: Data(value.utf8)
+                          ) as? [String: Any],
+                          let heartbeatID = object["heartbeat_id"] as? String else {
+                        return -1
+                    }
+                    await client.handleIncoming(.text(
+                        #"{"protocol_version":1,"type":"error","code":"knowledge_index_not_ready","message":"Command was rejected.","retryable":false}"#
+                    ))
+                    await client.handleIncoming(.text(
+                        #"{"protocol_version":1,"type":"heartbeat_ack","heartbeat_id":"\#(heartbeatID)","service_monotonic_ns":1}"#
+                    ))
+                    responseCount += 1
+                    nextHeartbeatIndex += 2
+                }
+                if Task.isCancelled { return responseCount }
+                await Task.yield()
+            }
+        }
 
         do {
             try await start.value
@@ -256,8 +282,48 @@ final class WebSocketIPCClientTests: XCTestCase {
                 .serverRejected("knowledge_index_start_timeout")
             )
         }
+        responder.cancel()
+        let responseCount = await responder.value
         let sentCount = await transport.sent.count
+        XCTAssertEqual(responseCount, sentCount / 2)
         XCTAssertLessThanOrEqual(sentCount, 6)
+    }
+
+    func testSessionStartCapsReadinessRetrySleepToRemainingDeadline() async throws {
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .milliseconds(40),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .seconds(1)
+        )
+        let clock = ContinuousClock()
+        let startedAt = clock.now
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        let messages = try textObjects(await transport.sent)
+        let heartbeatID = try XCTUnwrap(
+            messages[1]["heartbeat_id"] as? String
+        )
+        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
+        await client.handleIncoming(.text(heartbeatAck(heartbeatID)))
+
+        do {
+            try await start.value
+            XCTFail("readiness rejection should time out")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("knowledge_index_start_timeout")
+            )
+        }
+        XCTAssertLessThan(startedAt.duration(to: clock.now), .milliseconds(200))
     }
 
     func testSessionStartPreservesCancellationThrownBySend() async throws {
@@ -301,6 +367,127 @@ final class WebSocketIPCClientTests: XCTestCase {
                 .serverRejected("session_start_transport_lost")
             )
         }
+    }
+
+    func testSessionStartSendFailureSuppressesLaterReceiveRecoveryUntilLifecycleReset() async throws {
+        let transport = SendFailureThenReceiveFailureTransport()
+        let recovery = RecoveryRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            recoveryHandler: { reason in await recovery.record(reason) },
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        try await client.connect(
+            endpoint: try XCTUnwrap(URL(string: "ws://127.0.0.1:8765")),
+            sessionToken: Data([1])
+        )
+        await transport.waitForBlockedReceive()
+
+        do {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+            XCTFail("transport send failure should reject the start")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("session_start_transport_lost")
+            )
+        }
+
+        await transport.failReceive()
+        await transport.waitForDeliveredReceiveFailure()
+        try await Task.sleep(for: .milliseconds(10))
+        let beforeReset = await recovery.reasons
+        XCTAssertTrue(beforeReset.isEmpty)
+
+        await client.close()
+        await client.handleIncoming(.binary(Data([1])))
+        let afterReset = await recovery.reasons
+        XCTAssertEqual(afterReset, [.protocolViolation])
+    }
+
+    func testSessionStartRejectsConcurrentStartWithoutReplacingOwner() async throws {
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .milliseconds(200),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let first = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "First",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        let firstMessages = try textObjects(await transport.sent)
+        let firstHeartbeat = try XCTUnwrap(
+            firstMessages[1]["heartbeat_id"] as? String
+        )
+
+        do {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Second",
+                language: "auto"
+            )
+            XCTFail("a concurrent start should be rejected")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("session_start_already_pending")
+            )
+        }
+        let sentAfterSecond = await transport.sent
+        XCTAssertEqual(sentAfterSecond.count, 2)
+
+        await client.handleIncoming(.text(heartbeatAck(firstHeartbeat)))
+        try await first.value
+    }
+
+    func testSessionStartCloseInvalidatesOwnerBeforeLateMatchingAck() async throws {
+        let transport = BlockingCloseWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await transport.waitForSentCount(2)
+        let messages = try textObjects(await transport.sent)
+        let heartbeatID = try XCTUnwrap(
+            messages[1]["heartbeat_id"] as? String
+        )
+
+        let closing = Task { await client.close() }
+        await transport.waitForCloseStarted()
+        await client.handleIncoming(.text(heartbeatAck(heartbeatID)))
+        do {
+            try await start.value
+            XCTFail("late ACK must not accept a start invalidated by close")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("knowledge_index_start_timeout")
+            )
+        }
+
+        await transport.releaseClose()
+        await closing.value
     }
 
     func testConfigurationSurfacesServerRejectionWithoutWaitingForTimeout() async throws {
@@ -734,6 +921,11 @@ private actor EventRecorder {
     func record(_ event: ServerEvent) { events.append(event) }
 }
 
+private actor CompletionRecorder {
+    private(set) var completed = false
+    func record() { completed = true }
+}
+
 private actor RecordingWebSocketTransport: WebSocketTransporting {
     private(set) var sent: [WebSocketTransportMessage] = []
     private(set) var closeCount = 0
@@ -759,4 +951,96 @@ private actor FailureOnSendWebSocketTransport: WebSocketTransporting {
     }
     func receive() async throws -> WebSocketTransportMessage { throw WebSocketTransportError.closed }
     func close() async {}
+}
+
+private actor SendFailureThenReceiveFailureTransport: WebSocketTransporting {
+    private var sendCount = 0
+    private var receiveCount = 0
+    private var blockedReceive = false
+    private var receiveContinuation: CheckedContinuation<WebSocketTransportMessage, Error>?
+    private var receiveWaiters: [CheckedContinuation<Void, Never>] = []
+    private var failureDelivered = false
+    private var failureWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func connect(endpoint: URL, sessionToken: Data) async throws {}
+
+    func send(_ message: WebSocketTransportMessage) async throws {
+        sendCount += 1
+        if sendCount > 1 { throw WebSocketTransportError.closed }
+    }
+
+    func receive() async throws -> WebSocketTransportMessage {
+        receiveCount += 1
+        if receiveCount == 1 {
+            return .text(
+                #"{"protocol_version":1,"type":"ready","service_version":"test"}"#
+            )
+        }
+        blockedReceive = true
+        receiveWaiters.forEach { $0.resume() }
+        receiveWaiters.removeAll()
+        do {
+            return try await withCheckedThrowingContinuation { continuation in
+                receiveContinuation = continuation
+            }
+        } catch {
+            failureDelivered = true
+            failureWaiters.forEach { $0.resume() }
+            failureWaiters.removeAll()
+            throw error
+        }
+    }
+
+    func close() async {}
+
+    func waitForBlockedReceive() async {
+        if blockedReceive { return }
+        await withCheckedContinuation { receiveWaiters.append($0) }
+    }
+
+    func failReceive() {
+        receiveContinuation?.resume(throwing: WebSocketTransportError.closed)
+        receiveContinuation = nil
+    }
+
+    func waitForDeliveredReceiveFailure() async {
+        if failureDelivered { return }
+        await withCheckedContinuation { failureWaiters.append($0) }
+    }
+}
+
+private actor BlockingCloseWebSocketTransport: WebSocketTransporting {
+    private(set) var sent: [WebSocketTransportMessage] = []
+    private var closeStarted = false
+    private var closeStartWaiters: [CheckedContinuation<Void, Never>] = []
+    private var closeContinuation: CheckedContinuation<Void, Never>?
+
+    func connect(endpoint: URL, sessionToken: Data) async throws {}
+    func send(_ message: WebSocketTransportMessage) async throws { sent.append(message) }
+    func receive() async throws -> WebSocketTransportMessage { throw WebSocketTransportError.closed }
+
+    func close() async {
+        closeStarted = true
+        closeStartWaiters.forEach { $0.resume() }
+        closeStartWaiters.removeAll()
+        await withCheckedContinuation { closeContinuation = $0 }
+    }
+
+    func waitForSentCount(_ expectedCount: Int) async throws {
+        for _ in 0..<1_000 {
+            if sent.count >= expectedCount { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
+    }
+
+    func waitForCloseStarted() async {
+        if closeStarted { return }
+        await withCheckedContinuation { closeStartWaiters.append($0) }
+    }
+
+    func releaseClose() {
+        closeContinuation?.resume()
+        closeContinuation = nil
+    }
 }

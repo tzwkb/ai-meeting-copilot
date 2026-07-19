@@ -30,6 +30,7 @@ public typealias IPCRecoveryHandler = @Sendable (IPCRecoveryReason) async -> Voi
 
 public actor WebSocketIPCClient {
     private struct PendingSessionStart: Sendable {
+        let operationID: UUID
         let sessionID: UUID
         let heartbeatID: String
         var acknowledged = false
@@ -166,13 +167,34 @@ public actor WebSocketIPCClient {
         meetingTitle: String,
         language: String
     ) async throws {
+        guard pendingSessionStart == nil else {
+            throw WebSocketIPCClientError.serverRejected(
+                "session_start_already_pending"
+            )
+        }
+        let operationID = UUID()
+        pendingSessionStart = PendingSessionStart(
+            operationID: operationID,
+            sessionID: sessionID,
+            heartbeatID: ""
+        )
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: sessionStartTimeout)
-        defer { pendingSessionStart = nil }
+        defer {
+            if pendingSessionStart?.operationID == operationID {
+                pendingSessionStart = nil
+            }
+        }
         while clock.now < deadline {
             try Task.checkCancellation()
+            guard pendingSessionStart?.operationID == operationID else {
+                throw WebSocketIPCClientError.serverRejected(
+                    "knowledge_index_start_timeout"
+                )
+            }
             let heartbeatID = UUID().uuidString.lowercased()
             pendingSessionStart = PendingSessionStart(
+                operationID: operationID,
                 sessionID: sessionID,
                 heartbeatID: heartbeatID
             )
@@ -189,13 +211,16 @@ public actor WebSocketIPCClient {
             } catch let error as CancellationError {
                 throw error
             } catch {
+                await requestRecovery(.transportClosed)
                 throw WebSocketIPCClientError.serverRejected(
                     "session_start_transport_lost"
                 )
             }
+            var retryAfterReadinessRejection = false
             while clock.now < deadline {
                 try Task.checkCancellation()
-                guard let pending = pendingSessionStart else {
+                guard let pending = pendingSessionStart,
+                      pending.operationID == operationID else {
                     throw WebSocketIPCClientError.serverRejected(
                         "knowledge_index_start_timeout"
                     )
@@ -212,11 +237,15 @@ public actor WebSocketIPCClient {
                 }
                 if pending.acknowledged {
                     if pending.errorCodes.isEmpty { return }
+                    retryAfterReadinessRejection = true
                     break
                 }
                 try await Task.sleep(for: sessionStartPollInterval)
             }
-            try await Task.sleep(for: sessionStartRetryInterval)
+            guard retryAfterReadinessRejection else { break }
+            let remaining = clock.now.duration(to: deadline)
+            guard remaining > .zero else { break }
+            try await Task.sleep(for: min(sessionStartRetryInterval, remaining))
         }
         throw WebSocketIPCClientError.serverRejected("knowledge_index_start_timeout")
     }
@@ -332,6 +361,7 @@ public actor WebSocketIPCClient {
         coalescingTask?.cancel()
         coalescingTask = nil
         coalescedEvents.removeAll()
+        pendingSessionStart = nil
         await transport.close()
         await sendWindow?.clear()
         state = .disconnected
@@ -340,7 +370,6 @@ public actor WebSocketIPCClient {
         heartbeatRecoveryRequested = false
         sessionPaused = false
         pendingResume = nil
-        pendingSessionStart = nil
         serverRejectionCode = nil
     }
 
