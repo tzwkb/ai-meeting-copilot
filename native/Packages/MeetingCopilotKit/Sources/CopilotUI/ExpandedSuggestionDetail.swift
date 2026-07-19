@@ -14,11 +14,6 @@ public struct ExpandedSuggestionDetail: View {
                 Text("Evidence & context")
                     .font(.system(.headline, design: .rounded, weight: .bold))
                 Spacer()
-                Button("Collapse", systemImage: "chevron.up") {
-                    model.toggleExpanded()
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Hide suggestion details")
             }
             Divider().overlay(Palette.border)
             if model.state.externalSources.isEmpty {

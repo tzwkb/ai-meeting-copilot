@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 final class OverlayWindowController: NSWindowController, NSWindowDelegate {
     private let frameName = "meeting-copilot.overlay.frame.v1"
+    private var presentedWindows: [ObjectIdentifier: WeakWindowReference] = [:]
+    private var presentationOrder: [ObjectIdentifier] = []
 
     init(model: SuggestionOverlayModel) {
         let panel = NSPanel(
@@ -27,11 +29,27 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
         panel.contentView = NSHostingView(rootView: SuggestionOverlayView(model: model))
         super.init(window: panel)
         panel.delegate = self
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(nonOverlayWindowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(nonOverlayWindowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
         restoreAndClampFrame()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     func toggleVisibility() {
@@ -40,12 +58,80 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
             window.orderOut(nil)
         } else {
             showWindow(nil)
-            window.orderFrontRegardless()
+            orderOverlayForCurrentPresentation()
         }
     }
 
     func windowDidMove(_: Notification) { persistFrame() }
     func windowDidResize(_: Notification) { persistFrame() }
+
+    @objc private func nonOverlayWindowDidBecomeKey(_ notification: Notification) {
+        guard
+            let overlayWindow = window,
+            let presentedWindow = notification.object as? NSWindow,
+            presentedWindow !== overlayWindow
+        else { return }
+
+        let identifier = ObjectIdentifier(presentedWindow)
+        presentedWindows[identifier] = WeakWindowReference(presentedWindow)
+        presentationOrder.removeAll { $0 == identifier }
+        presentationOrder.append(identifier)
+        overlayWindow.level = .normal
+
+        if presentedWindow.isVisible {
+            if overlayWindow.isVisible {
+                overlayWindow.order(.below, relativeTo: presentedWindow.windowNumber)
+            }
+            presentedWindow.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc private func nonOverlayWindowWillClose(_ notification: Notification) {
+        guard let presentedWindow = notification.object as? NSWindow else { return }
+        let identifier = ObjectIdentifier(presentedWindow)
+        guard presentedWindows.removeValue(forKey: identifier) != nil else { return }
+        presentationOrder.removeAll { $0 == identifier }
+
+        guard frontmostPresentedWindow != nil else {
+            window?.level = .floating
+            return
+        }
+        orderOverlayForCurrentPresentation()
+    }
+
+    private func orderOverlayForCurrentPresentation() {
+        guard let overlayWindow = window else { return }
+        guard let presentedWindow = frontmostPresentedWindow else {
+            overlayWindow.level = .floating
+            if overlayWindow.isVisible {
+                overlayWindow.orderFrontRegardless()
+            }
+            return
+        }
+
+        overlayWindow.level = .normal
+        if presentedWindow.isVisible {
+            if overlayWindow.isVisible {
+                overlayWindow.order(.below, relativeTo: presentedWindow.windowNumber)
+            }
+            presentedWindow.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private var frontmostPresentedWindow: NSWindow? {
+        while let identifier = presentationOrder.last {
+            guard
+                let presentedWindow = presentedWindows[identifier]?.window,
+                presentedWindow.isVisible
+            else {
+                presentedWindows.removeValue(forKey: identifier)
+                presentationOrder.removeLast()
+                continue
+            }
+            return presentedWindow
+        }
+        return nil
+    }
 
     private func restoreAndClampFrame() {
         guard let window else { return }
@@ -66,5 +152,13 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
 
     private func persistFrame() {
         window?.saveFrame(usingName: frameName)
+    }
+}
+
+private final class WeakWindowReference {
+    weak var window: NSWindow?
+
+    init(_ window: NSWindow) {
+        self.window = window
     }
 }

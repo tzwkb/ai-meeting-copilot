@@ -71,6 +71,7 @@ targets:
     platform: macOS
     sources:
       - App/MeetingRuntimeController.swift
+      - App/OverlayWindowController.swift
       - AppTests
     dependencies:
       - package: MeetingCopilotKit

@@ -5,8 +5,21 @@ final class MeetingCopilotUITests: XCTestCase {
     func testCompactAndExpandedStatesAreAccessible() {
         let app = launch(state: "long-zh")
         XCTAssertTrue(app.groups["suggestion-overlay"].waitForExistence(timeout: 5))
-        app.buttons["Show suggestion details"].click()
+        let showDetails = app.buttons["Show suggestion details"]
+        let hideDetails = app.buttons["Hide suggestion details"]
+        XCTAssertTrue(showDetails.waitForExistence(timeout: 2))
+        XCTAssertFalse(hideDetails.exists)
+
+        showDetails.click()
+
         XCTAssertTrue(app.groups["suggestion-details"].waitForExistence(timeout: 2))
+        XCTAssertTrue(hideDetails.waitForExistence(timeout: 2))
+        XCTAssertTrue(showDetails.waitForNonExistence(timeout: 2))
+
+        hideDetails.click()
+
+        XCTAssertTrue(showDetails.waitForExistence(timeout: 2))
+        XCTAssertTrue(hideDetails.waitForNonExistence(timeout: 2))
     }
 
     func testLongChineseAndEnglishDraftsWrapWithoutHidingDetailsButton() {

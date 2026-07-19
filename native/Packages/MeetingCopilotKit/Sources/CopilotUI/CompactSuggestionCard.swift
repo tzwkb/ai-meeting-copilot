@@ -129,12 +129,18 @@ public struct CompactSuggestionCard: View {
                         .foregroundStyle(Palette.warning)
                 }
                 Spacer()
-                Button("Details", systemImage: "chevron.down") {
+                Button(
+                    model.isExpanded ? "Collapse" : "Details",
+                    systemImage: model.isExpanded ? "chevron.up" : "chevron.down"
+                ) {
                     model.toggleExpanded()
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Palette.primaryText)
-                .accessibilityLabel("Show suggestion details")
+                .accessibilityLabel(
+                    model.isExpanded ? "Hide suggestion details" : "Show suggestion details"
+                )
+                .accessibilityIdentifier("suggestion-details-toggle")
             }
             HStack(spacing: 8) {
                 switch model.controlStatus {
