@@ -16,7 +16,12 @@ public enum MeetingControlStatus: String, Equatable, Sendable {
 @Observable
 public final class SuggestionOverlayModel {
     public private(set) var state: SuggestionState
-    public var isExpanded: Bool
+    public var isExpanded: Bool {
+        didSet {
+            guard isExpanded != oldValue else { return }
+            expansionStateAction?(isExpanded)
+        }
+    }
     public var opacity: Double
     public var captureScope: CaptureScope
     public var captureStatus: CaptureDisplayStatus
@@ -27,6 +32,8 @@ public final class SuggestionOverlayModel {
     @ObservationIgnored private var endAction: (@MainActor @Sendable () -> Void)?
     @ObservationIgnored private var forceGenerateAction: (@MainActor @Sendable () -> Void)?
     @ObservationIgnored private var languageAction: (@MainActor @Sendable (AnswerLanguage) -> Void)?
+    @ObservationIgnored
+    private var expansionStateAction: (@MainActor @Sendable (Bool) -> Void)?
 
     public init(
         state: SuggestionState = SuggestionState(),
@@ -52,6 +59,12 @@ public final class SuggestionOverlayModel {
 
     public func toggleExpanded() {
         isExpanded.toggle()
+    }
+
+    public func configureExpansionStateAction(
+        _ action: (@MainActor @Sendable (Bool) -> Void)?
+    ) {
+        expansionStateAction = action
     }
 
     public func configureMeetingActions(

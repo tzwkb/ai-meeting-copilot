@@ -7,8 +7,34 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
     private let frameName = "meeting-copilot.overlay.frame.v1"
     private var presentedWindows: [ObjectIdentifier: WeakWindowReference] = [:]
     private var presentationOrder: [ObjectIdentifier] = []
+    private let visibleFrameProvider: (NSWindow) -> NSRect?
+    private let reduceMotionProvider: () -> Bool
+    private let frameApplier: (NSWindow, NSRect, Bool) -> Void
 
-    init(model: SuggestionOverlayModel) {
+    private enum OverlayLayout {
+        static let compactHeight: CGFloat = 260
+        static let expandedHeight: CGFloat = 560
+    }
+
+    init(
+        model: SuggestionOverlayModel,
+        visibleFrameProvider: @escaping (NSWindow) -> NSRect? = { window in
+            let screen = window.screen
+                ?? NSScreen.screens.first { $0.visibleFrame.intersects(window.frame) }
+                ?? NSScreen.main
+                ?? NSScreen.screens.first
+            return screen?.visibleFrame
+        },
+        reduceMotionProvider: @escaping () -> Bool = {
+            NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        },
+        frameApplier: @escaping (NSWindow, NSRect, Bool) -> Void = { window, frame, animate in
+            window.setFrame(frame, display: true, animate: animate)
+        }
+    ) {
+        self.visibleFrameProvider = visibleFrameProvider
+        self.reduceMotionProvider = reduceMotionProvider
+        self.frameApplier = frameApplier
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 540, height: 320),
             styleMask: [.titled, .closable, .resizable, .fullSizeContentView, .nonactivatingPanel],
@@ -28,6 +54,9 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
         panel.isOpaque = false
         panel.contentView = NSHostingView(rootView: SuggestionOverlayView(model: model))
         super.init(window: panel)
+        model.configureExpansionStateAction { [weak self] isExpanded in
+            self?.applyLayout(isExpanded: isExpanded)
+        }
         panel.delegate = self
         NotificationCenter.default.addObserver(
             self,
@@ -42,6 +71,7 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
             object: nil
         )
         restoreAndClampFrame()
+        applyLayout(isExpanded: model.isExpanded, animated: false)
     }
 
     required init?(coder: NSCoder) {
@@ -138,16 +168,34 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
         if !window.setFrameUsingName(frameName) {
             window.center()
         }
-        let targetScreen = NSScreen.screens.first { $0.visibleFrame.intersects(window.frame) }
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let visible = targetScreen?.visibleFrame else { return }
+        guard let visible = visibleFrame(for: window) else { return }
         var frame = window.frame
         frame.size.width = min(max(frame.width, window.minSize.width), visible.width)
         frame.size.height = min(max(frame.height, window.minSize.height), visible.height)
         frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
         frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
         window.setFrame(frame, display: false)
+    }
+
+    private func applyLayout(isExpanded: Bool, animated: Bool? = nil) {
+        guard let window, let visible = visibleFrame(for: window) else { return }
+        let targetHeight = min(
+            isExpanded ? OverlayLayout.expandedHeight : OverlayLayout.compactHeight,
+            visible.height
+        )
+        let previousTop = window.frame.maxY
+        var frame = window.frame
+        frame.size.height = targetHeight
+        frame.origin.y = previousTop - targetHeight
+        frame.origin.x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+        frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+
+        let shouldAnimate = animated ?? (window.isVisible && !reduceMotionProvider())
+        frameApplier(window, frame, shouldAnimate)
+    }
+
+    private func visibleFrame(for window: NSWindow) -> NSRect? {
+        visibleFrameProvider(window)
     }
 
     private func persistFrame() {

@@ -4,6 +4,126 @@ import XCTest
 
 @MainActor
 final class OverlayWindowControllerTests: XCTestCase {
+    func testExpansionChangesHeightWhilePreservingTopAndWidth() throws {
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(model: model)
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        let visible = try XCTUnwrap(window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame)
+        let start = NSRect(
+            x: visible.midX - 270,
+            y: visible.maxY - 260,
+            width: 540,
+            height: 260
+        )
+        window.setFrame(start, display: false)
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(window.frame.height, min(560, visible.height), accuracy: 1)
+        XCTAssertEqual(window.frame.width, start.width, accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, start.maxY, accuracy: 1)
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(window.frame.height, min(260, visible.height), accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, start.maxY, accuracy: 1)
+    }
+
+    func testHiddenOverlayResizesWithoutBecomingVisible() throws {
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(model: model)
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        let visible = try XCTUnwrap(window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame)
+        XCTAssertFalse(window.isVisible)
+
+        model.isExpanded = true
+
+        XCTAssertFalse(window.isVisible)
+        XCTAssertEqual(window.frame.height, min(560, visible.height), accuracy: 1)
+    }
+
+    func testRepeatedExpansionValueDoesNotReapplyLayout() throws {
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(model: model)
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        var manualFrame = window.frame
+        manualFrame.size.height = 300
+        window.setFrame(manualFrame, display: false)
+
+        model.isExpanded = false
+
+        XCTAssertEqual(window.frame.height, 300, accuracy: 1)
+    }
+
+    func testExpansionCapsHeightToActiveVisibleFrame() throws {
+        let activeVisible = NSRect(x: 100, y: 100, width: 600, height: 320)
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            visibleFrameProvider: { _ in activeVisible }
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        window.setFrame(
+            NSRect(x: 130, y: activeVisible.maxY - 260, width: 540, height: 260),
+            display: false
+        )
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(window.frame.height, activeVisible.height, accuracy: 1)
+        XCTAssertEqual(window.frame.maxY, activeVisible.maxY, accuracy: 1)
+    }
+
+    func testVisibleOverlaySkipsAnimationWhenReduceMotionIsEnabled() throws {
+        var appliedAnimations: [Bool] = []
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            reduceMotionProvider: { true },
+            frameApplier: { window, frame, animate in
+                appliedAnimations.append(animate)
+                window.setFrame(frame, display: true, animate: false)
+            }
+        )
+        defer { controller.close() }
+
+        controller.showWindow(nil)
+        XCTAssertTrue(try XCTUnwrap(controller.window).isVisible)
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(appliedAnimations.last, false)
+    }
+
+    func testVisibleOverlayAnimatesWhenReduceMotionIsDisabled() throws {
+        var appliedAnimations: [Bool] = []
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            reduceMotionProvider: { false },
+            frameApplier: { window, frame, animate in
+                appliedAnimations.append(animate)
+                window.setFrame(frame, display: true, animate: false)
+            }
+        )
+        defer { controller.close() }
+
+        controller.showWindow(nil)
+        XCTAssertTrue(try XCTUnwrap(controller.window).isVisible)
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(appliedAnimations.last, true)
+    }
+
     func testNonOverlayWindowBecomingKeyDemotesOverlay() {
         let controller = OverlayWindowController(model: SuggestionOverlayModel())
         let settingsWindow = NSWindow()
