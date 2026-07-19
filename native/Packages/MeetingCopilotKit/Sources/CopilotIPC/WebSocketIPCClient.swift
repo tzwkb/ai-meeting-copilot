@@ -107,6 +107,9 @@ public actor WebSocketIPCClient {
     private var pendingCheckpointResetReplay: PendingCheckpointResetReplay?
     private var activeTransportSendCount = 0
     private var connectionGeneration: UInt64 = 0
+    private var transportGeneration: UInt64? = 0
+    private var externallySendableGeneration: UInt64? = 0
+    private var transportMayBeOpen = false
     private var pendingSessionStart: PendingSessionStart?
     private var closeOperations: Set<UUID> = []
     private var serverRejectionCode: String?
@@ -139,8 +142,10 @@ public actor WebSocketIPCClient {
     }
 
     public func connect(endpoint: URL, sessionToken: Data) async throws {
+        guard !isClosing else { throw CancellationError() }
         connectionGeneration &+= 1
         let generation = connectionGeneration
+        externallySendableGeneration = nil
         receiveTask?.cancel()
         receiveTask = nil
         outstandingHeartbeats.removeAll()
@@ -161,19 +166,40 @@ public actor WebSocketIPCClient {
             let remaining = clock.now.duration(to: connectionDrainDeadline)
             guard remaining > .zero else {
                 state = .recovering
+                transportGeneration = nil
                 throw WebSocketIPCClientError.serverRejected(
                     "connection_drain_timeout"
                 )
             }
             try await Task.sleep(for: min(.milliseconds(1), remaining))
         }
+        if transportMayBeOpen {
+            transportGeneration = nil
+            await transport.close()
+            guard generation == connectionGeneration else { throw CancellationError() }
+            try Task.checkCancellation()
+            transportMayBeOpen = false
+        }
         do {
             try await transport.connect(endpoint: endpoint, sessionToken: sessionToken)
             guard generation == connectionGeneration else { throw CancellationError() }
-            try await send(.hello(clientName: "AI Meeting Copilot", clientVersion: "1"))
+            transportMayBeOpen = true
+            transportGeneration = generation
+            try await sendTransportMessage(
+                .text(codec.encode(.hello(
+                    clientName: "AI Meeting Copilot",
+                    clientVersion: "1"
+                ))),
+                connectionGeneration: generation
+            )
             guard generation == connectionGeneration else { throw CancellationError() }
         } catch {
             if generation == connectionGeneration {
+                transportGeneration = nil
+                externallySendableGeneration = nil
+                await transport.close()
+                guard generation == connectionGeneration else { throw error }
+                transportMayBeOpen = false
                 state = .disconnected
                 pendingSessionStart = nil
             }
@@ -188,11 +214,16 @@ public actor WebSocketIPCClient {
                 pendingSessionStart = nil
                 checkpointRestoreState = nil
                 checkpointRestoreEpochAvailable = true
+                externallySendableGeneration = generation
                 return
             }
             if let serverRejectionCode {
                 state = .recovering
+                transportGeneration = nil
+                externallySendableGeneration = nil
                 await transport.close()
+                guard generation == connectionGeneration else { throw CancellationError() }
+                transportMayBeOpen = false
                 pendingSessionStart = nil
                 throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
             }
@@ -200,7 +231,11 @@ public actor WebSocketIPCClient {
             try? await Task.sleep(for: .milliseconds(10))
         }
         state = .recovering
+        transportGeneration = nil
+        externallySendableGeneration = nil
         await transport.close()
+        guard generation == connectionGeneration else { throw CancellationError() }
+        transportMayBeOpen = false
         pendingSessionStart = nil
         throw WebSocketIPCClientError.handshakeTimeout
     }
@@ -209,20 +244,30 @@ public actor WebSocketIPCClient {
         guard case .configureRuntime = command else {
             throw ControlMessageCodecError.invalidControlMessage
         }
+        let generation = connectionGeneration
         serverRejectionCode = nil
         try await send(command)
         for _ in 0..<1_000 {
+            guard generation == connectionGeneration else { throw CancellationError() }
             if case .configured = state { return }
             if let serverRejectionCode {
                 state = .recovering
+                transportGeneration = nil
+                externallySendableGeneration = nil
                 await transport.close()
+                guard generation == connectionGeneration else { throw CancellationError() }
+                transportMayBeOpen = false
                 throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
             }
             if state == .recovering { break }
             try? await Task.sleep(for: .milliseconds(10))
         }
         state = .recovering
+        transportGeneration = nil
+        externallySendableGeneration = nil
         await transport.close()
+        guard generation == connectionGeneration else { throw CancellationError() }
+        transportMayBeOpen = false
         throw WebSocketIPCClientError.configurationTimeout
     }
 
@@ -261,6 +306,7 @@ public actor WebSocketIPCClient {
 
     public func send(_ command: ClientCommand) async throws {
         let generation = connectionGeneration
+        try ensureExternallySendableGeneration(generation)
         try await sendTransportMessage(
             .text(codec.encode(command)),
             connectionGeneration: generation
@@ -363,6 +409,7 @@ public actor WebSocketIPCClient {
     public func sendAudioFrame(_ frame: AudioFrame) async throws {
         guard let sendWindow else { throw WebSocketIPCClientError.sessionNotActive }
         let generation = connectionGeneration
+        try ensureExternallySendableGeneration(generation)
         let frames = await sendWindow.enqueue(frame)
         try await sendBinaryFrames(frames, connectionGeneration: generation)
     }
@@ -568,12 +615,15 @@ public actor WebSocketIPCClient {
         closeOperations.insert(closeOperationID)
         defer { closeOperations.remove(closeOperationID) }
         connectionGeneration &+= 1
+        transportGeneration = nil
+        externallySendableGeneration = nil
         receiveTask?.cancel()
         receiveTask = nil
         pendingSessionStart = nil
         await deactivateSession()
         checkpointRestoreEpochAvailable = false
         await transport.close()
+        transportMayBeOpen = false
         state = .disconnected
         outstandingHeartbeats.removeAll()
         heartbeatRecoveryRequested = false
@@ -615,6 +665,7 @@ public actor WebSocketIPCClient {
 
     private func requestRecovery(_ reason: IPCRecoveryReason) async {
         guard state != .recovering else { return }
+        let generation = connectionGeneration
         checkpointRestoreState = nil
         checkpointRestoreEpochAvailable = false
         activeCheckpointReplayEpoch = nil
@@ -623,7 +674,11 @@ public actor WebSocketIPCClient {
         let suppressRecoveryHandler = pendingSessionStart != nil
         pendingSessionStart?.transportLost = true
         state = .recovering
+        transportGeneration = nil
+        externallySendableGeneration = nil
         await transport.close()
+        guard generation == connectionGeneration else { return }
+        transportMayBeOpen = false
         if suppressRecoveryHandler { return }
         await recoveryHandler(reason)
     }
@@ -649,10 +704,12 @@ public actor WebSocketIPCClient {
                 )
             }
         case let .audioResetAck(value):
-            if let pending = pendingCheckpointResetReplay,
-               value.resetID == pending.resetID,
-               value.sessionID == pending.sessionID,
-               value.resumeFromSequence == pending.resumeFromSequence {
+            if let pending = pendingCheckpointResetReplay {
+                guard value.resetID == pending.resetID,
+                      value.sessionID == pending.sessionID,
+                      value.resumeFromSequence == pending.resumeFromSequence else {
+                    return
+                }
                 pendingResetID = nil
                 pendingCheckpointResetReplay = nil
                 try beginCheckpointReplay(pending.epoch)
@@ -833,7 +890,19 @@ public actor WebSocketIPCClient {
 
     private func ensureConnectionGeneration(_ generation: UInt64) throws {
         try Task.checkCancellation()
-        guard generation == connectionGeneration else { throw CancellationError() }
+        guard generation == connectionGeneration,
+              generation == transportGeneration else {
+            throw CancellationError()
+        }
+    }
+
+    private func ensureExternallySendableGeneration(_ generation: UInt64) throws {
+        try Task.checkCancellation()
+        guard generation == connectionGeneration,
+              generation == transportGeneration,
+              generation == externallySendableGeneration else {
+            throw CancellationError()
+        }
     }
 
     private func completeCheckpointRestore(
@@ -909,6 +978,7 @@ public actor WebSocketIPCClient {
     ) async throws {
         try ensureConnectionGeneration(generation)
         activeTransportSendCount += 1
+        transportMayBeOpen = true
         defer { activeTransportSendCount -= 1 }
         try await transport.send(message)
         try ensureConnectionGeneration(generation)
