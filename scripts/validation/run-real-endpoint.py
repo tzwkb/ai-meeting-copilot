@@ -136,6 +136,7 @@ class RealEndpointConfig:
         *,
         base: Path,
         runtime_mode: str,
+        credential_source: str,
         native_driver: Path | None,
         service_root: Path | None,
         fixture_manifest: Path | None,
@@ -149,6 +150,7 @@ class RealEndpointConfig:
     ) -> None:
         self.base = base
         self.runtime_mode = runtime_mode
+        self.credential_source = credential_source
         self.native_driver = native_driver
         self.service_root = service_root
         self.fixture_manifest = fixture_manifest
@@ -167,6 +169,7 @@ class RealEndpointConfig:
         expected = {
             "schema_version",
             "runtime_mode",
+            "credential_source",
             "native_driver",
             "service_root",
             "fixture_manifest",
@@ -214,6 +217,15 @@ class RealEndpointConfig:
             raise RealEndpointValidationError("runtime_mode_invalid")
         if (runtime_mode == "source_debug") != (service_root is not None):
             raise RealEndpointValidationError("runtime_mode_service_root_mismatch")
+        credential_source = _optional_nonempty(value.get("credential_source"))
+        if (
+            runtime_mode == "source_debug"
+            and credential_source != "local_file"
+            or runtime_mode == "bundled_release"
+            and credential_source != "keychain"
+        ):
+            raise RealEndpointValidationError("credential_source_runtime_mismatch")
+        assert credential_source is not None
         if runtime_mode == "source_debug":
             _validate_source_debug_service_root(value.get("service_root"), base)
             service_root = base / "python-service"
@@ -233,6 +245,7 @@ class RealEndpointConfig:
         return cls(
             base=base,
             runtime_mode=runtime_mode,
+            credential_source=credential_source,
             native_driver=_optional_path(value.get("native_driver"), base),
             service_root=service_root,
             fixture_manifest=_optional_path(value.get("fixture_manifest"), base),
@@ -273,9 +286,16 @@ class RealEndpointConfig:
         if (
             self.provider_id is not None
             and self.keychain_service is not None
-            and not _keychain_item_exists(self.provider_id, self.keychain_service)
         ):
-            reasons.append("keychain_item_missing")
+            if self.credential_source == "local_file":
+                if not _local_credential_file_available(
+                    Path.home()
+                    / "Library/Application Support/AI-Meeting-Copilot"
+                    / "Credentials/deepseek.key"
+                ):
+                    reasons.append("local_credential_file_unavailable")
+            elif not _keychain_item_exists(self.provider_id, self.keychain_service):
+                reasons.append("keychain_item_missing")
         return reasons
 
 
@@ -291,6 +311,7 @@ def build_driver_command(
         "fixture_manifest": config.fixture_manifest,
         "provider_id": config.provider_id,
         "keychain_service": config.keychain_service,
+        "credential_source": config.credential_source,
     }
     missing = [name for name, value in required.items() if value is None]
     if missing:
@@ -303,6 +324,8 @@ def build_driver_command(
         str(config.native_driver),
         "--runtime-mode",
         config.runtime_mode.replace("_", "-"),
+        "--credential-source",
+        config.credential_source,
     ]
     if config.runtime_mode == "source_debug":
         if config.service_root is None:
@@ -819,6 +842,29 @@ def _keychain_item_exists(provider_id: str, service: str) -> bool:
         check=False,
     )
     return result.returncode == 0
+
+
+def _local_credential_file_available(path: Path) -> bool:
+    try:
+        effective_user = os.geteuid()
+        for directory in (path.parent.parent, path.parent):
+            metadata = os.lstat(directory)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != effective_user
+                or stat.S_IMODE(metadata.st_mode) != 0o700
+            ):
+                return False
+        metadata = os.lstat(path)
+        return (
+            stat.S_ISREG(metadata.st_mode)
+            and metadata.st_uid == effective_user
+            and stat.S_IMODE(metadata.st_mode) == 0o600
+            and metadata.st_nlink == 1
+            and 1 <= metadata.st_size <= 16 * 1024
+        )
+    except OSError:
+        return False
 
 
 def _validate_authorized_fixture(

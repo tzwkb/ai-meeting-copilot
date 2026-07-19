@@ -4,6 +4,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import ModuleType
@@ -81,6 +82,7 @@ def valid_config() -> dict[str, object]:
     return {
         "schema_version": 1,
         "runtime_mode": "source_debug",
+        "credential_source": "local_file",
         "native_driver": "native-driver",
         "service_root": "python-service",
         "fixture_manifest": "authorized-ids-only.json",
@@ -141,6 +143,52 @@ def test_deepseek_provider_accepts_only_the_canonical_endpoint(tmp_path: Path) -
     config = runner.RealEndpointConfig.from_mapping(value, tmp_path)
 
     assert config.endpoint_base_url == "https://api.deepseek.com"
+
+
+@pytest.mark.parametrize(
+    ("runtime_mode", "credential_source", "accepted"),
+    [
+        ("source_debug", "local_file", True),
+        ("source_debug", "keychain", False),
+        ("bundled_release", "keychain", True),
+        ("bundled_release", "local_file", False),
+    ],
+)
+def test_config_requires_credential_source_matching_runtime_mode(
+    tmp_path: Path,
+    runtime_mode: str,
+    credential_source: str,
+    accepted: bool,
+) -> None:
+    runner = load_runner()
+    value = {
+        **valid_config(),
+        "runtime_mode": runtime_mode,
+        "credential_source": credential_source,
+        "service_root": "python-service" if runtime_mode == "source_debug" else None,
+    }
+
+    if accepted:
+        config = runner.RealEndpointConfig.from_mapping(value, tmp_path)
+        assert config.credential_source == credential_source
+    else:
+        with pytest.raises(
+            runner.RealEndpointValidationError,
+            match="credential_source_runtime_mismatch",
+        ):
+            runner.RealEndpointConfig.from_mapping(value, tmp_path)
+
+
+def test_config_exact_schema_requires_credential_source(tmp_path: Path) -> None:
+    runner = load_runner()
+    value = valid_config()
+    del value["credential_source"]
+
+    with pytest.raises(
+        runner.RealEndpointValidationError,
+        match="config_schema_invalid",
+    ):
+        runner.RealEndpointConfig.from_mapping(value, tmp_path)
 
 
 def test_real_gate_rejects_nonallowlisted_provider(tmp_path: Path) -> None:
@@ -612,6 +660,8 @@ def test_driver_command_uses_references_and_never_accepts_a_secret(tmp_path: Pat
         str(tmp_path / "native-driver"),
         "--runtime-mode",
         "source-debug",
+        "--credential-source",
+        "local_file",
         "--service-root",
         str(tmp_path / "python-service"),
         "--scenario",
@@ -634,6 +684,8 @@ def test_driver_command_uses_references_and_never_accepts_a_secret(tmp_path: Pat
         str(tmp_path / "native.failure.json"),
     ]
     assert all("secret" not in argument.casefold() for argument in command)
+    assert command[command.index("--credential-source") + 1] == "local_file"
+    assert "sk-" not in " ".join(command)
 
 
 def test_real_report_must_echo_the_runner_nonce_exactly() -> None:
@@ -816,7 +868,14 @@ def test_config_runtime_mode_service_root_matrix(
     accepted: bool,
 ) -> None:
     runner = load_runner()
-    value = {**valid_config(), "runtime_mode": runtime_mode, "service_root": service_root}
+    value = {
+        **valid_config(),
+        "runtime_mode": runtime_mode,
+        "credential_source": (
+            "local_file" if runtime_mode == "source_debug" else "keychain"
+        ),
+        "service_root": service_root,
+    }
 
     if accepted:
         config = runner.RealEndpointConfig.from_mapping(value, tmp_path)
@@ -831,7 +890,12 @@ def test_bundled_release_fails_closed_before_keychain_or_fixture_access(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = load_runner()
-    value = {**valid_config(), "runtime_mode": "bundled_release", "service_root": None}
+    value = {
+        **valid_config(),
+        "runtime_mode": "bundled_release",
+        "credential_source": "keychain",
+        "service_root": None,
+    }
     config = runner.RealEndpointConfig.from_mapping(value, tmp_path)
     monkeypatch.setattr(
         runner,
@@ -840,6 +904,136 @@ def test_bundled_release_fails_closed_before_keychain_or_fixture_access(
     )
 
     assert config.blocking_reasons(100) == ["bundled_release_harness_unavailable"]
+
+
+def test_source_debug_local_file_preflight_uses_fixed_path_without_keychain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_runner()
+    config = runner.RealEndpointConfig.from_mapping(valid_config(), tmp_path)
+    assert config.fixture_manifest is not None
+    config.fixture_manifest.write_bytes(b"fixture")
+    monkeypatch.setattr(runner, "_validate_authorized_fixture", lambda *args, **kwargs: True)
+    observed: list[Path] = []
+
+    def available(path: Path) -> bool:
+        observed.append(path)
+        return True
+
+    monkeypatch.setattr(runner, "_local_credential_file_available", available)
+    monkeypatch.setattr(
+        runner,
+        "_keychain_item_exists",
+        lambda *args: pytest.fail("local_file must not inspect Keychain"),
+    )
+
+    assert config.blocking_reasons(100) == []
+    assert observed == [
+        Path.home()
+        / "Library/Application Support/AI-Meeting-Copilot/Credentials/deepseek.key"
+    ]
+
+
+def test_local_file_preflight_checks_metadata_without_opening_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_runner()
+    target = (
+        tmp_path
+        / "AI-Meeting-Copilot"
+        / "Credentials"
+        / "deepseek.key"
+    )
+    target.parent.mkdir(parents=True)
+    target.parent.parent.chmod(0o700)
+    target.parent.chmod(0o700)
+    target.write_bytes(b"sk-do-not-read")
+    target.chmod(0o600)
+    monkeypatch.setattr(
+        runner.os,
+        "open",
+        lambda *args, **kwargs: pytest.fail("preflight must not open credential content"),
+    )
+
+    assert runner._local_credential_file_available(target) is True
+
+
+@pytest.mark.parametrize("component", ["container", "credentials"])
+def test_local_file_preflight_rejects_symlinked_directory_component(
+    tmp_path: Path,
+    component: str,
+) -> None:
+    runner = load_runner()
+    actual_container = tmp_path / "actual-container"
+    actual_credentials = actual_container / "Credentials"
+    actual_credentials.mkdir(parents=True)
+    actual_container.chmod(0o700)
+    actual_credentials.chmod(0o700)
+    target = tmp_path / "AI-Meeting-Copilot" / "Credentials" / "deepseek.key"
+    if component == "container":
+        target.parent.parent.symlink_to(actual_container, target_is_directory=True)
+        credential = actual_credentials / "deepseek.key"
+    else:
+        target.parent.parent.mkdir()
+        target.parent.parent.chmod(0o700)
+        target.parent.symlink_to(actual_credentials, target_is_directory=True)
+        credential = actual_credentials / "deepseek.key"
+    credential.write_bytes(b"sk-seeded")
+    credential.chmod(0o600)
+
+    assert runner._local_credential_file_available(target) is False
+
+
+@pytest.mark.parametrize(
+    "unsafe_kind",
+    ["container_mode", "credentials_mode", "file_mode", "file_symlink", "hardlink", "size"],
+)
+def test_local_file_preflight_rejects_unsafe_metadata(
+    tmp_path: Path,
+    unsafe_kind: str,
+) -> None:
+    runner = load_runner()
+    target = tmp_path / "AI-Meeting-Copilot" / "Credentials" / "deepseek.key"
+    target.parent.mkdir(parents=True)
+    target.parent.parent.chmod(0o700)
+    target.parent.chmod(0o700)
+    target.write_bytes(b"sk-seeded")
+    target.chmod(0o600)
+    if unsafe_kind == "container_mode":
+        target.parent.parent.chmod(0o755)
+    elif unsafe_kind == "credentials_mode":
+        target.parent.chmod(0o755)
+    elif unsafe_kind == "file_mode":
+        target.chmod(0o644)
+    elif unsafe_kind == "file_symlink":
+        actual = tmp_path / "actual-secret"
+        target.replace(actual)
+        target.symlink_to(actual)
+    elif unsafe_kind == "hardlink":
+        os.link(target, tmp_path / "credential-hardlink")
+    else:
+        target.write_bytes(b"")
+
+    assert runner._local_credential_file_available(target) is False
+
+
+def test_local_file_preflight_rejects_non_effective_user_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = load_runner()
+    target = tmp_path / "AI-Meeting-Copilot" / "Credentials" / "deepseek.key"
+    target.parent.mkdir(parents=True)
+    target.parent.parent.chmod(0o700)
+    target.parent.chmod(0o700)
+    target.write_bytes(b"sk-seeded")
+    target.chmod(0o600)
+    effective_user = os.geteuid()
+    monkeypatch.setattr(runner.os, "geteuid", lambda: effective_user + 1)
+
+    assert runner._local_credential_file_available(target) is False
 
 
 @pytest.mark.parametrize(
