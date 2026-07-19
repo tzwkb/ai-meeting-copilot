@@ -16,6 +16,7 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             sessionStartPollInterval: .milliseconds(1),
             sessionStartRetryInterval: .milliseconds(1)
         )
+        try await establishConfiguredConnection(client, transport: transport)
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
 
@@ -46,6 +47,7 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             sessionStartPollInterval: .milliseconds(1),
             sessionStartRetryInterval: .milliseconds(1)
         )
+        try await establishConfiguredConnection(client, transport: transport)
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
         let start = Task {
@@ -82,6 +84,7 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             sessionStartPollInterval: .milliseconds(1),
             sessionStartRetryInterval: .milliseconds(1)
         )
+        try await establishConfiguredConnection(client, transport: transport)
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
         let start = Task {
@@ -120,6 +123,7 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             sessionStartPollInterval: .milliseconds(10),
             sessionStartRetryInterval: .milliseconds(1)
         )
+        try await establishConfiguredConnection(client, transport: transport)
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
         let start = Task {
@@ -332,6 +336,8 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             transport: transport,
             eventSink: { event in await recorder.record(event) }
         )
+        try await establishConfiguredConnection(client, transport: transport)
+        await recorder.clear()
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
 
@@ -356,6 +362,8 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             transport: transport,
             eventSink: { event in await recorder.record(event) }
         )
+        try await establishConfiguredConnection(client, transport: transport)
+        await recorder.clear()
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
         let resume = Task {
@@ -384,6 +392,8 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             transport: transport,
             eventSink: { event in await recorder.record(event) }
         )
+        try await establishConfiguredConnection(client, transport: transport)
+        await recorder.clear()
         let bridge = MeetingServiceBridge(eventSink: { _ in })
         await bridge.attach(client)
         let command = try ClientCommand.resumeCheckpoint(
@@ -418,6 +428,59 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
         XCTAssertNil(checkpoint)
         XCTAssertTrue(events.isEmpty)
         XCTAssertEqual(binaryCount, 0)
+    }
+
+    private func establishConfiguredConnection(
+        _ client: WebSocketIPCClient,
+        transport: BridgeRecordingTransport
+    ) async throws {
+        addTeardownBlock { await client.close() }
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await waitForSentCount(1, transport: transport)
+        await transport.deliver(.text(
+            #"{"protocol_version":1,"type":"ready","service_version":"test"}"#
+        ))
+        try await connect.value
+
+        let configuration = try runtimeConfigurationCommand()
+        let configure = Task { try await client.configure(configuration) }
+        try await waitForSentCount(2, transport: transport)
+        await transport.deliver(.text(
+            #"{"protocol_version":1,"type":"config_applied","config_revision":1}"#
+        ))
+        try await configure.value
+        await transport.clear()
+    }
+
+    private func runtimeConfigurationCommand() throws -> ClientCommand {
+        try ClientCommand.configureRuntime(
+            knowledgeRoot: "/tmp",
+            knowledgeRootIdentity: KnowledgeRootIdentity(
+                rootUUID: UUID(),
+                volumeUUID: nil,
+                identityKind: .launchFallback,
+                identityProofSHA256: String(repeating: "a", count: 64),
+                canonicalPathSHA256: String(repeating: "b", count: 64)
+            ),
+            meetingOutputRoot: "/tmp",
+            modelRoot: NSHomeDirectory()
+                + "/Library/Application Support/AI Meeting Copilot/tests/models",
+            llm: .v1(
+                providerID: "fixture",
+                baseURL: "https://fixture.invalid",
+                modelID: "fixture",
+                contextWindowTokens: 2_048,
+                connectTimeoutMilliseconds: 100,
+                totalTimeoutMilliseconds: 200,
+                credentialReferenceID: "fixture"
+            ),
+            adaptiveQualityEnabled: false
+        )
     }
 
     private func waitForSentCount(
@@ -515,13 +578,32 @@ private final class RecoveryBlocker {
 
 private actor BridgeRecordingTransport: WebSocketTransporting {
     private var sent: [WebSocketTransportMessage] = []
+    private var incoming: [WebSocketTransportMessage] = []
+    private var receivers: [CheckedContinuation<WebSocketTransportMessage, Error>] = []
 
     func connect(endpoint _: URL, sessionToken _: Data) async throws {}
     func send(_ message: WebSocketTransportMessage) async throws { sent.append(message) }
     func receive() async throws -> WebSocketTransportMessage {
-        throw WebSocketTransportError.closed
+        if !incoming.isEmpty {
+            return incoming.removeFirst()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            receivers.append(continuation)
+        }
     }
-    func close() async {}
+    func close() async {
+        let pending = receivers
+        receivers.removeAll()
+        pending.forEach { $0.resume(throwing: WebSocketTransportError.closed) }
+    }
+    func deliver(_ message: WebSocketTransportMessage) {
+        guard !receivers.isEmpty else {
+            incoming.append(message)
+            return
+        }
+        receivers.removeFirst().resume(returning: message)
+    }
+    func clear() { sent.removeAll(keepingCapacity: true) }
     func count() -> Int { sent.count }
     func snapshot() -> [WebSocketTransportMessage] { sent }
 }
@@ -530,6 +612,7 @@ private actor BridgeEventRecorder {
     private var events: [ServerEvent] = []
 
     func record(_ event: ServerEvent) { events.append(event) }
+    func clear() { events.removeAll(keepingCapacity: true) }
     func recordedEvents() -> [ServerEvent] { events }
 }
 
