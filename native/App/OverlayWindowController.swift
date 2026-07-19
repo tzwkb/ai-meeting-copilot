@@ -7,6 +7,7 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
     private let frameName = "meeting-copilot.overlay.frame.v1"
     private var presentedWindows: [ObjectIdentifier: WeakWindowReference] = [:]
     private var presentationOrder: [ObjectIdentifier] = []
+    private let model: SuggestionOverlayModel
     private let visibleFrameProvider: (NSWindow) -> NSRect?
     private let reduceMotionProvider: () -> Bool
     private let frameApplier: (NSWindow, NSRect, Bool) -> Void
@@ -32,6 +33,7 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
             window.setFrame(frame, display: true, animate: animate)
         }
     ) {
+        self.model = model
         self.visibleFrameProvider = visibleFrameProvider
         self.reduceMotionProvider = reduceMotionProvider
         self.frameApplier = frameApplier
@@ -94,6 +96,9 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidMove(_: Notification) { persistFrame() }
     func windowDidResize(_: Notification) { persistFrame() }
+    func windowWillClose(_: Notification) {
+        model.configureExpansionStateAction(nil)
+    }
 
     @objc private func nonOverlayWindowDidBecomeKey(_ notification: Notification) {
         guard

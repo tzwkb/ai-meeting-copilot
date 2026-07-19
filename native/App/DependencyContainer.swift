@@ -75,6 +75,33 @@ final class DependencyContainer {
                     text: "Regional rollout follows terminology freeze."
                 )]
             )
+        case "scroll-overflow":
+            let sourceIDs: [KnowledgeSourceID] = [.s1, .s2, .s3, .s4, .s5]
+            let externalSources = sourceIDs.enumerated().map { index, id in
+                ExternalKnowledgeSnippet(
+                    id: id,
+                    relativePath: "fixtures/overflow/source-\(index + 1).md",
+                    heading: "Overflow source \(index + 1)",
+                    text: "This deterministic source has enough detail to wrap across multiple lines.\nIt keeps the expanded details view taller than the overlay.\nIt is available only through the UI launch fixture."
+                )
+            }
+            let transcript = (1...20).map { index in
+                TranscriptSnippet(
+                    id: "overflow-transcript-\(index)",
+                    timestampLabel: String(format: "00:%02d", index),
+                    channel: index.isMultiple(of: 2) ? .me : .remote,
+                    text: index == 20
+                        ? "Overflow transcript marker 20"
+                        : "Overflow transcript line \(index) provides deterministic detail for scrolling coverage."
+                )
+            }
+            state = SuggestionState(
+                lastRemoteFinal: "Review the detailed rollout evidence and the meeting transcript.",
+                suggestion: "The expanded detail panel contains a deterministic long-content fixture for scrolling coverage.",
+                evidenceStatus: .grounded,
+                externalSources: externalSources,
+                transcript: transcript
+            )
         case "degraded":
             state = SuggestionState(
                 lastRemoteFinal: "What should we do next?",

@@ -8,7 +8,10 @@ final class MeetingCopilotUITests: XCTestCase {
         let showDetails = app.buttons["Show suggestion details"]
         let hideDetails = app.buttons["Hide suggestion details"]
         let detailsScroll = app.scrollViews["suggestion-details-scroll"]
+        let detailToggles = app.buttons.matching(identifier: "suggestion-details-toggle")
         XCTAssertTrue(showDetails.waitForExistence(timeout: 2))
+        XCTAssertEqual(detailToggles.count, 1)
+        XCTAssertTrue(detailToggles.firstMatch.isHittable)
         XCTAssertFalse(hideDetails.exists)
         XCTAssertFalse(detailsScroll.exists)
 
@@ -17,6 +20,8 @@ final class MeetingCopilotUITests: XCTestCase {
         XCTAssertTrue(app.groups["suggestion-details"].waitForExistence(timeout: 2))
         XCTAssertTrue(detailsScroll.waitForExistence(timeout: 2))
         XCTAssertTrue(hideDetails.waitForExistence(timeout: 2))
+        XCTAssertEqual(detailToggles.count, 1)
+        XCTAssertTrue(detailToggles.firstMatch.isHittable)
         XCTAssertTrue(showDetails.waitForNonExistence(timeout: 2))
 
         hideDetails.click()
@@ -24,6 +29,22 @@ final class MeetingCopilotUITests: XCTestCase {
         XCTAssertTrue(detailsScroll.waitForNonExistence(timeout: 2))
         XCTAssertTrue(showDetails.waitForExistence(timeout: 2))
         XCTAssertTrue(hideDetails.waitForNonExistence(timeout: 2))
+    }
+
+    func testLongExpandedDetailsScrollWhileCompactControlsRemainHittable() {
+        let app = launch(state: "scroll-overflow", expanded: true)
+        let scroll = app.scrollViews["suggestion-details-scroll"]
+        let collapse = app.buttons["Hide suggestion details"]
+        let bottomMarker = app.staticTexts["Overflow transcript marker 20"]
+
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
+        XCTAssertTrue(collapse.waitForExistence(timeout: 2))
+        XCTAssertTrue(collapse.isHittable)
+        XCTAssertTrue(bottomMarker.waitForExistence(timeout: 2))
+        let before = bottomMarker.frame.minY
+        scroll.swipeUp()
+        XCTAssertLessThan(bottomMarker.frame.minY, before)
+        XCTAssertTrue(collapse.isHittable)
     }
 
     func testLongChineseAndEnglishDraftsWrapWithoutHidingDetailsButton() {

@@ -4,6 +4,129 @@ import XCTest
 
 @MainActor
 final class OverlayWindowControllerTests: XCTestCase {
+    func testClosedOverlayIgnoresExpansionChanges() {
+        var frameApplierCallCount = 0
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            frameApplier: { window, frame, _ in
+                frameApplierCallCount += 1
+                window.setFrame(frame, display: false)
+            }
+        )
+        let callsBeforeClose = frameApplierCallCount
+
+        controller.close()
+        model.isExpanded = true
+
+        XCTAssertEqual(frameApplierCallCount, callsBeforeClose)
+    }
+
+    func testExpansionUsesLatestVisibleFrameAfterScreenChange() throws {
+        let screenA = NSRect(x: 100, y: 100, width: 800, height: 700)
+        let screenB = NSRect(x: 1_400, y: 200, width: 760, height: 400)
+        var activeVisible = screenA
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            visibleFrameProvider: { _ in activeVisible }
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        window.setFrame(
+            NSRect(x: screenA.midX - 270, y: screenA.maxY - 260, width: 540, height: 260),
+            display: false
+        )
+        activeVisible = screenB
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(window.frame.height, min(560, screenB.height), accuracy: 1)
+        XCTAssertGreaterThanOrEqual(window.frame.minX, screenB.minX)
+        XCTAssertLessThanOrEqual(window.frame.maxX, screenB.maxX)
+        XCTAssertGreaterThanOrEqual(window.frame.minY, screenB.minY)
+        XCTAssertLessThanOrEqual(window.frame.maxY, screenB.maxY)
+    }
+
+    func testExpansionClampsEntireFrameWhenTopAnchorCannotFit() throws {
+        let visible = NSRect(x: 100, y: 120, width: 600, height: 700)
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            visibleFrameProvider: { _ in visible }
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        window.setFrame(
+            NSRect(x: visible.maxX + 40, y: visible.minY - 80, width: 540, height: 260),
+            display: false
+        )
+
+        model.toggleExpanded()
+
+        XCTAssertGreaterThanOrEqual(window.frame.minX, visible.minX)
+        XCTAssertLessThanOrEqual(window.frame.maxX, visible.maxX)
+        XCTAssertGreaterThanOrEqual(window.frame.minY, visible.minY)
+        XCTAssertLessThanOrEqual(window.frame.maxY, visible.maxY)
+    }
+
+    func testHiddenOverlayResizesWithoutAnimationOrReveal() throws {
+        var appliedAnimations: [Bool] = []
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(
+            model: model,
+            frameApplier: { window, frame, animate in
+                appliedAnimations.append(animate)
+                window.setFrame(frame, display: false)
+            }
+        )
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        appliedAnimations.removeAll()
+
+        model.toggleExpanded()
+
+        XCTAssertEqual(appliedAnimations.last, false)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    func testCompactHeightCapsToSmallVisibleFrame() throws {
+        let visible = NSRect(x: 100, y: 100, width: 600, height: 240)
+        let controller = OverlayWindowController(
+            model: SuggestionOverlayModel(),
+            visibleFrameProvider: { _ in visible }
+        )
+        defer { controller.close() }
+
+        XCTAssertEqual(try XCTUnwrap(controller.window).frame.height, 240, accuracy: 1)
+    }
+
+    func testExpansionKeepsSettingsAboveOverlay() throws {
+        let model = SuggestionOverlayModel()
+        let controller = OverlayWindowController(model: model)
+        let settingsWindow = NSWindow()
+        defer {
+            settingsWindow.close()
+            controller.close()
+        }
+
+        controller.showWindow(nil)
+        settingsWindow.orderFrontRegardless()
+        NotificationCenter.default.post(
+            name: NSWindow.didBecomeKeyNotification,
+            object: settingsWindow
+        )
+
+        model.toggleExpanded()
+
+        let overlayWindow = try XCTUnwrap(controller.window)
+        XCTAssertEqual(overlayWindow.level, .normal)
+        XCTAssertLessThan(settingsWindow.orderedIndex, overlayWindow.orderedIndex)
+    }
+
     func testExpansionChangesHeightWhilePreservingTopAndWidth() throws {
         let model = SuggestionOverlayModel()
         let controller = OverlayWindowController(model: model)
