@@ -161,6 +161,21 @@ public actor WebSocketIPCClient {
         sessionPaused = false
     }
 
+    public func deactivateSession() async {
+        activeSessionID = nil
+        let oldWindow = sendWindow
+        sendWindow = nil
+        currentRequestID = nil
+        pendingResetID = nil
+        pendingResume = nil
+        checkpoint = nil
+        coalescingTask?.cancel()
+        coalescingTask = nil
+        coalescedEvents.removeAll()
+        sessionPaused = false
+        await oldWindow?.clear()
+    }
+
     public func send(_ command: ClientCommand) async throws {
         try await transport.send(.text(codec.encode(command)))
     }
@@ -369,18 +384,12 @@ public actor WebSocketIPCClient {
         defer { closeOperations.remove(closeOperationID) }
         receiveTask?.cancel()
         receiveTask = nil
-        coalescingTask?.cancel()
-        coalescingTask = nil
-        coalescedEvents.removeAll()
         pendingSessionStart = nil
+        await deactivateSession()
         await transport.close()
-        await sendWindow?.clear()
         state = .disconnected
         outstandingHeartbeats.removeAll()
-        pendingResetID = nil
         heartbeatRecoveryRequested = false
-        sessionPaused = false
-        pendingResume = nil
         serverRejectionCode = nil
     }
 

@@ -160,6 +160,13 @@ public final class MeetingSessionController {
         }
     }
 
+    public func discardAfterServiceLoss() async {
+        guard state != .idle else { return }
+        await capture.stop()
+        await capture.clearReplay()
+        state = .idle
+    }
+
     public func forceGenerate() async throws {
         guard state == .active else {
             throw MeetingSessionError.invalidTransition(from: state, operation: "force_generate")

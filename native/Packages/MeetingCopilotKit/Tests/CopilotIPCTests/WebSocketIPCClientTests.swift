@@ -558,6 +558,41 @@ final class WebSocketIPCClientTests: XCTestCase {
         XCTAssertEqual(state, .disconnected)
     }
 
+    func testDeactivateSessionClearsAudioWindow() async throws {
+        let sessionID = UUID()
+        let client = WebSocketIPCClient(transport: RecordingWebSocketTransport())
+        await client.activateSession(sessionID)
+
+        await client.deactivateSession()
+
+        do {
+            try await client.sendAudioFrame(frame(sequence: 1, timestamp: 1))
+            XCTFail("deactivated session must reject audio")
+        } catch {
+            XCTAssertEqual(error as? WebSocketIPCClientError, .sessionNotActive)
+        }
+    }
+
+    func testCloseRejectsAudioBeforeTransportCloseCompletes() async throws {
+        let transport = BlockingCloseWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        await client.activateSession(UUID())
+
+        let closing = Task { await client.close() }
+        await transport.waitForCloseStarted()
+        let audioError: Error?
+        do {
+            try await client.sendAudioFrame(frame(sequence: 1, timestamp: 1))
+            audioError = nil
+        } catch {
+            audioError = error
+        }
+        await transport.releaseClose()
+        await closing.value
+
+        XCTAssertEqual(audioError as? WebSocketIPCClientError, .sessionNotActive)
+    }
+
     func testConfigurationSurfacesServerRejectionWithoutWaitingForTimeout() async throws {
         let transport = RecordingWebSocketTransport()
         let client = WebSocketIPCClient(transport: transport)

@@ -97,6 +97,18 @@ final class MeetingCopilotUITests: XCTestCase {
         XCTAssertTrue(permission.buttons["Hide suggestion details"].exists)
     }
 
+    func testStartingShowsOnlyDisabledStartingControl() {
+        let app = launch(state: "starting")
+        let starting = app.buttons["Starting"]
+
+        XCTAssertTrue(starting.waitForExistence(timeout: 5))
+        XCTAssertFalse(starting.isEnabled)
+        XCTAssertFalse(app.buttons["Pause"].exists)
+        XCTAssertFalse(app.buttons["Draft now"].exists)
+        XCTAssertFalse(app.buttons["End"].exists)
+        XCTAssertFalse(app.buttons["Start"].exists)
+    }
+
     private func launch(state: String, expanded: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-state", state]

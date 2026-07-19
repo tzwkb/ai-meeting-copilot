@@ -131,6 +131,40 @@ final class MeetingSessionControllerTests: XCTestCase {
         let scopes = await capture.startedScopes()
         XCTAssertEqual(scopes, [.selectedApplication(application)])
     }
+
+    func testCaptureWaitsForServiceStartAcceptance() async throws {
+        let capture = FakeCapture()
+        let service = GatedMeetingService()
+        let controller = MeetingSessionController(capture: capture, service: service)
+        let start = Task { try await controller.start(title: "Weekly") }
+        await service.waitUntilStartEntered()
+
+        XCTAssertEqual(controller.state, .starting)
+        let pendingCaptureStarts = await capture.startCount()
+        XCTAssertEqual(pendingCaptureStarts, 0)
+
+        await service.releaseStart()
+        try await start.value
+        XCTAssertEqual(controller.state, .active)
+        let acceptedCaptureStarts = await capture.startCount()
+        XCTAssertEqual(acceptedCaptureStarts, 1)
+    }
+
+    func testDiscardAfterServiceLossStopsCaptureWithoutRemoteLifecycleCommand() async throws {
+        let capture = FakeCapture()
+        let service = FakeMeetingService()
+        let controller = MeetingSessionController(capture: capture, service: service)
+        try await controller.start(title: "Weekly")
+
+        await controller.discardAfterServiceLoss()
+        await controller.discardAfterServiceLoss()
+
+        XCTAssertEqual(controller.state, .idle)
+        let captureEvents = await capture.recordedEvents()
+        let serviceEvents = await service.recordedEvents()
+        XCTAssertEqual(captureEvents, ["start", "stop", "clear"])
+        XCTAssertEqual(serviceEvents, ["start"])
+    }
 }
 
 private actor FakeCapture: MeetingCaptureControlling {
@@ -196,4 +230,38 @@ private actor FakeMeetingService: MeetingSessionServicing {
     func listRecoverableMeetings() async throws -> [RecoverableMeeting] { recoverables }
     func resumeRecoveredMeeting(id _: String) async throws {}
     func archiveRecoveredMeeting(id: String) async throws { archived.append(id) }
+}
+
+private actor GatedMeetingService: MeetingSessionServicing {
+    private var events: [String] = []
+    private var entered = false
+    private var released = false
+
+    func startSession(title _: String, language _: AnswerLanguage) async throws {
+        events.append("start")
+        entered = true
+        while !released {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
+    func waitUntilStartEntered() async {
+        while !entered {
+            await Task.yield()
+        }
+    }
+
+    func releaseStart() {
+        released = true
+    }
+
+    func abortSession() async { events.append("abort") }
+    func pauseInputAndCheckpoint() async throws { events.append("pause_checkpoint") }
+    func resumeInput() async throws { events.append("resume") }
+    func finishSession() async throws { events.append("finish") }
+    func forceGenerate() async throws { events.append("force") }
+    func regenerate(language _: AnswerLanguage) async throws { events.append("regenerate") }
+    func listRecoverableMeetings() async throws -> [RecoverableMeeting] { [] }
+    func resumeRecoveredMeeting(id _: String) async throws {}
+    func archiveRecoveredMeeting(id _: String) async throws {}
 }

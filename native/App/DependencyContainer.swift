@@ -141,17 +141,23 @@ final class DependencyContainer {
         let opacity = defaults.object(forKey: "overlay.opacity") as? Double ?? 0.96
         let captureStatus: CaptureDisplayStatus
         switch selectedState {
-        case nil: captureStatus = .idle
+        case nil, "starting": captureStatus = .idle
         case "permission": captureStatus = .permissionRequired
         case "recovery": captureStatus = .recovering
         default: captureStatus = .listening
+        }
+        let controlStatus: MeetingControlStatus
+        switch selectedState {
+        case "compact-overflow": controlStatus = .active
+        case "starting": controlStatus = .starting
+        default: controlStatus = .idle
         }
         return SuggestionOverlayModel(
             state: state,
             isExpanded: arguments.contains("--ui-expanded"),
             opacity: opacity,
             captureStatus: captureStatus,
-            controlStatus: selectedState == "compact-overflow" ? .active : .idle
+            controlStatus: controlStatus
         )
     }
 
