@@ -889,7 +889,7 @@ final class WebSocketIPCClientTests: XCTestCase {
                 endSequence: 70
             )
         )
-        try await client.resumeCheckpoint(
+        let token = try await client.resumeCheckpoint(
             command,
             sessionID: sessionID,
             retainedFrames: retained
@@ -911,11 +911,27 @@ final class WebSocketIPCClientTests: XCTestCase {
             JSONSerialization.jsonObject(with: Data(resetText.utf8)) as? [String: Any]
         )
         let resetID = try XCTUnwrap(resetObject["reset_id"] as? String)
+        let completion = CompletionRecorder()
+        let wait = Task {
+            try await client.waitForCheckpointRestore(
+                token,
+                timeout: .seconds(1),
+                pollInterval: .milliseconds(1)
+            )
+            await completion.record()
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let completedBeforeAck = await completion.completed
+        let checkpointBeforeAck = await client.checkpoint
+        XCTAssertFalse(completedBeforeAck)
+        XCTAssertNil(checkpointBeforeAck)
+
         await client.handleIncoming(.text(resetAck(
             resetID: resetID,
             sessionID: sessionID,
             resumeFromSequence: 60
         )))
+        try await wait.value
 
         let afterResetAck = await transport.sent
         let binaries = afterResetAck.compactMap { message -> Data? in
@@ -934,6 +950,54 @@ final class WebSocketIPCClientTests: XCTestCase {
         XCTAssertFalse(headers.first { $0.sequence == 71 }.map {
             $0.flags & AudioFrameFlag.noTrigger.rawValue != 0
         } == true)
+        let completedAfterAck = await completion.completed
+        let checkpointAfterAck = await client.checkpoint
+        XCTAssertTrue(completedAfterAck)
+        XCTAssertEqual(checkpointAfterAck?.ledgerGeneration, 2)
+    }
+
+    func testOverflowCheckpointRestoreTimesOutWithoutResetAck() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: .v1(sessionID: sessionID, sequence: 60),
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        let token = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: (50...100).map {
+                frame(
+                    sequence: UInt64($0),
+                    timestamp: UInt64($0) * AudioFrame.durationNanos
+                )
+            }
+        )
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        do {
+            try await client.waitForCheckpointRestore(
+                token,
+                timeout: .milliseconds(5),
+                pollInterval: .milliseconds(1)
+            )
+            XCTFail("missing reset ack must not complete checkpoint restore")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_timeout")
+            )
+        }
+        let checkpoint = await client.checkpoint
+        XCTAssertNil(checkpoint)
     }
 
     func testDeactivateSessionDropsLateCheckpointRestoreFromCancelledResume() async throws {
@@ -1373,6 +1437,46 @@ final class WebSocketIPCClientTests: XCTestCase {
         XCTAssertTrue(completedAfterSink)
     }
 
+    func testReconnectWaitsForRestoreEventSinkBeforeOpeningNewTransport() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport()
+        let sink = BlockingEventSink()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in
+                if case .checkpointRestored = event {
+                    await sink.wait()
+                }
+            }
+        )
+        _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+        let restored = checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )
+        let incoming = Task {
+            await client.handleIncoming(.text(restored))
+        }
+        await sink.waitUntilEntered()
+
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let connectCountWhileSinkBlocked = await transport.connectCountValue()
+        XCTAssertEqual(connectCountWhileSinkBlocked, 0)
+
+        await sink.release()
+        await incoming.value
+        try await reconnect.value
+        let checkpoint = await client.checkpoint
+        XCTAssertNil(checkpoint)
+        await client.close()
+    }
+
     func testDeactivateDuringRestoreEventSinkCannotCompleteExpiredToken() async throws {
         let sessionID = UUID()
         let sink = BlockingEventSink()
@@ -1615,6 +1719,304 @@ final class WebSocketIPCClientTests: XCTestCase {
         await client.close()
     }
 
+    func testOverflowResetAckReplayCannotCrossConnectionEpoch() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: .v1(sessionID: sessionID, sequence: 60),
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        _ = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: (50...100).map {
+                frame(
+                    sequence: UInt64($0),
+                    timestamp: UInt64($0) * AudioFrame.durationNanos
+                )
+            }
+        )
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+        let sentMessages = await transport.sentMessages()
+        let resetText = try XCTUnwrap(sentMessages.compactMap { message -> String? in
+            guard case let .text(value) = message,
+                  value.contains("reset_audio_stream") else { return nil }
+            return value
+        }.last)
+        let resetObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(resetText.utf8)) as? [String: Any]
+        )
+        let resetID = try XCTUnwrap(resetObject["reset_id"] as? String)
+        let resetAckMessage = resetAck(
+            resetID: resetID,
+            sessionID: sessionID,
+            resumeFromSequence: 60
+        )
+        let resetAckHandling = Task {
+            await client.handleIncoming(.text(resetAckMessage))
+        }
+        await transport.waitUntilReplayBlocked()
+
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let connectCountWhileReplayBlocked = await transport.connectCountValue()
+        XCTAssertEqual(connectCountWhileReplayBlocked, 0)
+        await transport.releaseReplay()
+        await resetAckHandling.value
+        try await reconnect.value
+
+        let binaryGenerations = await transport.recordedBinaryGenerations()
+        XCTAssertEqual(binaryGenerations, [1])
+        await client.close()
+    }
+
+    func testOverflowWaitCompletesOnlyAfterResetAckReplayFlushes() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: .v1(sessionID: sessionID, sequence: 60),
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        let token = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: (50...100).map {
+                frame(
+                    sequence: UInt64($0),
+                    timestamp: UInt64($0) * AudioFrame.durationNanos
+                )
+            }
+        )
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+        let messages = await transport.sentMessages()
+        let resetText = try XCTUnwrap(messages.compactMap { message -> String? in
+            guard case let .text(value) = message,
+                  value.contains("reset_audio_stream") else { return nil }
+            return value
+        }.last)
+        let resetObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(resetText.utf8)) as? [String: Any]
+        )
+        let resetID = try XCTUnwrap(resetObject["reset_id"] as? String)
+        let resetAckMessage = resetAck(
+            resetID: resetID,
+            sessionID: sessionID,
+            resumeFromSequence: 60
+        )
+        let ack = Task {
+            await client.handleIncoming(.text(resetAckMessage))
+        }
+        await transport.waitUntilReplayBlocked()
+        let completion = CompletionRecorder()
+        let wait = Task {
+            try await client.waitForCheckpointRestore(
+                token,
+                timeout: .seconds(1),
+                pollInterval: .milliseconds(1)
+            )
+            await completion.record()
+        }
+
+        try await Task.sleep(for: .milliseconds(5))
+        let completedWhileReplayBlocked = await completion.completed
+        let checkpointWhileReplayBlocked = await client.checkpoint
+        XCTAssertFalse(completedWhileReplayBlocked)
+        XCTAssertNil(checkpointWhileReplayBlocked)
+
+        await transport.releaseReplay()
+        await ack.value
+        try await wait.value
+        let checkpoint = await client.checkpoint
+        XCTAssertEqual(checkpoint?.ledgerGeneration, 2)
+    }
+
+    func testReconnectFailsClosedWhenCheckpointReplayDoesNotDrain() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            connectionDrainTimeout: .milliseconds(5)
+        )
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        _ = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: [
+                frame(sequence: 11, timestamp: 11 * AudioFrame.durationNanos),
+                frame(sequence: 12, timestamp: 12 * AudioFrame.durationNanos),
+            ]
+        )
+        let restoredMessage = checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )
+        let incoming = Task {
+            await client.handleIncoming(.text(restoredMessage))
+        }
+        await transport.waitUntilReplayBlocked()
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+            XCTFail("a stuck checkpoint replay must fail closed")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("connection_drain_timeout")
+            )
+        }
+        XCTAssertLessThan(start.duration(to: clock.now), .milliseconds(100))
+        let connectCount = await transport.connectCountValue()
+        XCTAssertEqual(connectCount, 0)
+
+        await transport.releaseReplay()
+        await incoming.value
+        await client.close()
+    }
+
+    func testAudioAckReplayStopsAtCapturedConnectionGeneration() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport(
+            binarySendCountBeforeBlocking: 1
+        )
+        let client = WebSocketIPCClient(transport: transport)
+        await client.activateSession(sessionID)
+        try await client.sendAudioFrame(frame(sequence: 1, timestamp: 0))
+        try await client.sendAudioFrame(frame(
+            sequence: 2,
+            timestamp: 3 * AudioFrame.durationNanos * 100
+        ))
+        try await client.sendAudioFrame(frame(
+            sequence: 3,
+            timestamp: 3 * AudioFrame.durationNanos * 100 + AudioFrame.durationNanos
+        ))
+        let ackMessage = audioAck(sessionID: sessionID, acknowledged: 1)
+        let ack = Task {
+            await client.handleIncoming(.text(ackMessage))
+        }
+        await transport.waitUntilReplayBlocked()
+
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let connectCountWhileBinaryBlocked = await transport.connectCountValue()
+        XCTAssertEqual(connectCountWhileBinaryBlocked, 0)
+        await transport.releaseReplay()
+        await ack.value
+        try await reconnect.value
+
+        let binaryGenerations = await transport.recordedBinaryGenerations()
+        XCTAssertEqual(binaryGenerations, [1, 1])
+        await client.close()
+    }
+
+    func testReconnectFailsClosedWhenAudioSendDoesNotDrain() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            connectionDrainTimeout: .milliseconds(5)
+        )
+        await client.activateSession(sessionID)
+        let audioFrame = frame(sequence: 1, timestamp: 0)
+        let send = Task {
+            try await client.sendAudioFrame(audioFrame)
+        }
+        await transport.waitUntilReplayBlocked()
+
+        do {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+            XCTFail("a stuck audio send must fail closed")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("connection_drain_timeout")
+            )
+        }
+        let connectCount = await transport.connectCountValue()
+        XCTAssertEqual(connectCount, 0)
+
+        await transport.releaseReplay()
+        _ = try? await send.value
+        await client.close()
+    }
+
+    func testReconnectFailsClosedWhenControlSendDoesNotDrain() async throws {
+        let transport = BlockedReplayReconnectTransport(
+            textSendCountBeforeBlocking: 0
+        )
+        let client = WebSocketIPCClient(
+            transport: transport,
+            connectionDrainTimeout: .milliseconds(5)
+        )
+        let heartbeat = ClientCommand.heartbeat(
+            heartbeatID: "blocked-heartbeat",
+            clientMonotonicNanos: 1
+        )
+        let send = Task {
+            try await client.send(heartbeat)
+        }
+        await transport.waitUntilReplayBlocked()
+
+        do {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+            XCTFail("a stuck control send must fail closed")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("connection_drain_timeout")
+            )
+        }
+        let connectCount = await transport.connectCountValue()
+        XCTAssertEqual(connectCount, 0)
+
+        await transport.releaseReplay()
+        _ = try? await send.value
+        await client.close()
+    }
+
     private func frame(sequence: UInt64, timestamp: UInt64) -> AudioFrame {
         AudioFrame(
             channel: .remote,
@@ -1631,6 +2033,10 @@ final class WebSocketIPCClientTests: XCTestCase {
         resumeFromSequence: UInt64
     ) -> String {
         #"{"protocol_version":1,"type":"audio_reset_ack","reset_id":"\#(resetID)","session_id":"\#(sessionID.uuidString.lowercased())","resume_from_sequence":\#(resumeFromSequence)}"#
+    }
+
+    private func audioAck(sessionID: UUID, acknowledged: UInt64) -> String {
+        #"{"protocol_version":1,"type":"audio_ack","acknowledged":{"session_id":"\#(sessionID.uuidString.lowercased())","sequence":\#(acknowledged)},"latest_silence":null}"#
     }
 
     private func checkpointRestored(
@@ -1827,12 +2233,25 @@ private actor ReplayFailureWebSocketTransport: WebSocketTransporting {
 private actor BlockedReplayReconnectTransport: WebSocketTransporting {
     private var generation = 1
     private var connectCount = 0
+    private let binarySendCountBeforeBlocking: Int
+    private var binarySendCount = 0
+    private let textSendCountBeforeBlocking: Int?
+    private var textSendCount = 0
     private var replayBlocked = false
     private var replayReleased = false
     private var replayContinuation: CheckedContinuation<Void, Never>?
     private var binaryGenerations: [Int] = []
+    private var sent: [WebSocketTransportMessage] = []
     private var readyDelivered: Set<Int> = []
     private var receiveContinuations: [CheckedContinuation<WebSocketTransportMessage, Error>] = []
+
+    init(
+        binarySendCountBeforeBlocking: Int = 0,
+        textSendCountBeforeBlocking: Int? = nil
+    ) {
+        self.binarySendCountBeforeBlocking = binarySendCountBeforeBlocking
+        self.textSendCountBeforeBlocking = textSendCountBeforeBlocking
+    }
 
     func connect(endpoint _: URL, sessionToken _: Data) async throws {
         connectCount += 1
@@ -1840,12 +2259,27 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
     }
 
     func send(_ message: WebSocketTransportMessage) async throws {
-        guard case .binary = message else { return }
-        replayBlocked = true
-        if !replayReleased {
-            await withCheckedContinuation { replayContinuation = $0 }
+        sent.append(message)
+        let shouldBlock: Bool
+        switch message {
+        case .binary:
+            binarySendCount += 1
+            shouldBlock = binarySendCount > binarySendCountBeforeBlocking
+        case .text:
+            textSendCount += 1
+            shouldBlock = textSendCountBeforeBlocking.map {
+                textSendCount > $0
+            } ?? false
         }
-        binaryGenerations.append(generation)
+        if shouldBlock, !replayBlocked {
+            replayBlocked = true
+            if !replayReleased {
+                await withCheckedContinuation { replayContinuation = $0 }
+            }
+        }
+        if case .binary = message {
+            binaryGenerations.append(generation)
+        }
     }
 
     func receive() async throws -> WebSocketTransportMessage {
@@ -1879,6 +2313,7 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
 
     func connectCountValue() -> Int { connectCount }
     func recordedBinaryGenerations() -> [Int] { binaryGenerations }
+    func sentMessages() -> [WebSocketTransportMessage] { sent }
 }
 
 private actor RecordingWebSocketTransport: WebSocketTransporting {
