@@ -73,11 +73,11 @@ public actor AudioSendWindow {
         resetID: String,
         sessionID: UUID,
         resumeFromSequence: UInt64
-    ) -> [AudioFrame] {
+    ) -> [AudioFrame]? {
         guard let reset = pendingReset,
               reset.resetID == resetID,
               self.sessionID == sessionID,
-              reset.resumeFromSequence == resumeFromSequence else { return [] }
+              reset.resumeFromSequence == resumeFromSequence else { return nil }
         pendingReset = nil
         pending = reset.frames.filter { $0.sequence >= resumeFromSequence }
         if let first = pending.first {

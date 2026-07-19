@@ -28,13 +28,41 @@ final class AudioSendWindowTests: XCTestCase {
         let staleAck = await window.completeReset(
             resetID: "wrong", sessionID: sessionID, resumeFromSequence: 10
         )
+        let wrongSessionAck = await window.completeReset(
+            resetID: "r1", sessionID: UUID(), resumeFromSequence: 10
+        )
+        let wrongResumeAck = await window.completeReset(
+            resetID: "r1", sessionID: sessionID, resumeFromSequence: 11
+        )
         XCTAssertTrue(blocked.isEmpty)
-        XCTAssertTrue(staleAck.isEmpty)
-        let released = await window.completeReset(
+        XCTAssertNil(staleAck)
+        XCTAssertNil(wrongSessionAck)
+        XCTAssertNil(wrongResumeAck)
+        let releasedValue = await window.completeReset(
             resetID: "r1", sessionID: sessionID, resumeFromSequence: 10
         )
+        guard let released = releasedValue else {
+            XCTFail("an exact reset acknowledgement must return released frames")
+            return
+        }
         XCTAssertEqual(released.map(\.sequence), [10])
         XCTAssertTrue(released.first?.hasFlag(.discontinuity) == true)
+    }
+
+    func testExactResetAckWithoutQueuedFramesReturnsPresentEmptyResult() async {
+        let sessionID = UUID()
+        let window = AudioSendWindow(sessionID: sessionID)
+        await window.beginReset(resetID: "r1", resumeFromSequence: 10)
+
+        let result = await window.completeReset(
+            resetID: "r1", sessionID: sessionID, resumeFromSequence: 10
+        )
+
+        guard let frames = result else {
+            XCTFail("an exact reset acknowledgement must return a present result")
+            return
+        }
+        XCTAssertTrue(frames.isEmpty)
     }
 
     func testReplayOverflowUsesSameSessionSilenceAndNoTriggerCursor() {

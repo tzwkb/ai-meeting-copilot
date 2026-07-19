@@ -83,6 +83,15 @@ public actor WebSocketIPCClient {
         let restored: CheckpointMessage
     }
 
+    private struct PendingAudioReset: Sendable {
+        let ownerID: UUID
+        let resetID: String
+        let sessionID: UUID
+        let resumeFromSequence: UInt64
+        let connectionGeneration: UInt64
+        let window: AudioSendWindow
+    }
+
     private struct TransportConnectOwner: Sendable, Equatable {
         let token: UUID
         let generation: UInt64
@@ -102,11 +111,11 @@ public actor WebSocketIPCClient {
     private var sendWindow: AudioSendWindow?
     private var activeSessionID: UUID?
     private var outstandingHeartbeats: Set<String> = []
-    private var pendingResetID: String?
+    private var pendingAudioReset: PendingAudioReset?
     private var heartbeatRecoveryRequested = false
     private var checkpointRestoreState: CheckpointRestoreState?
     // Restore responses lack correlation IDs, so a connection permits one restore attempt.
-    private var checkpointRestoreEpochAvailable = true
+    private var checkpointRestoreEpochAvailable = false
     private var checkpointRestoreProcessing = false
     private var activeCheckpointReplayEpoch: CheckpointReplayEpoch?
     private var pendingCheckpointResetReplay: PendingCheckpointResetReplay?
@@ -115,9 +124,9 @@ public actor WebSocketIPCClient {
     private var activeTransportConnectOwner: TransportConnectOwner?
     private var activeTransportCloseCount = 0
     private var connectionGeneration: UInt64 = 0
-    private var transportGeneration: UInt64? = 0
-    private var configuredTransportGeneration: UInt64? = 0
-    private var externallySendableGeneration: UInt64? = 0
+    private var transportGeneration: UInt64?
+    private var configuredTransportGeneration: UInt64?
+    private var externallySendableGeneration: UInt64?
     private var transportMayBeOpen = false
     private var pendingSessionStart: PendingSessionStart?
     private var closeOperations: Set<UUID> = []
@@ -154,9 +163,7 @@ public actor WebSocketIPCClient {
         guard !isClosing else { throw CancellationError() }
         connectionGeneration &+= 1
         let generation = connectionGeneration
-        let interruptedReset = pendingResetID.flatMap { resetID in
-            sendWindow.map { (resetID, $0) }
-        }
+        let interruptedReset = takePendingAudioReset()
         configuredTransportGeneration = nil
         externallySendableGeneration = nil
         receiveTask?.cancel()
@@ -167,10 +174,14 @@ public actor WebSocketIPCClient {
         checkpointRestoreEpochAvailable = false
         activeCheckpointReplayEpoch = nil
         pendingCheckpointResetReplay = nil
-        pendingResetID = nil
         pendingSessionStart = nil
         serverRejectionCode = nil
         state = .connecting
+        if let interruptedReset {
+            await cancelAudioReset(interruptedReset)
+            guard generation == connectionGeneration else { throw CancellationError() }
+            try Task.checkCancellation()
+        }
         let clock = ContinuousClock()
         let connectionDrainDeadline = clock.now.advanced(by: connectionDrainTimeout)
         while activeTransportSendCount > 0
@@ -190,10 +201,6 @@ public actor WebSocketIPCClient {
                 )
             }
             try await Task.sleep(for: min(.milliseconds(1), remaining))
-        }
-        if let (resetID, window) = interruptedReset {
-            await window.cancelReset(resetID: resetID)
-            guard generation == connectionGeneration else { throw CancellationError() }
         }
         if transportMayBeOpen {
             transportGeneration = nil
@@ -254,11 +261,14 @@ public actor WebSocketIPCClient {
         }
         for _ in 0..<1_000 {
             guard generation == connectionGeneration else { throw CancellationError() }
-            if state == .authenticated {
+            switch state {
+            case .authenticated, .configured:
                 pendingSessionStart = nil
                 checkpointRestoreState = nil
                 checkpointRestoreEpochAvailable = true
                 return
+            case .disconnected, .connecting, .recovering:
+                break
             }
             if let serverRejectionCode {
                 state = .recovering
@@ -332,10 +342,10 @@ public actor WebSocketIPCClient {
         checkpointRestoreState = nil
         activeCheckpointReplayEpoch = nil
         pendingCheckpointResetReplay = nil
+        pendingAudioReset = nil
         activeSessionID = sessionID
         sendWindow = AudioSendWindow(sessionID: sessionID)
         currentRequestID = nil
-        pendingResetID = nil
         serverRejectionCode = nil
         checkpoint = nil
         coalescingTask?.cancel()
@@ -348,11 +358,11 @@ public actor WebSocketIPCClient {
         checkpointRestoreState = nil
         activeCheckpointReplayEpoch = nil
         pendingCheckpointResetReplay = nil
+        pendingAudioReset = nil
         activeSessionID = nil
         let oldWindow = sendWindow
         sendWindow = nil
         currentRequestID = nil
-        pendingResetID = nil
         checkpoint = nil
         coalescingTask?.cancel()
         coalescingTask = nil
@@ -521,7 +531,7 @@ public actor WebSocketIPCClient {
             )
             return token
         } catch {
-            cancelCheckpointRestore(token)
+            await cancelCheckpointRestore(token)
             throw error
         }
     }
@@ -547,13 +557,13 @@ public actor WebSocketIPCClient {
             )
             return token
         } catch {
-            cancelCheckpointRestore(token)
+            await cancelCheckpointRestore(token)
             throw error
         }
     }
 
-    public func cancelCheckpointRestore(_ token: CheckpointRestoreToken) {
-        failCheckpointRestore(token)
+    public func cancelCheckpointRestore(_ token: CheckpointRestoreToken) async {
+        await failCheckpointRestore(token)
     }
 
     public func waitForCheckpointRestore(
@@ -568,33 +578,30 @@ public actor WebSocketIPCClient {
         }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
-        var claimed = false
-        defer {
-            if claimed {
-                if checkpointRestoreState?.token == token {
-                    checkpointRestoreState = nil
+        do {
+            while clock.now < deadline {
+                try Task.checkCancellation()
+                guard let restore = checkpointRestoreState,
+                      restore.token == token else {
+                    throw WebSocketIPCClientError.serverRejected(
+                        "checkpoint_restore_reconnect_required"
+                    )
                 }
-            } else {
-                failCheckpointRestore(token)
+                if restore.phase == .completed {
+                    if checkpointRestoreState?.token == token {
+                        checkpointRestoreState = nil
+                    }
+                    return
+                }
+                let remaining = clock.now.duration(to: deadline)
+                guard remaining > .zero else { break }
+                try await Task.sleep(for: min(pollInterval, remaining))
             }
+            throw WebSocketIPCClientError.serverRejected("checkpoint_restore_timeout")
+        } catch {
+            await failCheckpointRestore(token)
+            throw error
         }
-        while clock.now < deadline {
-            try Task.checkCancellation()
-            guard let restore = checkpointRestoreState,
-                  restore.token == token else {
-                throw WebSocketIPCClientError.serverRejected(
-                    "checkpoint_restore_reconnect_required"
-                )
-            }
-            if restore.phase == .completed {
-                claimed = true
-                return
-            }
-            let remaining = clock.now.duration(to: deadline)
-            guard remaining > .zero else { break }
-            try await Task.sleep(for: min(pollInterval, remaining))
-        }
-        throw WebSocketIPCClientError.serverRejected("checkpoint_restore_timeout")
     }
 
     public func requestAudioReset(
@@ -607,9 +614,19 @@ public actor WebSocketIPCClient {
         }
         let generation = connectionGeneration
         try ensureExternallySendableGeneration(generation)
-        guard pendingResetID == nil else { throw WebSocketIPCClientError.resetAlreadyPending }
+        guard pendingAudioReset == nil else {
+            throw WebSocketIPCClientError.resetAlreadyPending
+        }
         let resetID = UUID().uuidString
-        pendingResetID = resetID
+        let reset = PendingAudioReset(
+            ownerID: UUID(),
+            resetID: resetID,
+            sessionID: sessionID,
+            resumeFromSequence: resumeFromSequence,
+            connectionGeneration: generation,
+            window: window
+        )
+        pendingAudioReset = reset
         activeAudioResetCount += 1
         defer { activeAudioResetCount -= 1 }
         await window.beginReset(resetID: resetID, resumeFromSequence: resumeFromSequence)
@@ -617,7 +634,7 @@ public actor WebSocketIPCClient {
             guard generation == connectionGeneration,
                   activeSessionID == sessionID,
                   sendWindow === window,
-                  pendingResetID == resetID else {
+                  isPendingAudioReset(reset) else {
                 throw CancellationError()
             }
             try ensureExternallySendableGeneration(generation)
@@ -633,9 +650,14 @@ public actor WebSocketIPCClient {
                 connectionGeneration: generation
             )
         } catch {
-            await window.cancelReset(resetID: resetID)
-            if pendingResetID == resetID {
-                pendingResetID = nil
+            if let interruptedReset = takePendingAudioReset(matching: reset) {
+                await cancelAudioReset(interruptedReset)
+            }
+            if generation == connectionGeneration,
+               activeSessionID == sessionID,
+               sendWindow === window,
+               state != .recovering {
+                await requestRecovery(.transportClosed)
             }
             throw error
         }
@@ -735,7 +757,7 @@ public actor WebSocketIPCClient {
 
     public func currentResourceQueueDepth() async -> Int {
         let audioDepth = await sendWindow?.currentDepth ?? 0
-        let resetDepth = pendingResetID == nil ? 0 : 1
+        let resetDepth = pendingAudioReset == nil ? 0 : 1
         let resumeDepth: Int
         if case let .automatic(pending)? = checkpointRestoreState?.kind {
             resumeDepth = pending.retainedFrames.count
@@ -769,17 +791,21 @@ public actor WebSocketIPCClient {
     private func requestRecovery(_ reason: IPCRecoveryReason) async {
         guard state != .recovering else { return }
         let generation = connectionGeneration
+        let interruptedReset = takePendingAudioReset()
         checkpointRestoreState = nil
         checkpointRestoreEpochAvailable = false
         activeCheckpointReplayEpoch = nil
         pendingCheckpointResetReplay = nil
-        pendingResetID = nil
         let suppressRecoveryHandler = pendingSessionStart != nil
         pendingSessionStart?.transportLost = true
         state = .recovering
         transportGeneration = nil
         configuredTransportGeneration = nil
         externallySendableGeneration = nil
+        if let interruptedReset {
+            await cancelAudioReset(interruptedReset)
+            guard generation == connectionGeneration else { return }
+        }
         await closeTransport()
         guard generation == connectionGeneration else { return }
         transportMayBeOpen = false
@@ -809,24 +835,37 @@ public actor WebSocketIPCClient {
             }
         case let .audioResetAck(value):
             if let pending = pendingCheckpointResetReplay {
-                guard value.resetID == pending.resetID,
+                guard let reset = pendingAudioReset,
+                      value.resetID == pending.resetID,
                       value.sessionID == pending.sessionID,
-                      value.resumeFromSequence == pending.resumeFromSequence else {
+                      value.resumeFromSequence == pending.resumeFromSequence,
+                      reset.resetID == pending.resetID,
+                      reset.sessionID == pending.sessionID,
+                      reset.resumeFromSequence == pending.resumeFromSequence,
+                      reset.connectionGeneration == pending.epoch.connectionGeneration,
+                      reset.connectionGeneration == connectionGeneration,
+                      reset.window === sendWindow else {
                     return
                 }
-                pendingResetID = nil
-                pendingCheckpointResetReplay = nil
                 try beginCheckpointReplay(pending.epoch)
                 defer { endCheckpointReplay(pending.epoch) }
+                activeAudioResetCount += 1
+                defer { activeAudioResetCount -= 1 }
                 do {
-                    guard let sendWindow else {
-                        throw WebSocketIPCClientError.sessionNotActive
-                    }
-                    let frames = await sendWindow.completeReset(
+                    guard let frames = await reset.window.completeReset(
                         resetID: value.resetID,
                         sessionID: value.sessionID,
                         resumeFromSequence: value.resumeFromSequence
-                    )
+                    ) else {
+                        throw WebSocketIPCClientError.serverRejected(
+                            "audio_reset_state_mismatch"
+                        )
+                    }
+                    try ensureCheckpointReplay(pending.epoch)
+                    guard takePendingAudioReset(matching: reset) != nil else {
+                        throw CancellationError()
+                    }
+                    pendingCheckpointResetReplay = nil
                     try await sendBinaryFrames(
                         frames,
                         checkpointReplayEpoch: pending.epoch
@@ -836,20 +875,37 @@ public actor WebSocketIPCClient {
                         epoch: pending.epoch
                     )
                 } catch {
-                    failCheckpointRestore(pending.epoch.token)
+                    await failCheckpointRestore(pending.epoch.token)
                     throw error
                 }
                 return
             }
-            guard value.resetID == pendingResetID, let sendWindow else { return }
-            let generation = connectionGeneration
-            pendingResetID = nil
-            let frames = await sendWindow.completeReset(
+            guard let reset = pendingAudioReset,
+                  value.resetID == reset.resetID,
+                  value.sessionID == reset.sessionID,
+                  value.resumeFromSequence == reset.resumeFromSequence,
+                  reset.connectionGeneration == connectionGeneration,
+                  reset.sessionID == activeSessionID,
+                  reset.window === sendWindow else { return }
+            activeAudioResetCount += 1
+            defer { activeAudioResetCount -= 1 }
+            guard let frames = await reset.window.completeReset(
                 resetID: value.resetID,
                 sessionID: value.sessionID,
                 resumeFromSequence: value.resumeFromSequence
+            ) else {
+                throw WebSocketIPCClientError.serverRejected(
+                    "audio_reset_state_mismatch"
+                )
+            }
+            try ensureConnectionGeneration(reset.connectionGeneration)
+            guard takePendingAudioReset(matching: reset) != nil else {
+                throw CancellationError()
+            }
+            try await sendBinaryFrames(
+                frames,
+                connectionGeneration: reset.connectionGeneration
             )
-            try await sendBinaryFrames(frames, connectionGeneration: generation)
         case let .checkpoint(value):
             if checkpoint.map({ value.ledgerGeneration >= $0.ledgerGeneration }) ?? true {
                 checkpoint = value
@@ -885,15 +941,22 @@ public actor WebSocketIPCClient {
                 }
                 try await completeCheckpointRestore(value, epoch: epoch)
             } catch {
-                failCheckpointRestore(restore.token)
+                await failCheckpointRestore(restore.token)
                 throw error
             }
             return
         case let .error(value):
+            let interruptedReset = takePendingAudioReset()
             checkpointRestoreState = nil
             activeCheckpointReplayEpoch = nil
             pendingCheckpointResetReplay = nil
-            pendingResetID = nil
+            if let interruptedReset {
+                await cancelAudioReset(interruptedReset)
+                guard interruptedReset.connectionGeneration == connectionGeneration else {
+                    return
+                }
+                await requestRecovery(.transportClosed)
+            }
             if pendingSessionStart != nil {
                 pendingSessionStart?.errorCodes.append(value.code)
                 if value.code == "knowledge_index_not_ready" { return }
@@ -939,6 +1002,26 @@ public actor WebSocketIPCClient {
         await eventSink(event)
     }
 
+    private func isPendingAudioReset(_ reset: PendingAudioReset) -> Bool {
+        pendingAudioReset?.ownerID == reset.ownerID
+    }
+
+    private func takePendingAudioReset() -> PendingAudioReset? {
+        defer { pendingAudioReset = nil }
+        return pendingAudioReset
+    }
+
+    private func takePendingAudioReset(
+        matching reset: PendingAudioReset
+    ) -> PendingAudioReset? {
+        guard isPendingAudioReset(reset) else { return nil }
+        return takePendingAudioReset()
+    }
+
+    private func cancelAudioReset(_ reset: PendingAudioReset) async {
+        await reset.window.cancelReset(resetID: reset.resetID)
+    }
+
     private func ensureCheckpointRestoreCanBegin() throws {
         guard checkpointRestoreState == nil else {
             throw WebSocketIPCClientError.serverRejected(
@@ -958,15 +1041,26 @@ public actor WebSocketIPCClient {
         }
     }
 
-    private func failCheckpointRestore(_ token: CheckpointRestoreToken) {
+    private func failCheckpointRestore(_ token: CheckpointRestoreToken) async {
         guard checkpointRestoreState?.token == token else { return }
         checkpointRestoreState = nil
-        if pendingCheckpointResetReplay?.epoch.token == token {
+        var interruptedReset: PendingAudioReset?
+        if let pending = pendingCheckpointResetReplay,
+           pending.epoch.token == token {
             pendingCheckpointResetReplay = nil
-            pendingResetID = nil
+            if let reset = pendingAudioReset,
+               reset.resetID == pending.resetID,
+               reset.sessionID == pending.sessionID,
+               reset.resumeFromSequence == pending.resumeFromSequence,
+               reset.connectionGeneration == pending.epoch.connectionGeneration {
+                interruptedReset = takePendingAudioReset(matching: reset)
+            }
         }
         if activeCheckpointReplayEpoch?.token == token {
             activeCheckpointReplayEpoch = nil
+        }
+        if let interruptedReset {
+            await cancelAudioReset(interruptedReset)
         }
     }
 
@@ -1140,14 +1234,27 @@ public actor WebSocketIPCClient {
             lastSuggestion: restored.lastSuggestion
         )
         if plan.requiresReset, let resume = plan.resumeFromSequence {
+            guard pendingAudioReset == nil else {
+                throw WebSocketIPCClientError.resetAlreadyPending
+            }
             let resetID = UUID().uuidString
-            pendingResetID = resetID
+            let reset = PendingAudioReset(
+                ownerID: UUID(),
+                resetID: resetID,
+                sessionID: pending.sessionID,
+                resumeFromSequence: resume,
+                connectionGeneration: epoch.connectionGeneration,
+                window: sendWindow
+            )
+            pendingAudioReset = reset
             await sendWindow.beginReset(resetID: resetID, resumeFromSequence: resume)
             for frame in plan.frames {
                 try ensureCheckpointReplay(epoch)
+                guard isPendingAudioReset(reset) else { throw CancellationError() }
                 _ = await sendWindow.enqueue(frame)
             }
             try ensureCheckpointReplay(epoch)
+            guard isPendingAudioReset(reset) else { throw CancellationError() }
             pendingCheckpointResetReplay = PendingCheckpointResetReplay(
                 resetID: resetID,
                 sessionID: pending.sessionID,
@@ -1155,13 +1262,14 @@ public actor WebSocketIPCClient {
                 epoch: epoch,
                 restored: restored
             )
-            try await send(.resetAudioStream(
+            try ensureCheckpointReplay(epoch)
+            try await sendTransportMessage(.text(codec.encode(.resetAudioStream(
                 resetID: resetID,
                 sessionID: pending.sessionID,
                 droppedAfterSequence: restored.lastAudioAck?.sequence,
                 resumeFromSequence: resume,
                 reason: .replayOverflow
-            ))
+            ))), connectionGeneration: epoch.connectionGeneration)
             try ensureCheckpointReplay(epoch)
             return true
         }
