@@ -12,8 +12,11 @@ public struct SuggestionOverlayView: View {
         VStack(spacing: 0) {
             CompactSuggestionCard(model: model)
             if model.isExpanded {
-                ExpandedSuggestionDetail(model: model)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                ScrollView(.vertical) {
+                    ExpandedSuggestionDetail(model: model)
+                }
+                .accessibilityIdentifier("suggestion-details-scroll")
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .frame(minWidth: 420, idealWidth: 520, maxWidth: 720)

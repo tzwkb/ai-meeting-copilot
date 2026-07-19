@@ -7,17 +7,21 @@ final class MeetingCopilotUITests: XCTestCase {
         XCTAssertTrue(app.groups["suggestion-overlay"].waitForExistence(timeout: 5))
         let showDetails = app.buttons["Show suggestion details"]
         let hideDetails = app.buttons["Hide suggestion details"]
+        let detailsScroll = app.scrollViews["suggestion-details-scroll"]
         XCTAssertTrue(showDetails.waitForExistence(timeout: 2))
         XCTAssertFalse(hideDetails.exists)
+        XCTAssertFalse(detailsScroll.exists)
 
         showDetails.click()
 
         XCTAssertTrue(app.groups["suggestion-details"].waitForExistence(timeout: 2))
+        XCTAssertTrue(detailsScroll.waitForExistence(timeout: 2))
         XCTAssertTrue(hideDetails.waitForExistence(timeout: 2))
         XCTAssertTrue(showDetails.waitForNonExistence(timeout: 2))
 
         hideDetails.click()
 
+        XCTAssertTrue(detailsScroll.waitForNonExistence(timeout: 2))
         XCTAssertTrue(showDetails.waitForExistence(timeout: 2))
         XCTAssertTrue(hideDetails.waitForNonExistence(timeout: 2))
     }
