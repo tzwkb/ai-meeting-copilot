@@ -396,9 +396,11 @@ final class MeetingRuntimeController {
             )
         )
         restoreSelections()
+        restoreDeliveryDefaultRootsIfNeeded()
         refreshCredentialState()
         refreshApplicationCandidates()
         installOverlayActions()
+        refreshStartAvailability()
     }
 
     var lifecycleLabel: String {
@@ -422,6 +424,7 @@ final class MeetingRuntimeController {
     }
 
     var canStartMeeting: Bool {
+        guard knowledgeSelection != nil, outputURL != nil else { return false }
         guard sessionActionTask == nil, !serviceRecoveryInProgress else { return false }
         guard sessionController == nil || sessionController?.state == .idle else { return false }
         return recoverableMeetings.isEmpty || recoveredMeetingAwaitingAttach
@@ -501,9 +504,11 @@ final class MeetingRuntimeController {
             knowledgeRootPath = selection.canonicalURL.path
             defaults.set(selection.bookmarkData, forKey: DefaultsKey.knowledgeBookmark)
             statusCode = selection.warningCode
+            refreshStartAvailability()
             invalidateRuntime()
         } catch {
             statusCode = "knowledge_root_invalid"
+            refreshStartAvailability()
         }
     }
 
@@ -527,9 +532,11 @@ final class MeetingRuntimeController {
             defaults.set(bookmark, forKey: DefaultsKey.outputBookmark)
             stopAccessing(previous)
             statusCode = nil
+            refreshStartAvailability()
             invalidateRuntime()
         } catch {
             statusCode = "meeting_output_root_invalid"
+            refreshStartAvailability()
         }
     }
 
@@ -585,6 +592,7 @@ final class MeetingRuntimeController {
 
     func startMeeting() {
         guard canStartMeeting else {
+            refreshStartAvailability()
             if !recoverableMeetings.isEmpty, !recoveredMeetingAwaitingAttach {
                 statusCode = "recoverable_meeting_action_required"
             }
@@ -1164,6 +1172,63 @@ final class MeetingRuntimeController {
                ) {
                 defaults.set(refreshed, forKey: DefaultsKey.outputBookmark)
             }
+        }
+        refreshStartAvailability()
+    }
+
+    static func deliveryDefaultRoots(
+        appBundleURL: URL
+    ) -> (knowledgeRoot: URL, outputRoot: URL)? {
+#if DEBUG
+        let deliveryRoot = appBundleURL.deletingLastPathComponent()
+        let knowledge = deliveryRoot
+            .appendingPathComponent("我的知识库", isDirectory: true)
+            .standardizedFileURL
+        let output = deliveryRoot
+            .appendingPathComponent("会议纪要", isDirectory: true)
+            .standardizedFileURL
+        let keys: Set<URLResourceKey> = [.isDirectoryKey]
+        guard (try? knowledge.resourceValues(forKeys: keys).isDirectory) == true,
+              (try? output.resourceValues(forKeys: keys).isDirectory) == true else {
+            return nil
+        }
+        return (knowledgeRoot: knowledge, outputRoot: output)
+#else
+        return nil
+#endif
+    }
+
+    private func restoreDeliveryDefaultRootsIfNeeded() {
+        guard knowledgeSelection == nil || outputURL == nil,
+              let roots = Self.deliveryDefaultRoots(appBundleURL: Bundle.main.bundleURL) else {
+            return
+        }
+        if knowledgeSelection == nil,
+           let selection = try? rootController.select(roots.knowledgeRoot) {
+            knowledgeSelection = selection
+            knowledgeRootPath = selection.canonicalURL.path
+            beginAccessing(selection.canonicalURL)
+            defaults.set(selection.bookmarkData, forKey: DefaultsKey.knowledgeBookmark)
+        }
+        if outputURL == nil,
+           let bookmark = try? roots.outputRoot.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+           ) {
+            outputURL = roots.outputRoot
+            outputRootPath = roots.outputRoot.path
+            beginAccessing(roots.outputRoot)
+            defaults.set(bookmark, forKey: DefaultsKey.outputBookmark)
+        }
+        refreshStartAvailability()
+    }
+
+    private func refreshStartAvailability() {
+        if knowledgeSelection == nil || outputURL == nil {
+            overlayModel.startDisabledReason = "Setup required: select knowledge and notes roots."
+        } else {
+            overlayModel.startDisabledReason = nil
         }
     }
 

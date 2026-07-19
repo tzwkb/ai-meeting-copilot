@@ -148,6 +148,7 @@ public struct CompactSuggestionCard: View {
                 switch model.controlStatus {
                 case .idle, .error:
                     controlButton("Start", icon: "play.fill", action: model.startMeeting)
+                        .disabled(!model.canStartMeeting)
                     SettingsLink {
                         Label("Setup", systemImage: "gearshape.fill")
                     }
@@ -171,6 +172,13 @@ public struct CompactSuggestionCard: View {
                     controlButton("Retry save", icon: "arrow.clockwise", action: model.endMeeting)
                 }
                 Spacer()
+            }
+            if let reason = model.startDisabledReason,
+               model.controlStatus == .idle || model.controlStatus == .error {
+                Label(reason, systemImage: "wrench.and.screwdriver.fill")
+                    .font(.system(.caption, design: .monospaced, weight: .semibold))
+                    .foregroundStyle(Palette.warning)
+                    .accessibilityIdentifier("start-disabled-reason")
             }
         }
         .font(.system(.caption2, design: .monospaced, weight: .semibold))

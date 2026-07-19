@@ -34,6 +34,7 @@ public final class SuggestionOverlayModel {
     public var captureScope: CaptureScope
     public var captureStatus: CaptureDisplayStatus
     public var controlStatus: MeetingControlStatus
+    public var startDisabledReason: String?
     public var shortcutConflicts: [String: String]
     @ObservationIgnored private var startAction: (@MainActor @Sendable () -> Void)?
     @ObservationIgnored private var pauseResumeAction: (@MainActor @Sendable () -> Void)?
@@ -52,6 +53,7 @@ public final class SuggestionOverlayModel {
         captureScope: CaptureScope = .allSystemAudio,
         captureStatus: CaptureDisplayStatus = .idle,
         controlStatus: MeetingControlStatus = .idle,
+        startDisabledReason: String? = nil,
         shortcutConflicts: [String: String] = [:]
     ) {
         self.state = state
@@ -60,7 +62,12 @@ public final class SuggestionOverlayModel {
         self.captureScope = captureScope
         self.captureStatus = captureStatus
         self.controlStatus = controlStatus
+        self.startDisabledReason = startDisabledReason
         self.shortcutConflicts = shortcutConflicts
+    }
+
+    public var canStartMeeting: Bool {
+        startDisabledReason == nil
     }
 
     public func send(_ action: SuggestionAction) {
@@ -101,7 +108,10 @@ public final class SuggestionOverlayModel {
         languageAction = setLanguage
     }
 
-    public func startMeeting() { startAction?() }
+    public func startMeeting() {
+        guard canStartMeeting else { return }
+        startAction?()
+    }
     public func pauseOrResumeMeeting() { pauseResumeAction?() }
     public func endMeeting() { endAction?() }
     public func forceGenerate() { forceGenerateAction?() }

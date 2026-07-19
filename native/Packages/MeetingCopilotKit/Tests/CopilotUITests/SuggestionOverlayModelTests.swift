@@ -41,4 +41,26 @@ final class SuggestionOverlayModelTests: XCTestCase {
             "Already used by another application"
         )
     }
+
+    func testStartActionIsBlockedUntilSetupIsComplete() {
+        let model = SuggestionOverlayModel(startDisabledReason: "Select knowledge and notes roots in Setup.")
+        var startCount = 0
+        model.configureMeetingActions(
+            start: { startCount += 1 },
+            pauseResume: {},
+            end: {},
+            forceGenerate: {},
+            setLanguage: { _ in }
+        )
+
+        model.startMeeting()
+        XCTAssertEqual(startCount, 0)
+        XCTAssertFalse(model.canStartMeeting)
+        XCTAssertEqual(model.startDisabledReason, "Select knowledge and notes roots in Setup.")
+
+        model.startDisabledReason = nil
+        model.startMeeting()
+        XCTAssertEqual(startCount, 1)
+        XCTAssertTrue(model.canStartMeeting)
+    }
 }
