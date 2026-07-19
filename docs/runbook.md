@@ -59,11 +59,27 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 3. Select a separate meeting-output directory, such as the repository's `会议纪要`; do not place output
    under the Knowledge Root.
 4. Manually allow microphone and system-audio/screen-recording permissions when macOS asks.
-5. Start the meeting from the App. The App suggests text only; the user remains the speaker and
-   sender.
+5. Start the meeting from the App. The control may remain `Starting` for up to 60 seconds while the
+   mandatory knowledge scan reconciles the selected Markdown. Audio capture remains inactive until
+   the service accepts the session; the App does not expose active meeting controls during this
+   wait. The App suggests text only; the user remains the speaker and sender.
 
 The current App is
 `/Users/spellbook/Desktop/AI-Meeting-Copilot/MeetingCopilot-Debug.app`.
+
+### Knowledge identity and startup
+
+When Foundation cannot provide a stable document identifier, the local fallback identity is bound
+to the Knowledge Root's canonical path and volume. Reopening the same canonical path on the same
+volume reuses the complete UUID and identity proof. Replacing content at that path keeps the
+identity, but the mandatory scan reconciles changed, added, and deleted Markdown before a meeting
+is accepted. Moving the root to another path or transferring it to another volume creates a new
+identity and rebuilds its index.
+
+During `Starting`, transient `knowledge_index_not_ready` events may be written only to the
+content-free service metrics. These records contain no transcript, suggestion, Markdown, or other
+body text. The transient code must not reach the suggestion UI and must not precede rejected audio
+frames, because capture remains inactive until acceptance.
 
 ## Future Release first launch
 
@@ -124,6 +140,7 @@ stored only in the selected Markdown output after autosave.
 | `blocked_artifact_distribution` | Release engineering must provide exact immutable bytes. |
 | `runtime_profile_hash_mismatch` | Do not mix manifests, profiles, or app builds. |
 | `knowledge_root_unavailable` | Re-select the Knowledge Root and refresh its bookmark. |
+| `knowledge_index_start_timeout` | The mandatory scan did not become ready within 60 seconds; keep capture stopped, inspect content-free metrics, and retry Start. |
 | `storage_write_failed` | Check the selected meeting-output directory and available space. |
 | `llm_timeout` | Keep the extractive fallback; verify network/provider availability. |
 

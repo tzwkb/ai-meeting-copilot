@@ -1,6 +1,9 @@
 # Limitations
 
 - Meeting capture starts manually. The app does not silently join or monitor meetings.
+- Start can remain `Starting` for up to 60 seconds while the mandatory knowledge scan reconciles
+  Markdown. Audio capture remains inactive until the service accepts the session; a timeout or
+  non-transient rejection therefore cannot create a frontend-only active meeting.
 - Suggestions are drafts only. A human must speak, edit, or send every response.
 - System-audio capture can include notifications, shared video, or unrelated audio routed through
   the selected device. Process selection and user review remain necessary.
@@ -42,6 +45,9 @@
 - The directly double-clickable `MeetingCopilot-Debug.app` is a current-Mac debug convenience. It
   stores this repository's absolute path in its `Info.plist` and depends on the local source tree and
   `.venv`; it is not portable, notarized, or suitable to copy to another Mac as a Release build.
+- A fallback Knowledge Root identity is path-bound: the same canonical path on the same volume
+  reuses its complete UUID and proof, and the mandatory scan reconciles replacement content. Moving
+  the directory or transferring it to another volume creates a new identity and rebuilds the index.
 - Distribution requires a signed, notarized arm64 app plus a real macOS 14.2.x clean-machine run.
   The current archive is mechanically arm64-only at minOS 14.2 and passes strict local code-sign
   verification, but it is ad-hoc signed, has no TeamIdentifier, is rejected by Gatekeeper, and its
@@ -74,6 +80,9 @@
   the native driver and records source-fixture/service process identity, but does not cryptographically
   bind the complete Python source tree, runtime profile, or schemas. A fresh two-hour soak is deferred
   stability/release-hardening work and is not an immediate Debug-use blocker.
-- IPC has no separate initial-knowledge-index-ready event. Session start is guarded by runtime
-  readiness, and validation uses an ordered start/heartbeat barrier plus per-turn SourceRef audits;
-  this attests readiness without a fixed delay, but it does not expose detailed indexing progress.
+- IPC has no separate initial-knowledge-index-ready event or detailed indexing progress. Session
+  start uses an ordered start/heartbeat barrier. A transient `knowledge_index_not_ready` may appear
+  only in content-free service metrics with no transcript, suggestion, Markdown, or other body text;
+  it must not reach the suggestion UI or precede rejected audio frames. The real UI startup,
+  latency, index-migration, stale-index move, and final packaging checks remain pending and are not
+  claimed by this limitation statement.

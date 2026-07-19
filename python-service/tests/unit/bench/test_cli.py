@@ -222,7 +222,7 @@ def run(_config: Path, _output_root: Path) -> StageRunResult:
 def test_canonical_plan_uses_in_process_winner_artifact_promotion() -> None:
     plan = (
         Path(__file__).parents[4]
-        / "docs/superpowers/plans/2026-07-17-ai-meeting-copilot-mvp.md"
+        / "docs/development-history/plans/2026-07-17-ai-meeting-copilot-mvp.md"
     ).read_text()
     assert "StageRunResult" in plan
     assert "Mapping[str, TrustedArtifactInput]" in plan

@@ -43,6 +43,8 @@ Reusing the complete UUID/proof pair is required because Python rejects a known 
 
 This changes the fallback trust model deliberately: replacing a directory at the same path on the same volume is treated as the same knowledge root. The mandatory startup scan reconciles changed, added, and deleted Markdown before meeting acceptance, so stale content is not served to the meeting.
 
+In operational terms, the same canonical path on the same volume reuses the UUID/proof pair and reconciles replacement content; a move or cross-volume transfer creates a new identity and rebuilds the index.
+
 The wire identity remains `launch_fallback` for protocol compatibility. The user-facing warning becomes `root_identity_path_bound`, replacing the inaccurate `root_identity_not_persistent` wording.
 
 ### Server-acceptance startup barrier
@@ -57,7 +59,7 @@ The wire identity remains `launch_fallback` for protocol compatibility. The user
 6. If any other error preceded the ACK, fail immediately with that server code.
 7. If acceptance has not occurred within 60 seconds, fail with `knowledge_index_start_timeout`.
 
-Transient readiness errors used by the barrier do not reach the UI event sink and do not mark the suggestion state degraded. Other errors continue through the existing event path.
+Transient readiness errors used by the barrier may be recorded only in content-free service metrics. Those records contain no transcript, suggestion, Markdown, or other body text. The errors do not reach the UI event sink, do not mark the suggestion state degraded, and cannot precede rejected audio frames because capture remains inactive until acceptance. Other errors continue through the existing event path.
 
 If the transport or protocol fails while this barrier is pending, that start attempt fails as `session_start_transport_lost`. The IPC client suppresses its normal automatic recovery callback for this one state, so startup failure and service recovery cannot concurrently replace the same runtime. The user can start again after deterministic teardown.
 
@@ -127,12 +129,14 @@ Legacy index directories are not deleted by production startup. The known stale 
 - Repeated terminal errors perform only one teardown.
 - Starting controls expose only a disabled Starting action; Pause, Draft now, and End remain absent.
 
-### End-to-end validation
+### Pending end-to-end validation
+
+The following Task 4B checks have not yet been run; this design records required evidence, not a passing result.
 
 - Launch the rebuilt app against the real E5/Qdrant debug profile.
 - Press Start immediately after launch.
 - Observe Starting while the index scan runs and Active only after acceptance.
-- A transient `knowledge_index_not_ready` may appear in content-free service metrics while the barrier retries; confirm it never reaches the UI and that no audio frame is rejected with `session_not_active` or lifecycle command with `session_mismatch`.
+- A transient `knowledge_index_not_ready` may appear only in content-free service metrics while the barrier retries; confirm it never reaches the UI, never precedes a rejected audio frame, and is not followed by a lifecycle rejection with `session_mismatch`.
 - Force a draft from a WorldQuant question and verify evidence resolves to the imported sublibrary.
 - Require the first complete usable draft latency displayed by the App to be at most 2,000 ms.
 - End the meeting and verify the UI returns to idle and a Markdown meeting record is saved.
