@@ -11,6 +11,18 @@ import Observation
 
 private let credentialService = "com.tzwkb.meetingcopilot"
 
+private func defaultMeetingCredentialStore() -> CredentialStore {
+#if DEBUG
+    let reference = CredentialReference(service: credentialService, account: "deepseek")
+    return CredentialStore(backend: LocalCredentialFileBackend(
+        fileURL: LocalCredentialFileBackend.defaultDeepSeekURL(),
+        expectedReference: reference
+    ))
+#else
+    return CredentialStore()
+#endif
+}
+
 private final class KeychainCredentialProvider: @unchecked Sendable {
     private let store: CredentialStore
     private let reference: CredentialReference
@@ -353,7 +365,7 @@ final class MeetingRuntimeController {
     init(
         overlayModel: SuggestionOverlayModel,
         defaults: UserDefaults = .standard,
-        credentialStore: CredentialStore = CredentialStore(),
+        credentialStore: CredentialStore = defaultMeetingCredentialStore(),
         applicationCatalog: any RunningApplicationCataloging = RunningApplicationCatalog(),
         applicationLookup: any RunningApplicationLookingUp = RunningApplicationLookup()
     ) {

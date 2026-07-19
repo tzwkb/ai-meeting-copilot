@@ -1,7 +1,9 @@
-import Darwin
 import Foundation
 import XCTest
 @testable import CopilotPlatform
+#if DEBUG
+import Darwin
+#endif
 
 final class CredentialStoreTests: XCTestCase {
     func testExactServiceAndAccountReferenceRoundTripsBytes() throws {
@@ -15,6 +17,7 @@ final class CredentialStoreTests: XCTestCase {
         XCTAssertNil(try store.load(reference))
     }
 
+#if DEBUG
     func testLocalBackendRoundTripsWithPrivateModes() throws {
         let fixture = try LocalCredentialFixture()
         let backend = LocalCredentialFileBackend(
@@ -124,8 +127,10 @@ final class CredentialStoreTests: XCTestCase {
             }
         }
     }
+#endif
 }
 
+#if DEBUG
 private final class EffectiveUserIDProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
@@ -292,6 +297,7 @@ private func setMode(_ mode: mode_t, at url: URL) throws {
 private func posixError() -> NSError {
     NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
 }
+#endif
 
 private final class MemoryCredentialBackend: CredentialStoreBackend, @unchecked Sendable {
     private var values: [CredentialReference: Data] = [:]

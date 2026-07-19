@@ -28,6 +28,11 @@ public enum RealEndpointRuntimeMode: String, Codable, Sendable, Equatable {
     case bundledRelease = "bundled-release"
 }
 
+public enum CredentialSource: String, Sendable, Equatable {
+    case keychain
+    case localFile = "local_file"
+}
+
 public enum IntegrationLaunchMode: String, Codable, Sendable, Equatable {
     case deterministicFixture = "deterministic_fixture"
     case sourceDebug = "source_debug"
@@ -805,6 +810,7 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
     public let fixtureManifest: URL?
     public let providerID: String?
     public let keychainService: String?
+    public let credentialSource: CredentialSource?
     public let runNonce: String?
     public let turns: Int
     public let report: URL?
@@ -825,6 +831,7 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
             "--provider-id", "--keychain-service", "--runtime-mode", "--turns",
             "--report", "--failure-report", "--run-nonce", "--soak-duration-seconds",
             "--soak-sample-interval-seconds", "--soak-sample-tolerance-seconds",
+            "--credential-source",
         ])
         guard arguments.count.isMultiple(of: 2) else {
             throw IntegrationDriverError.invalidArguments
@@ -851,6 +858,17 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
         if values["--runtime-mode"] != nil, runtimeMode == nil {
             throw IntegrationDriverError.invalidArguments
         }
+        let credentialSource = values["--credential-source"].flatMap(
+            CredentialSource.init
+        )
+        if values["--credential-source"] != nil, credentialSource == nil {
+            throw IntegrationDriverError.invalidArguments
+        }
+#if !DEBUG
+        if credentialSource == .localFile {
+            throw IntegrationDriverError.invalidArguments
+        }
+#endif
         let repetitions = try positiveInteger(values["--repetitions"] ?? "1")
         let turns = try positiveInteger(values["--turns"] ?? "1")
         let soakDuration = try optionalPositiveDouble(values["--soak-duration-seconds"])
@@ -880,6 +898,7 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
         if scenario == .realEndpoint,
            (values["--provider-id"] == nil
                || values["--keychain-service"] == nil
+               || credentialSource == nil
                || values["--fixture-manifest"] == nil
                || values["--failure-report"] == nil
                || values["--run-nonce"] == nil) {
@@ -893,19 +912,21 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
             switch runtimeMode {
             case .sourceDebug:
 #if DEBUG
-                guard values["--service-root"] != nil else {
+                guard values["--service-root"] != nil,
+                      credentialSource == .localFile else {
                     throw IntegrationDriverError.invalidArguments
                 }
 #else
                 throw IntegrationDriverError.invalidArguments
 #endif
             case .bundledRelease:
-                guard values["--service-root"] == nil else {
+                guard values["--service-root"] == nil,
+                      credentialSource == .keychain else {
                     throw IntegrationDriverError.invalidArguments
                 }
             }
         } else if runtimeMode != nil || values["--failure-report"] != nil
-                    || values["--run-nonce"] != nil {
+                    || values["--run-nonce"] != nil || credentialSource != nil {
             throw IntegrationDriverError.invalidArguments
         }
         return IntegrationDriverOptions(
@@ -920,6 +941,7 @@ public struct IntegrationDriverOptions: Sendable, Equatable {
             },
             providerID: values["--provider-id"],
             keychainService: values["--keychain-service"],
+            credentialSource: credentialSource,
             runNonce: values["--run-nonce"],
             turns: turns,
             report: values["--report"].map {
@@ -1081,10 +1103,10 @@ public final class SupervisorScenarioExecutor:
 
     public init(
         options: IntegrationDriverOptions,
-        credentialStore: CredentialStore = CredentialStore()
+        credentialStore: CredentialStore? = nil
     ) {
         self.options = options
-        self.credentialStore = credentialStore
+        self.credentialStore = credentialStore ?? Self.defaultCredentialStore(for: options)
     }
 
     public var measuredRequestsPerExecution: Int { options.turns }
@@ -1372,22 +1394,6 @@ public final class SupervisorScenarioExecutor:
                 mode: runtimeMode,
                 repositoryRoot: options.repositoryRoot
             )
-            guard let providerID = options.providerID,
-                  let keychainService = options.keychainService else {
-                throw IntegrationDriverError.realEndpointUnavailable
-            }
-            var secret = try credentialStore.load(.init(
-                service: keychainService,
-                account: providerID
-            ))
-            defer {
-                if let byteCount = secret?.count {
-                    secret?.resetBytes(in: 0..<byteCount)
-                }
-            }
-            guard secret != nil else {
-                throw IntegrationDriverError.realEndpointUnavailable
-            }
         } else {
 #if DEBUG
             guard let repositoryRoot = options.repositoryRoot else {
@@ -1742,6 +1748,23 @@ public final class SupervisorScenarioExecutor:
             )
         }
         return requestID
+    }
+
+    private static func defaultCredentialStore(
+        for options: IntegrationDriverOptions
+    ) -> CredentialStore {
+#if DEBUG
+        if options.credentialSource == .localFile,
+           let service = options.keychainService,
+           let account = options.providerID {
+            let reference = CredentialReference(service: service, account: account)
+            return CredentialStore(backend: LocalCredentialFileBackend(
+                fileURL: LocalCredentialFileBackend.defaultDeepSeekURL(),
+                expectedReference: reference
+            ))
+        }
+#endif
+        return CredentialStore()
     }
 
     private func captureResourceSample(

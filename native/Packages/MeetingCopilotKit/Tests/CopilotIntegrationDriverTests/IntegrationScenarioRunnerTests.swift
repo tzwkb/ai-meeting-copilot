@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import XCTest
 import CopilotAudio
 import CopilotCore
@@ -964,18 +965,23 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
             "--run-nonce", String(repeating: "a", count: 64),
         ]
         XCTAssertThrowsError(try IntegrationDriverOptions.parse(
-            required + ["--runtime-mode", "source-debug"]
+            required + [
+                "--runtime-mode", "source-debug",
+                "--credential-source", "local_file",
+            ]
         ))
         XCTAssertThrowsError(try IntegrationDriverOptions.parse(
             required + [
                 "--runtime-mode", "bundled-release",
                 "--service-root", "/tmp/repository/python-service",
+                "--credential-source", "keychain",
             ]
         ))
 #if DEBUG
         let source = try IntegrationDriverOptions.parse(required + [
             "--runtime-mode", "source-debug",
             "--service-root", "/tmp/repository/python-service",
+            "--credential-source", "local_file",
         ])
         XCTAssertEqual(source.runtimeMode, .sourceDebug)
         XCTAssertEqual(source.repositoryRoot?.path, "/tmp/repository")
@@ -983,14 +989,141 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
         XCTAssertThrowsError(try IntegrationDriverOptions.parse(required + [
             "--runtime-mode", "source-debug",
             "--service-root", "/tmp/repository/python-service",
+            "--credential-source", "local_file",
         ]))
 #endif
         let bundled = try IntegrationDriverOptions.parse(
-            required + ["--runtime-mode", "bundled-release"]
+            required + [
+                "--runtime-mode", "bundled-release",
+                "--credential-source", "keychain",
+            ]
         )
         XCTAssertEqual(bundled.runtimeMode, .bundledRelease)
         XCTAssertNil(bundled.repositoryRoot)
     }
+
+    func testCredentialSourceIsRequiredOnlyForRealEndpointAndStrictlyParsed() throws {
+        let realEndpoint = [
+            "--scenario", "real-endpoint",
+            "--fixture-manifest", "/tmp/fixture.json",
+            "--provider-id", "deepseek",
+            "--keychain-service", "com.tzwkb.meetingcopilot.diagnostic",
+            "--failure-report", "/tmp/native.failure.json",
+            "--run-nonce", String(repeating: "a", count: 64),
+            "--runtime-mode", "bundled-release",
+        ]
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse(realEndpoint))
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse(
+            realEndpoint + ["--credential-source", "local-file"]
+        ))
+        let bundled = try IntegrationDriverOptions.parse(
+            realEndpoint + ["--credential-source", "keychain"]
+        )
+        XCTAssertEqual(bundled.credentialSource, .keychain)
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse(
+            realEndpoint + ["--credential-source", "local_file"]
+        ))
+
+#if DEBUG
+        let source = try IntegrationDriverOptions.parse([
+            "--scenario", "real-endpoint",
+            "--fixture-manifest", "/tmp/fixture.json",
+            "--provider-id", "deepseek",
+            "--keychain-service", "com.tzwkb.meetingcopilot.diagnostic",
+            "--failure-report", "/tmp/native.failure.json",
+            "--run-nonce", String(repeating: "b", count: 64),
+            "--runtime-mode", "source-debug",
+            "--service-root", "/tmp/repository/python-service",
+            "--credential-source", "local_file",
+        ])
+        XCTAssertEqual(source.credentialSource, .localFile)
+#else
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse([
+            "--scenario", "real-endpoint",
+            "--fixture-manifest", "/tmp/fixture.json",
+            "--provider-id", "deepseek",
+            "--keychain-service", "com.tzwkb.meetingcopilot.diagnostic",
+            "--failure-report", "/tmp/native.failure.json",
+            "--run-nonce", String(repeating: "b", count: 64),
+            "--runtime-mode", "source-debug",
+            "--service-root", "/tmp/repository/python-service",
+            "--credential-source", "local_file",
+        ]))
+#endif
+
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse([
+            "--scenario", "handshake-config",
+            "--service-root", "/tmp/repository",
+            "--credential-source", "local_file",
+        ]))
+    }
+
+#if !DEBUG
+    func testReleaseRejectsLocalFileForBundledRealEndpoint() {
+        XCTAssertThrowsError(try IntegrationDriverOptions.parse([
+            "--scenario", "real-endpoint",
+            "--fixture-manifest", "/tmp/fixture.json",
+            "--provider-id", "deepseek",
+            "--keychain-service", "com.tzwkb.meetingcopilot.diagnostic",
+            "--failure-report", "/tmp/native.failure.json",
+            "--run-nonce", String(repeating: "d", count: 64),
+            "--runtime-mode", "bundled-release",
+            "--credential-source", "local_file",
+        ]))
+    }
+#endif
+
+#if DEBUG
+    func testRealEndpointStartLoadsInjectedCredentialExactlyOnce() async throws {
+        let fixture = try CredentialLoadScenarioFixture()
+        let backend = CountingCredentialBackend(value: Data("diagnostic-value".utf8))
+        let endpointPointer: UnsafeMutablePointer<CChar>? = getenv(
+            "AI_MEETING_COPILOT_ENDPOINT_BASE_URL"
+        )
+        let modelPointer: UnsafeMutablePointer<CChar>? = getenv("AI_MEETING_COPILOT_MODEL_ID")
+        let priorEndpoint = endpointPointer.map { String(cString: $0) }
+        let priorModel = modelPointer.map { String(cString: $0) }
+        setenv("AI_MEETING_COPILOT_ENDPOINT_BASE_URL", "https://example.invalid", 1)
+        setenv("AI_MEETING_COPILOT_MODEL_ID", "diagnostic-model", 1)
+        defer {
+            Self.restoreEnvironment(
+                "AI_MEETING_COPILOT_ENDPOINT_BASE_URL",
+                value: priorEndpoint
+            )
+            Self.restoreEnvironment("AI_MEETING_COPILOT_MODEL_ID", value: priorModel)
+        }
+        let options = try IntegrationDriverOptions.parse([
+            "--scenario", "real-endpoint",
+            "--fixture-manifest", fixture.realEndpointManifest.path,
+            "--provider-id", "deepseek",
+            "--keychain-service", "com.tzwkb.meetingcopilot.diagnostic",
+            "--failure-report", "/tmp/native.failure.json",
+            "--run-nonce", String(repeating: "c", count: 64),
+            "--runtime-mode", "source-debug",
+            "--service-root", fixture.serviceRoot.path,
+            "--credential-source", "local_file",
+            "--turns", "100",
+        ])
+        let executor = SupervisorScenarioExecutor(
+            options: options,
+            credentialStore: CredentialStore(backend: backend)
+        )
+
+        do {
+            _ = try await executor.execute(.realEndpoint, requestCount: 100)
+            XCTFail("the closed diagnostic endpoint must stop execution")
+        } catch {}
+
+        XCTAssertEqual(backend.loadCount, 1)
+        XCTAssertEqual(
+            backend.loadedReferences,
+            [CredentialReference(
+                service: "com.tzwkb.meetingcopilot.diagnostic",
+                account: "deepseek"
+            )]
+        )
+    }
+#endif
 
     func testRealEndpointRequiresExactlyThirtyTwoByteLowercaseHexRunNonce() throws {
         let base = [
@@ -1000,6 +1133,7 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
             "--keychain-service", "keychain-reference",
             "--failure-report", "/tmp/native.failure.json",
             "--runtime-mode", "bundled-release",
+            "--credential-source", "keychain",
         ]
         XCTAssertThrowsError(try IntegrationDriverOptions.parse(base))
         for invalid in [
@@ -1440,7 +1574,104 @@ final class IntegrationScenarioRunnerTests: XCTestCase {
             XCTAssertEqual(counts[key], 0, key, file: file, line: line)
         }
     }
+
+    private static func restoreEnvironment(_ key: String, value: String?) {
+        if let value {
+            setenv(key, value, 1)
+        } else {
+            unsetenv(key)
+        }
+    }
 }
+
+#if DEBUG
+private final class CountingCredentialBackend: CredentialStoreBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private let value: Data?
+    private var references: [CredentialReference] = []
+
+    init(value: Data?) {
+        self.value = value
+    }
+
+    var loadCount: Int {
+        lock.withLock { references.count }
+    }
+
+    var loadedReferences: [CredentialReference] {
+        lock.withLock { references }
+    }
+
+    func load(_ reference: CredentialReference) throws -> Data? {
+        lock.withLock { references.append(reference) }
+        return value
+    }
+
+    func save(_: Data, for _: CredentialReference) throws {}
+    func delete(_: CredentialReference) throws {}
+}
+
+private final class CredentialLoadScenarioFixture {
+    let root: URL
+    let serviceRoot: URL
+    let realEndpointManifest: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        serviceRoot = root.appendingPathComponent("python-service", isDirectory: true)
+        let executable = serviceRoot
+            .appendingPathComponent(".venv/bin/python", isDirectory: false)
+        let profile = root.appendingPathComponent(
+            "config/debug-runtime-profile.json",
+            isDirectory: false
+        )
+        try FileManager.default.createDirectory(
+            at: executable.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: profile.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let launcher = """
+        #!/bin/sh
+        printf '{"type":"ready","port":9,"protocol_version":1,"runtime_validation_status":"provisional_unvalidated","service_process_id":%s}\\n' "$$"
+        while :; do sleep 1; done
+        """
+        try Data(launcher.utf8).write(to: executable)
+        guard chmod(executable.path, 0o700) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let profileObject: [String: Any] = [
+            "schema_version": 1,
+            "validation_status": "provisional_unvalidated",
+            "usage_scope": "debug_source_only",
+            "profile": [
+                "asr": ["provider": "diagnostic-asr", "model_id": "diagnostic-asr"],
+                "embedding": [
+                    "provider": "diagnostic-embedding",
+                    "model_id": "diagnostic-embedding",
+                ],
+                "vector_store": ["provider": "diagnostic-vector"],
+            ],
+            "artifacts": [:],
+        ]
+        try JSONSerialization.data(withJSONObject: profileObject).write(to: profile)
+
+        var repositoryRoot = URL(fileURLWithPath: #filePath)
+        for _ in 0..<6 { repositoryRoot.deleteLastPathComponent() }
+        realEndpointManifest = repositoryRoot.appendingPathComponent(
+            "benchmarks/fixtures/private/real-endpoint/manifest.json",
+            isDirectory: false
+        )
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: root)
+    }
+}
+#endif
 
 private final class RecordingScenarioExecutor: IntegrationRequestScenarioExecuting, @unchecked Sendable {
     private(set) var scenarios: [IntegrationScenario] = []
