@@ -29,6 +29,14 @@ public typealias IPCEventSink = @Sendable (ServerEvent) async -> Void
 public typealias IPCRecoveryHandler = @Sendable (IPCRecoveryReason) async -> Void
 
 public actor WebSocketIPCClient {
+    private struct PendingSessionStart: Sendable {
+        let sessionID: UUID
+        let heartbeatID: String
+        var acknowledged = false
+        var errorCodes: [String] = []
+        var transportLost = false
+    }
+
     private struct PendingResume: Sendable {
         let requested: CheckpointMessage
         let sessionID: UUID
@@ -39,6 +47,9 @@ public actor WebSocketIPCClient {
     private let codec: ControlMessageCodec
     private let eventSink: IPCEventSink
     private let recoveryHandler: IPCRecoveryHandler
+    private let sessionStartTimeout: Duration
+    private let sessionStartPollInterval: Duration
+    private let sessionStartRetryInterval: Duration
     private var receiveTask: Task<Void, Never>?
     private var coalescingTask: Task<Void, Never>?
     private var coalescedEvents: [String: ServerEvent] = [:]
@@ -48,6 +59,7 @@ public actor WebSocketIPCClient {
     private var pendingResetID: String?
     private var heartbeatRecoveryRequested = false
     private var pendingResume: PendingResume?
+    private var pendingSessionStart: PendingSessionStart?
     private var serverRejectionCode: String?
 
     public private(set) var state: IPCClientState = .disconnected
@@ -59,12 +71,18 @@ public actor WebSocketIPCClient {
         transport: any WebSocketTransporting = WebSocketTransport(),
         codec: ControlMessageCodec = ControlMessageCodec(),
         eventSink: @escaping IPCEventSink = { _ in },
-        recoveryHandler: @escaping IPCRecoveryHandler = { _ in }
+        recoveryHandler: @escaping IPCRecoveryHandler = { _ in },
+        sessionStartTimeout: Duration = .seconds(60),
+        sessionStartPollInterval: Duration = .milliseconds(10),
+        sessionStartRetryInterval: Duration = .milliseconds(50)
     ) {
         self.transport = transport
         self.codec = codec
         self.eventSink = eventSink
         self.recoveryHandler = recoveryHandler
+        self.sessionStartTimeout = sessionStartTimeout
+        self.sessionStartPollInterval = sessionStartPollInterval
+        self.sessionStartRetryInterval = sessionStartRetryInterval
     }
 
     public func connect(endpoint: URL, sessionToken: Data) async throws {
@@ -72,6 +90,7 @@ public actor WebSocketIPCClient {
         receiveTask = nil
         outstandingHeartbeats.removeAll()
         heartbeatRecoveryRequested = false
+        pendingSessionStart = nil
         serverRejectionCode = nil
         state = .connecting
         do {
@@ -79,14 +98,19 @@ public actor WebSocketIPCClient {
             try await send(.hello(clientName: "AI Meeting Copilot", clientVersion: "1"))
         } catch {
             state = .disconnected
+            pendingSessionStart = nil
             throw error
         }
         receiveTask = Task { [weak self] in await self?.receiveLoop() }
         for _ in 0..<1_000 {
-            if state == .authenticated { return }
+            if state == .authenticated {
+                pendingSessionStart = nil
+                return
+            }
             if let serverRejectionCode {
                 state = .recovering
                 await transport.close()
+                pendingSessionStart = nil
                 throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
             }
             if state == .recovering { break }
@@ -94,6 +118,7 @@ public actor WebSocketIPCClient {
         }
         state = .recovering
         await transport.close()
+        pendingSessionStart = nil
         throw WebSocketIPCClientError.handshakeTimeout
     }
 
@@ -134,6 +159,66 @@ public actor WebSocketIPCClient {
 
     public func send(_ command: ClientCommand) async throws {
         try await transport.send(.text(codec.encode(command)))
+    }
+
+    public func startSession(
+        sessionID: UUID,
+        meetingTitle: String,
+        language: String
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: sessionStartTimeout)
+        defer { pendingSessionStart = nil }
+        while clock.now < deadline {
+            try Task.checkCancellation()
+            let heartbeatID = UUID().uuidString.lowercased()
+            pendingSessionStart = PendingSessionStart(
+                sessionID: sessionID,
+                heartbeatID: heartbeatID
+            )
+            do {
+                try await send(.startSession(
+                    sessionID: sessionID,
+                    meetingTitle: meetingTitle,
+                    language: language
+                ))
+                try await send(.heartbeat(
+                    heartbeatID: heartbeatID,
+                    clientMonotonicNanos: DispatchTime.now().uptimeNanoseconds
+                ))
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                throw WebSocketIPCClientError.serverRejected(
+                    "session_start_transport_lost"
+                )
+            }
+            while clock.now < deadline {
+                try Task.checkCancellation()
+                guard let pending = pendingSessionStart else {
+                    throw WebSocketIPCClientError.serverRejected(
+                        "knowledge_index_start_timeout"
+                    )
+                }
+                if pending.transportLost {
+                    throw WebSocketIPCClientError.serverRejected(
+                        "session_start_transport_lost"
+                    )
+                }
+                if let fatal = pending.errorCodes.first(where: {
+                    $0 != "knowledge_index_not_ready"
+                }) {
+                    throw WebSocketIPCClientError.serverRejected(fatal)
+                }
+                if pending.acknowledged {
+                    if pending.errorCodes.isEmpty { return }
+                    break
+                }
+                try await Task.sleep(for: sessionStartPollInterval)
+            }
+            try await Task.sleep(for: sessionStartRetryInterval)
+        }
+        throw WebSocketIPCClientError.serverRejected("knowledge_index_start_timeout")
     }
 
     public func sendAudioFrame(_ frame: AudioFrame) async throws {
@@ -255,6 +340,7 @@ public actor WebSocketIPCClient {
         heartbeatRecoveryRequested = false
         sessionPaused = false
         pendingResume = nil
+        pendingSessionStart = nil
         serverRejectionCode = nil
     }
 
@@ -281,8 +367,11 @@ public actor WebSocketIPCClient {
 
     private func requestRecovery(_ reason: IPCRecoveryReason) async {
         guard state != .recovering else { return }
+        let suppressRecoveryHandler = pendingSessionStart != nil
+        pendingSessionStart?.transportLost = true
         state = .recovering
         await transport.close()
+        if suppressRecoveryHandler { return }
         await recoveryHandler(reason)
     }
 
@@ -295,6 +384,9 @@ public actor WebSocketIPCClient {
         case let .heartbeatAck(value):
             outstandingHeartbeats.remove(value.heartbeatID)
             if outstandingHeartbeats.isEmpty { heartbeatRecoveryRequested = false }
+            if pendingSessionStart?.heartbeatID == value.heartbeatID {
+                pendingSessionStart?.acknowledged = true
+            }
         case let .audioAck(value):
             if let sendWindow {
                 try await sendBinaryFrames(await sendWindow.acknowledge(value.acknowledged))
@@ -325,6 +417,10 @@ public actor WebSocketIPCClient {
                 checkpoint = value
             }
         case let .error(value):
+            if pendingSessionStart != nil {
+                pendingSessionStart?.errorCodes.append(value.code)
+                if value.code == "knowledge_index_not_ready" { return }
+            }
             serverRejectionCode = value.code
         case let .transcriptPartial(value):
             guard value.sessionID == activeSessionID else { return }

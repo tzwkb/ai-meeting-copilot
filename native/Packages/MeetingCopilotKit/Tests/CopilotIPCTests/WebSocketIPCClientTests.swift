@@ -5,6 +5,304 @@ import XCTest
 @testable import CopilotIPC
 
 final class WebSocketIPCClientTests: XCTestCase {
+    func testSessionStartRetriesReadinessAndAcceptsOnlyAfterMatchingAck() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) },
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: sessionID,
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        let first = try textObjects(await transport.sent)
+        let firstHeartbeat = try XCTUnwrap(first[1]["heartbeat_id"] as? String)
+        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
+        await client.handleIncoming(.text(heartbeatAck(firstHeartbeat)))
+        try await waitForSentCount(4, transport: transport)
+        let second = try textObjects(await transport.sent)
+        let secondHeartbeat = try XCTUnwrap(second[3]["heartbeat_id"] as? String)
+        XCTAssertEqual(first[0]["session_id"] as? String, second[2]["session_id"] as? String)
+        XCTAssertNotEqual(firstHeartbeat, secondHeartbeat)
+        await client.handleIncoming(.text(heartbeatAck(secondHeartbeat)))
+        try await start.value
+        let forwarded = await sink.events
+        XCTAssertFalse(forwarded.contains { event in
+            guard case let .error(value) = event else { return false }
+            return value.code == "knowledge_index_not_ready"
+        })
+    }
+
+    func testSessionStartIgnoresUnmatchedHeartbeatAck() async throws {
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        let sent = await transport.sent
+        let heartbeatID = try XCTUnwrap(
+            textObjects(sent)[1]["heartbeat_id"] as? String
+        )
+
+        await client.handleIncoming(.text(heartbeatAck("periodic-heartbeat")))
+        try await Task.sleep(for: .milliseconds(10))
+        let sentAfterWrongAck = await transport.sent
+        XCTAssertEqual(sentAfterWrongAck.count, 2)
+
+        await client.handleIncoming(.text(heartbeatAck(heartbeatID)))
+        try await start.value
+    }
+
+    func testSessionStartSurfacesNonTransientErrorImmediately() async throws {
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) },
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        await client.handleIncoming(.text(serverError("credential_unavailable")))
+
+        do {
+            try await start.value
+            XCTFail("fatal start rejection should fail immediately")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("credential_unavailable")
+            )
+        }
+        let forwarded = await sink.events.filter { event in
+            guard case let .error(value) = event else { return false }
+            return value.code == "credential_unavailable"
+        }
+        XCTAssertEqual(forwarded.count, 1)
+    }
+
+    func testSessionStartTimeoutLeavesAudioInactive() async throws {
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .milliseconds(20),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+
+        do {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+            XCTFail("unacknowledged start should time out")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("knowledge_index_start_timeout")
+            )
+        }
+        do {
+            try await client.sendAudioFrame(frame(sequence: 0, timestamp: 0))
+            XCTFail("timed-out start must not activate audio")
+        } catch {
+            XCTAssertEqual(error as? WebSocketIPCClientError, .sessionNotActive)
+        }
+    }
+
+    func testCancelledSessionStartClearsBarrierAndLeavesAudioInactive() async throws {
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) },
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        start.cancel()
+        do {
+            try await start.value
+            XCTFail("cancelled start should throw cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+
+        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
+        let forwarded = await sink.events
+        XCTAssertEqual(forwarded.filter { event in
+            guard case let .error(value) = event else { return false }
+            return value.code == "knowledge_index_not_ready"
+        }.count, 1)
+        do {
+            try await client.sendAudioFrame(frame(sequence: 0, timestamp: 0))
+            XCTFail("cancelled start must not activate audio")
+        } catch {
+            XCTAssertEqual(error as? WebSocketIPCClientError, .sessionNotActive)
+        }
+    }
+
+    func testSessionStartTransportLossSuppressesRecoveryAndLeavesAudioInactive() async throws {
+        let transport = RecordingWebSocketTransport()
+        let recovery = RecoveryRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            recoveryHandler: { reason in await recovery.record(reason) },
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+        try await waitForSentCount(2, transport: transport)
+        await client.handleIncoming(.binary(Data([1, 2, 3])))
+
+        do {
+            try await start.value
+            XCTFail("transport loss should reject the pending start")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("session_start_transport_lost")
+            )
+        }
+        let recoveryReasons = await recovery.reasons
+        let closeCount = await transport.closeCount
+        XCTAssertTrue(recoveryReasons.isEmpty)
+        XCTAssertEqual(closeCount, 1)
+        do {
+            try await client.sendAudioFrame(frame(sequence: 0, timestamp: 0))
+            XCTFail("transport loss must not activate audio")
+        } catch {
+            XCTAssertEqual(error as? WebSocketIPCClientError, .sessionNotActive)
+        }
+    }
+
+    func testSessionStartRetryBoundUsesProductionInterval() async throws {
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            sessionStartTimeout: .milliseconds(120),
+            sessionStartPollInterval: .milliseconds(1)
+        )
+        let start = Task {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+        }
+
+        try await waitForSentCount(2, transport: transport)
+        var messages = try textObjects(await transport.sent)
+        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
+        await client.handleIncoming(.text(heartbeatAck(
+            try XCTUnwrap(messages[1]["heartbeat_id"] as? String)
+        )))
+        try await waitForSentCount(4, transport: transport)
+        messages = try textObjects(await transport.sent)
+        await client.handleIncoming(.text(serverError("knowledge_index_not_ready")))
+        await client.handleIncoming(.text(heartbeatAck(
+            try XCTUnwrap(messages[3]["heartbeat_id"] as? String)
+        )))
+
+        do {
+            try await start.value
+            XCTFail("repeated transient rejection should time out")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("knowledge_index_start_timeout")
+            )
+        }
+        let sentCount = await transport.sent.count
+        XCTAssertLessThanOrEqual(sentCount, 6)
+    }
+
+    func testSessionStartPreservesCancellationThrownBySend() async throws {
+        let client = WebSocketIPCClient(
+            transport: CancellationOnSendWebSocketTransport(),
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+
+        do {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+            XCTFail("send cancellation should remain cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    func testSessionStartTranslatesTransportSendFailure() async throws {
+        let client = WebSocketIPCClient(
+            transport: FailureOnSendWebSocketTransport(),
+            sessionStartTimeout: .seconds(1),
+            sessionStartPollInterval: .milliseconds(1),
+            sessionStartRetryInterval: .milliseconds(1)
+        )
+
+        do {
+            try await client.startSession(
+                sessionID: UUID(),
+                meetingTitle: "Daily",
+                language: "auto"
+            )
+            XCTFail("transport send failure should reject the start")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("session_start_transport_lost")
+            )
+        }
+    }
+
     func testConfigurationSurfacesServerRejectionWithoutWaitingForTimeout() async throws {
         let transport = RecordingWebSocketTransport()
         let client = WebSocketIPCClient(transport: transport)
@@ -384,6 +682,39 @@ final class WebSocketIPCClientTests: XCTestCase {
     private func retrievalStarted(requestID: String) -> String {
         #"{"protocol_version":1,"type":"retrieval_status","request_id":"\#(requestID)","status":"started","knowledge_source_ids":[]}"#
     }
+
+    private func waitForSentCount(
+        _ expectedCount: Int,
+        transport: RecordingWebSocketTransport
+    ) async throws {
+        for _ in 0..<1_000 {
+            if await transport.sent.count >= expectedCount { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTFail("timed out waiting for \(expectedCount) sent messages")
+        throw WebSocketTransportError.closed
+    }
+
+    private func textObjects(
+        _ messages: [WebSocketTransportMessage]
+    ) throws -> [[String: Any]] {
+        try messages.map { message in
+            guard case let .text(value) = message else {
+                throw WebSocketIPCClientError.invalidFrame
+            }
+            return try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any]
+            )
+        }
+    }
+
+    private func heartbeatAck(_ heartbeatID: String) -> String {
+        #"{"protocol_version":1,"type":"heartbeat_ack","heartbeat_id":"\#(heartbeatID)","service_monotonic_ns":1}"#
+    }
+
+    private func serverError(_ code: String) -> String {
+        #"{"protocol_version":1,"type":"error","code":"\#(code)","message":"Command was rejected.","retryable":false}"#
+    }
 }
 
 private extension WebSocketTransportMessage {
@@ -410,4 +741,22 @@ private actor RecordingWebSocketTransport: WebSocketTransporting {
     func send(_ message: WebSocketTransportMessage) async throws { sent.append(message) }
     func receive() async throws -> WebSocketTransportMessage { throw WebSocketTransportError.closed }
     func close() async { closeCount += 1 }
+}
+
+private actor CancellationOnSendWebSocketTransport: WebSocketTransporting {
+    func connect(endpoint: URL, sessionToken: Data) async throws {}
+    func send(_ message: WebSocketTransportMessage) async throws {
+        throw CancellationError()
+    }
+    func receive() async throws -> WebSocketTransportMessage { throw WebSocketTransportError.closed }
+    func close() async {}
+}
+
+private actor FailureOnSendWebSocketTransport: WebSocketTransporting {
+    func connect(endpoint: URL, sessionToken: Data) async throws {}
+    func send(_ message: WebSocketTransportMessage) async throws {
+        throw WebSocketTransportError.closed
+    }
+    func receive() async throws -> WebSocketTransportMessage { throw WebSocketTransportError.closed }
+    func close() async {}
 }

@@ -11,7 +11,7 @@ import pytest
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
 
-from copilot_service.config import RuntimeConfigurator
+from copilot_service.config import RuntimeConfigurationError, RuntimeConfigurator
 from copilot_service.domain.models import (
     AudioChannel,
     CheckpointEvent,
@@ -57,6 +57,7 @@ class FakeGatewayApplication(GatewayApplication):
     reset_calls: list[tuple[UUID, str]] = field(default_factory=list)
     ingress_probe: Callable[[], int | None] | None = None
     command_events: dict[str, tuple[ServerEvent, ...]] = field(default_factory=dict)
+    command_errors: dict[str, str] = field(default_factory=dict)
     audio_gate: asyncio.Event = field(default_factory=asyncio.Event)
 
     def __post_init__(self) -> None:
@@ -66,6 +67,8 @@ class FakeGatewayApplication(GatewayApplication):
         del configuration
 
     async def on_command(self, command: ClientCommand) -> Sequence[ServerEvent]:
+        if code := self.command_errors.get(command.type):
+            raise RuntimeConfigurationError(code)
         await self.command_types.put(command.type)
         return self.command_events.get(command.type, ())
 
@@ -611,6 +614,57 @@ async def test_gateway_accepts_commands_heartbeat_audio_ack_and_idempotent_reset
             )
         )
         assert await running_gateway.application.command_types.get() == "end_session"
+
+
+async def test_rejected_start_error_precedes_matching_heartbeat_ack(
+    running_gateway: RunningGateway,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    start = {
+        "protocol_version": 1,
+        "type": "start_session",
+        "session_id": str(SESSION_ID),
+        "meeting_title": "Review",
+        "language": "auto",
+    }
+
+    async with _connect(running_gateway.port) as connection:
+        await _hello(connection)
+        await _configure(connection, tmp_path)
+        running_gateway.application.command_errors["start_session"] = (
+            "knowledge_index_not_ready"
+        )
+
+        await connection.send(json.dumps(start))
+        await connection.send(json.dumps({
+            "protocol_version": 1,
+            "type": "heartbeat",
+            "heartbeat_id": "start-barrier-1",
+            "client_monotonic_ns": 100,
+        }))
+        rejection = await _receive(connection)
+        acknowledgement = await _receive(connection)
+        assert rejection.type == "error"
+        assert rejection.code == "knowledge_index_not_ready"
+        assert acknowledgement.type == "heartbeat_ack"
+        assert acknowledgement.heartbeat_id == "start-barrier-1"
+
+        del running_gateway.application.command_errors["start_session"]
+        await connection.send(json.dumps(start))
+        await connection.send(json.dumps({
+            "protocol_version": 1,
+            "type": "heartbeat",
+            "heartbeat_id": "start-barrier-2",
+            "client_monotonic_ns": 200,
+        }))
+        assert await running_gateway.application.command_types.get() == "start_session"
+        acknowledgement = await _receive(connection)
+        assert acknowledgement.type == "heartbeat_ack"
+        assert acknowledgement.heartbeat_id == "start-barrier-2"
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(connection.recv(), timeout=0.02)
 
 
 async def test_lifecycle_checkpoint_requires_exact_command_operation_id(
