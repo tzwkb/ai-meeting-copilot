@@ -25,6 +25,14 @@ public enum WebSocketIPCClientError: Error, Sendable, Equatable {
     case serverRejected(String)
 }
 
+public struct CheckpointRestoreToken: Sendable, Equatable, Hashable {
+    fileprivate let id: UUID
+
+    fileprivate init(id: UUID = UUID()) {
+        self.id = id
+    }
+}
+
 public typealias IPCEventSink = @Sendable (ServerEvent) async -> Void
 public typealias IPCRecoveryHandler = @Sendable (IPCRecoveryReason) async -> Void
 
@@ -44,6 +52,17 @@ public actor WebSocketIPCClient {
         let retainedFrames: [AudioFrame]
     }
 
+    private enum CheckpointRestoreKind: Sendable {
+        case automatic(PendingResume)
+        case recoveredMeeting
+    }
+
+    private struct CheckpointRestoreOwner: Sendable {
+        let token: CheckpointRestoreToken
+        let meetingID: String
+        let kind: CheckpointRestoreKind
+    }
+
     private let transport: any WebSocketTransporting
     private let codec: ControlMessageCodec
     private let eventSink: IPCEventSink
@@ -59,8 +78,8 @@ public actor WebSocketIPCClient {
     private var outstandingHeartbeats: Set<String> = []
     private var pendingResetID: String?
     private var heartbeatRecoveryRequested = false
-    private var pendingResume: PendingResume?
-    private var pendingRecoveredMeetingID: String?
+    private var checkpointRestoreOwner: CheckpointRestoreOwner?
+    private var consumedCheckpointRestoreTokens: Set<CheckpointRestoreToken> = []
     private var pendingSessionStart: PendingSessionStart?
     private var closeOperations: Set<UUID> = []
     private var serverRejectionCode: String?
@@ -95,7 +114,8 @@ public actor WebSocketIPCClient {
         receiveTask = nil
         outstandingHeartbeats.removeAll()
         heartbeatRecoveryRequested = false
-        pendingRecoveredMeetingID = nil
+        checkpointRestoreOwner = nil
+        consumedCheckpointRestoreTokens.removeAll()
         pendingSessionStart = nil
         serverRejectionCode = nil
         state = .connecting
@@ -154,8 +174,8 @@ public actor WebSocketIPCClient {
         sendWindow = AudioSendWindow(sessionID: sessionID)
         currentRequestID = nil
         pendingResetID = nil
-        pendingResume = nil
-        pendingRecoveredMeetingID = nil
+        checkpointRestoreOwner = nil
+        consumedCheckpointRestoreTokens.removeAll()
         serverRejectionCode = nil
         checkpoint = nil
         coalescingTask?.cancel()
@@ -170,8 +190,8 @@ public actor WebSocketIPCClient {
         sendWindow = nil
         currentRequestID = nil
         pendingResetID = nil
-        pendingResume = nil
-        pendingRecoveredMeetingID = nil
+        checkpointRestoreOwner = nil
+        consumedCheckpointRestoreTokens.removeAll()
         checkpoint = nil
         coalescingTask?.cancel()
         coalescingTask = nil
@@ -298,36 +318,71 @@ public actor WebSocketIPCClient {
         }
     }
 
+    @discardableResult
     public func resumeCheckpoint(
         _ command: ClientCommand,
         sessionID: UUID,
         retainedFrames: [AudioFrame]
-    ) async throws {
+    ) async throws -> CheckpointRestoreToken {
         guard case let .resumeCheckpoint(requested) = command else {
             throw ControlMessageCodecError.invalidControlMessage
         }
         activateSession(sessionID)
-        pendingResume = PendingResume(
-            requested: requested,
-            sessionID: sessionID,
-            retainedFrames: retainedFrames
+        let token = CheckpointRestoreToken()
+        checkpointRestoreOwner = CheckpointRestoreOwner(
+            token: token,
+            meetingID: requested.meetingID,
+            kind: .automatic(PendingResume(
+                requested: requested,
+                sessionID: sessionID,
+                retainedFrames: retainedFrames
+            ))
         )
-        try await send(command)
-    }
-
-    public func resumeRecoveredMeeting(meetingID: String) async throws {
-        pendingRecoveredMeetingID = meetingID
         do {
-            try await send(try .resumeRecoveredMeeting(meetingID: meetingID))
+            try await send(command)
+            return token
         } catch {
-            pendingRecoveredMeetingID = nil
+            cancelCheckpointRestore(token)
             throw error
         }
     }
 
-    public func cancelRecoveredMeetingResume(meetingID: String) {
-        guard pendingRecoveredMeetingID == meetingID else { return }
-        pendingRecoveredMeetingID = nil
+    @discardableResult
+    public func resumeRecoveredMeeting(
+        meetingID: String
+    ) async throws -> CheckpointRestoreToken {
+        let token = CheckpointRestoreToken()
+        checkpointRestoreOwner = CheckpointRestoreOwner(
+            token: token,
+            meetingID: meetingID,
+            kind: .recoveredMeeting
+        )
+        do {
+            try await send(try .resumeRecoveredMeeting(meetingID: meetingID))
+            return token
+        } catch {
+            cancelCheckpointRestore(token)
+            throw error
+        }
+    }
+
+    public func cancelCheckpointRestore(_ token: CheckpointRestoreToken) {
+        if checkpointRestoreOwner?.token == token {
+            checkpointRestoreOwner = nil
+        }
+        consumedCheckpointRestoreTokens.remove(token)
+    }
+
+    public func withCheckpointRestoreOwnership(
+        _ token: CheckpointRestoreToken,
+        operation: @Sendable () async throws -> Void
+    ) async throws {
+        guard checkpointRestoreOwner?.token == token
+                || consumedCheckpointRestoreTokens.contains(token) else {
+            throw WebSocketIPCClientError.serverRejected("checkpoint_restore_inactive")
+        }
+        defer { cancelCheckpointRestore(token) }
+        try await operation()
     }
 
     public func requestAudioReset(
@@ -415,7 +470,12 @@ public actor WebSocketIPCClient {
     public func currentResourceQueueDepth() async -> Int {
         let audioDepth = await sendWindow?.currentDepth ?? 0
         let resetDepth = pendingResetID == nil ? 0 : 1
-        let resumeDepth = pendingResume?.retainedFrames.count ?? 0
+        let resumeDepth: Int
+        if case let .automatic(pending)? = checkpointRestoreOwner?.kind {
+            resumeDepth = pending.retainedFrames.count
+        } else {
+            resumeDepth = 0
+        }
         return audioDepth + coalescedEvents.count + outstandingHeartbeats.count
             + resetDepth + resumeDepth
     }
@@ -473,21 +533,24 @@ public actor WebSocketIPCClient {
                 checkpoint = value
             }
         case let .checkpointRestored(value):
-            if let pendingResume {
-                guard pendingResume.requested.meetingID == value.meetingID,
-                      value.ledgerGeneration >= pendingResume.requested.ledgerGeneration else {
-                    throw ControlMessageCodecError.invalidControlMessage
+            guard let owner = checkpointRestoreOwner,
+                  owner.meetingID == value.meetingID else { return }
+            switch owner.kind {
+            case let .automatic(pendingResume):
+                guard value.ledgerGeneration >= pendingResume.requested.ledgerGeneration else {
+                    return
                 }
+                checkpointRestoreOwner = nil
+                consumedCheckpointRestoreTokens.insert(owner.token)
                 checkpoint = value
-                self.pendingResume = nil
                 try await replayAfterRestore(pendingResume, restored: value)
-            } else if pendingRecoveredMeetingID == value.meetingID {
-                pendingRecoveredMeetingID = nil
+            case .recoveredMeeting:
+                checkpointRestoreOwner = nil
+                consumedCheckpointRestoreTokens.insert(owner.token)
                 checkpoint = value
-            } else {
-                return
             }
         case let .error(value):
+            checkpointRestoreOwner = nil
             if pendingSessionStart != nil {
                 pendingSessionStart?.errorCodes.append(value.code)
                 if value.code == "knowledge_index_not_ready" { return }

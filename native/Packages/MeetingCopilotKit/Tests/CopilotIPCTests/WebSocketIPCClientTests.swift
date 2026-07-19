@@ -996,9 +996,9 @@ final class WebSocketIPCClientTests: XCTestCase {
             transport: RecordingWebSocketTransport(),
             eventSink: { event in await sink.record(event) }
         )
-        try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+        let token = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
 
-        await client.cancelRecoveredMeetingResume(meetingID: "meeting-overflow")
+        await client.cancelCheckpointRestore(token)
         await client.handleIncoming(.text(checkpointRestored(
             sessionID: sessionID,
             ledgerGeneration: 2
@@ -1008,6 +1008,242 @@ final class WebSocketIPCClientTests: XCTestCase {
         let events = await sink.events
         XCTAssertNil(checkpoint)
         XCTAssertTrue(events.isEmpty)
+    }
+
+    func testRecoveredMeetingServerErrorDropsLateCheckpointRestore() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) }
+        )
+        try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+
+        await client.handleIncoming(.text(serverError("checkpoint_unavailable")))
+        let eventCountAfterError = await sink.events.count
+        let binaryCountAfterError = await transport.sent.filter(\.isBinary).count
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        let events = await sink.events
+        let binaryCount = await transport.sent.filter(\.isBinary).count
+        XCTAssertNil(checkpoint)
+        XCTAssertEqual(events.count, eventCountAfterError)
+        XCTAssertEqual(binaryCount, binaryCountAfterError)
+    }
+
+    func testAutomaticCheckpointResumeServerErrorDropsLateRestoreWithoutReplay() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) }
+        )
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: [frame(
+                sequence: 11,
+                timestamp: 11 * AudioFrame.durationNanos
+            )]
+        )
+
+        await client.handleIncoming(.text(serverError("checkpoint_unavailable")))
+        let eventCountAfterError = await sink.events.count
+        let binaryCountAfterError = await transport.sent.filter(\.isBinary).count
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        let events = await sink.events
+        let binaryCount = await transport.sent.filter(\.isBinary).count
+        XCTAssertNil(checkpoint)
+        XCTAssertEqual(events.count, eventCountAfterError)
+        XCTAssertEqual(binaryCount, binaryCountAfterError)
+    }
+
+    func testAutomaticCheckpointResumeTimeoutDropsLateRestoreWithoutReplay() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) }
+        )
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        let token = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: [frame(
+                sequence: 11,
+                timestamp: 11 * AudioFrame.durationNanos
+            )]
+        )
+
+        await client.cancelCheckpointRestore(token)
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        let events = await sink.events
+        let binaryCount = await transport.sent.filter(\.isBinary).count
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(binaryCount, 0)
+    }
+
+    func testAutomaticCheckpointResumeSendFailureDropsLateRestoreWithoutReplay() async throws {
+        let sessionID = UUID()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: FailureOnSendWebSocketTransport(),
+            eventSink: { event in await sink.record(event) }
+        )
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+
+        do {
+            _ = try await client.resumeCheckpoint(
+                command,
+                sessionID: sessionID,
+                retainedFrames: [frame(
+                    sequence: 11,
+                    timestamp: 11 * AudioFrame.durationNanos
+                )]
+            )
+            XCTFail("resume send failure should be surfaced")
+        } catch WebSocketTransportError.closed {}
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        let events = await sink.events
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testConnectResetDropsLateAutomaticCheckpointRestore() async throws {
+        let sessionID = UUID()
+        let transport = RecordingWebSocketTransport()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await sink.record(event) }
+        )
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        _ = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: []
+        )
+
+        do {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+            XCTFail("recording transport should not complete the handshake")
+        } catch {}
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        let restoredEvents = await sink.events.filter {
+            if case .checkpointRestored = $0 { return true }
+            return false
+        }
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(restoredEvents.isEmpty)
+    }
+
+    func testOldRestoreCancellationDoesNotClearReplacementOwner() async throws {
+        let sessionID = UUID()
+        let client = WebSocketIPCClient(transport: RecordingWebSocketTransport())
+        let oldToken = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+
+        await client.cancelCheckpointRestore(oldToken)
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let checkpoint = await client.checkpoint
+        XCTAssertEqual(checkpoint?.meetingID, "meeting-overflow")
+    }
+
+    func testOldRestoreOwnershipScopeCannotObserveReplacementRestore() async throws {
+        let sessionID = UUID()
+        let client = WebSocketIPCClient(transport: RecordingWebSocketTransport())
+        let operation = CompletionRecorder()
+        let oldToken = try await client.resumeRecoveredMeeting(
+            meetingID: "meeting-overflow"
+        )
+        _ = try await client.resumeRecoveredMeeting(meetingID: "meeting-overflow")
+
+        do {
+            try await client.withCheckpointRestoreOwnership(oldToken) {
+                await operation.record()
+            }
+            XCTFail("stale restore ownership scope should be rejected")
+        } catch {
+            XCTAssertEqual(
+                error as? WebSocketIPCClientError,
+                .serverRejected("checkpoint_restore_inactive")
+            )
+        }
+        await client.handleIncoming(.text(checkpointRestored(
+            sessionID: sessionID,
+            ledgerGeneration: 2
+        )))
+
+        let executed = await operation.completed
+        let checkpoint = await client.checkpoint
+        XCTAssertFalse(executed)
+        XCTAssertEqual(checkpoint?.meetingID, "meeting-overflow")
     }
 
     private func frame(sequence: UInt64, timestamp: UInt64) -> AudioFrame {

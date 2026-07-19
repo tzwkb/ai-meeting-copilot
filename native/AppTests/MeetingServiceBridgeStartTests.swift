@@ -1,4 +1,5 @@
 import CopilotAudio
+import CopilotCore
 import CopilotFeature
 import CopilotIPC
 import CopilotUI
@@ -323,6 +324,107 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
         await first.value
     }
 
+    func testRecoveredMeetingTimeoutDropsLateCheckpointRestore() async throws {
+        let sessionID = UUID()
+        let transport = BridgeRecordingTransport()
+        let recorder = BridgeEventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await recorder.record(event) }
+        )
+        let bridge = MeetingServiceBridge(eventSink: { _ in })
+        await bridge.attach(client)
+
+        do {
+            try await bridge.resumeRecoveredMeeting(id: "meeting-overflow")
+            XCTFail("missing checkpoint restore should time out")
+        } catch MeetingSessionError.checkpointDeadlineExceeded {}
+
+        await client.handleIncoming(.text(checkpointRestored(sessionID: sessionID)))
+
+        let checkpoint = await client.checkpoint
+        let events = await recorder.recordedEvents()
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testRecoveredMeetingCancellationDropsLateCheckpointRestore() async throws {
+        let sessionID = UUID()
+        let transport = BridgeRecordingTransport()
+        let recorder = BridgeEventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await recorder.record(event) }
+        )
+        let bridge = MeetingServiceBridge(eventSink: { _ in })
+        await bridge.attach(client)
+        let resume = Task {
+            try await bridge.resumeRecoveredMeeting(id: "meeting-overflow")
+        }
+        try await waitForSentCount(1, transport: transport)
+
+        resume.cancel()
+        do {
+            try await resume.value
+            XCTFail("cancelled checkpoint wait should throw cancellation")
+        } catch is CancellationError {}
+        await client.handleIncoming(.text(checkpointRestored(sessionID: sessionID)))
+
+        let checkpoint = await client.checkpoint
+        let events = await recorder.recordedEvents()
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testAutomaticCheckpointWaitTimeoutDropsLateRestoreWithoutReplay() async throws {
+        let sessionID = UUID()
+        let transport = BridgeRecordingTransport()
+        let recorder = BridgeEventRecorder()
+        let client = WebSocketIPCClient(
+            transport: transport,
+            eventSink: { event in await recorder.record(event) }
+        )
+        let bridge = MeetingServiceBridge(eventSink: { _ in })
+        await bridge.attach(client)
+        let command = try ClientCommand.resumeCheckpoint(
+            meetingID: "meeting-overflow",
+            ledgerGeneration: 1,
+            lastAudioAck: .v1(sessionID: sessionID, sequence: 10),
+            latestSilence: nil,
+            lastContextFinal: nil,
+            lastSuggestion: nil
+        )
+        let token = try await client.resumeCheckpoint(
+            command,
+            sessionID: sessionID,
+            retainedFrames: [AudioFrame(
+                channel: .remote,
+                sequence: 11,
+                captureMonotonicNanos: 11 * AudioFrame.durationNanos,
+                flags: 0,
+                pcmS16LE: Data(repeating: 0, count: 640)
+            )]
+        )
+        let serial = await bridge.currentCheckpointRestoredEventSerial()
+
+        do {
+            try await bridge.waitForCheckpointRestored(
+                after: serial,
+                restoreToken: token
+            )
+            XCTFail("missing checkpoint restore should time out")
+        } catch MeetingSessionError.checkpointDeadlineExceeded {}
+
+        await client.handleIncoming(.text(checkpointRestored(sessionID: sessionID)))
+
+        let checkpoint = await client.checkpoint
+        let events = await recorder.recordedEvents()
+        let binaryCount = await transport.snapshot().filter(\.isBinary).count
+        XCTAssertNil(checkpoint)
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertEqual(binaryCount, 0)
+    }
+
     private func waitForSentCount(
         _ expected: Int,
         transport: BridgeRecordingTransport
@@ -357,6 +459,10 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(1))
         }
         throw BridgeTestError.timeout
+    }
+
+    private func checkpointRestored(sessionID: UUID) -> String {
+        #"{"protocol_version":1,"type":"checkpoint_restored","meeting_id":"meeting-overflow","ledger_generation":2,"last_audio_ack":{"session_id":"\#(sessionID.uuidString.lowercased())","sequence":10},"latest_silence":null,"last_context_final":null,"last_suggestion":null}"#
     }
 }
 
@@ -425,6 +531,20 @@ private actor BridgeRecordingTransport: WebSocketTransporting {
     func snapshot() -> [WebSocketTransportMessage] { sent }
 }
 
+private actor BridgeEventRecorder {
+    private var events: [ServerEvent] = []
+
+    func record(_ event: ServerEvent) { events.append(event) }
+    func recordedEvents() -> [ServerEvent] { events }
+}
+
+private extension WebSocketTransportMessage {
+    var isBinary: Bool {
+        if case .binary = self { return true }
+        return false
+    }
+}
+
 private actor TerminalRecoveryCapture: MeetingCaptureControlling {
     private var events: [String] = []
 
@@ -448,7 +568,7 @@ private actor TerminalRecoveryService: MeetingSessionServicing {
     func finishSession() async throws { events.append("finish") }
     func forceGenerate() async throws { events.append("force") }
     func regenerate(language _: AnswerLanguage) async throws { events.append("regenerate") }
-    func listRecoverableMeetings() async throws -> [RecoverableMeeting] { [] }
+    func listRecoverableMeetings() async throws -> [CopilotFeature.RecoverableMeeting] { [] }
     func resumeRecoveredMeeting(id _: String) async throws { events.append("recover") }
     func archiveRecoveredMeeting(id _: String) async throws { events.append("archive") }
     func recordedEvents() -> [String] { events }

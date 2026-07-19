@@ -265,13 +265,8 @@ actor MeetingServiceBridge: MeetingSessionServicing {
     func resumeRecoveredMeeting(id: String) async throws {
         let client = try requireClient()
         let serial = checkpointRestoredEventSerial
-        try await client.resumeRecoveredMeeting(meetingID: id)
-        do {
-            try await waitForCheckpointRestored(after: serial)
-        } catch {
-            await client.cancelRecoveredMeetingResume(meetingID: id)
-            throw error
-        }
+        let token = try await client.resumeRecoveredMeeting(meetingID: id)
+        try await waitForCheckpointRestored(after: serial, restoreToken: token)
     }
 
     func archiveRecoveredMeeting(id: String) async throws {
@@ -295,6 +290,16 @@ actor MeetingServiceBridge: MeetingSessionServicing {
             try await Task.sleep(for: .milliseconds(10))
         }
         throw MeetingSessionError.checkpointDeadlineExceeded
+    }
+
+    func waitForCheckpointRestored(
+        after serial: UInt64,
+        restoreToken: CheckpointRestoreToken
+    ) async throws {
+        let client = try requireClient()
+        try await client.withCheckpointRestoreOwnership(restoreToken) { [self] in
+            try await waitForCheckpointRestored(after: serial)
+        }
     }
 
     func waitForLifecycleCheckpoint(operationID: String) async throws {
@@ -1129,13 +1134,19 @@ final class MeetingRuntimeController {
                 )
                 let serial = await bridge.currentCheckpointRestoredEventSerial()
                 guard isCurrentRuntime(generation) else { return }
-                try await client.resumeCheckpoint(
+                let restoreToken = try await client.resumeCheckpoint(
                     command,
                     sessionID: sessionID,
                     retainedFrames: retained
                 )
-                guard isCurrentRuntime(generation) else { return }
-                try await bridge.waitForCheckpointRestored(after: serial)
+                guard isCurrentRuntime(generation) else {
+                    await client.cancelCheckpointRestore(restoreToken)
+                    return
+                }
+                try await bridge.waitForCheckpointRestored(
+                    after: serial,
+                    restoreToken: restoreToken
+                )
                 guard isCurrentRuntime(generation) else { return }
                 if sessionController?.state == .paused {
                     let operationID = "recovery-pause-\(UUID().uuidString.lowercased())"
