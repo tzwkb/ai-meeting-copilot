@@ -70,6 +70,40 @@ final class SessionDesynchronizationRecoveryGate {
     }
 }
 
+@MainActor
+final class ServiceRecoveryTaskGate {
+    private struct CurrentOperation {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    private var current: CurrentOperation?
+
+    var isInProgress: Bool { current != nil }
+
+    func run(_ operation: @escaping @MainActor @Sendable () async -> Void) async {
+        guard current == nil else { return }
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            await operation()
+            self?.finish(id)
+        }
+        current = CurrentOperation(id: id, task: task)
+        await task.value
+    }
+
+    func cancelCurrent() -> Task<Void, Never>? {
+        let task = current?.task
+        task?.cancel()
+        return task
+    }
+
+    private func finish(_ id: UUID) {
+        guard current?.id == id else { return }
+        current = nil
+    }
+}
+
 actor MeetingServiceBridge: MeetingSessionServicing {
     private let eventSink: IPCEventSink
     private var client: WebSocketIPCClient?
@@ -231,8 +265,13 @@ actor MeetingServiceBridge: MeetingSessionServicing {
     func resumeRecoveredMeeting(id: String) async throws {
         let client = try requireClient()
         let serial = checkpointRestoredEventSerial
-        try await client.send(try .resumeRecoveredMeeting(meetingID: id))
-        try await waitForCheckpointRestored(after: serial)
+        try await client.resumeRecoveredMeeting(meetingID: id)
+        do {
+            try await waitForCheckpointRestored(after: serial)
+        } catch {
+            await client.cancelRecoveredMeetingResume(meetingID: id)
+            throw error
+        }
     }
 
     func archiveRecoveredMeeting(id: String) async throws {
@@ -386,8 +425,9 @@ final class MeetingRuntimeController {
     private var supervisorStateTask: Task<Void, Never>?
     private var sessionActionTask: Task<Void, Never>?
     private var runtimeTeardownTask: Task<Bool, Never>?
-    private var serviceRecoveryInProgress = false
+    private let serviceRecovery = ServiceRecoveryTaskGate()
     private let sessionDesynchronization = SessionDesynchronizationRecoveryGate()
+    private var runtimeGeneration: UInt64 = 0
     private var recoveredMeetingAwaitingAttach = false
     private var captureEndBySequence: [UInt64: UInt64] = [:]
     private var transcriptByIdentity: [String: TranscriptSnippet] = [:]
@@ -399,13 +439,15 @@ final class MeetingRuntimeController {
         defaults: UserDefaults = .standard,
         credentialStore: CredentialStore = defaultMeetingCredentialStore(),
         applicationCatalog: any RunningApplicationCataloging = RunningApplicationCatalog(),
-        applicationLookup: any RunningApplicationLookingUp = RunningApplicationLookup()
+        applicationLookup: any RunningApplicationLookingUp = RunningApplicationLookup(),
+        initialSessionController: MeetingSessionController? = nil
     ) {
         self.overlayModel = overlayModel
         self.defaults = defaults
         self.credentialStore = credentialStore
         self.applicationCatalog = applicationCatalog
         self.applicationLookup = applicationLookup
+        sessionController = initialSessionController
         providerID = defaults.string(forKey: DefaultsKey.providerID) ?? "deepseek"
         baseURL = defaults.string(forKey: DefaultsKey.baseURL) ?? "https://api.deepseek.com"
         modelID = defaults.string(forKey: DefaultsKey.modelID) ?? "deepseek-v4-flash"
@@ -457,21 +499,21 @@ final class MeetingRuntimeController {
 
     var canStartMeeting: Bool {
         guard knowledgeSelection != nil, outputURL != nil else { return false }
-        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+        guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress else { return false }
         guard sessionController == nil || sessionController?.state == .idle else { return false }
         return recoverableMeetings.isEmpty || recoveredMeetingAwaitingAttach
     }
 
     var canPauseOrResumeMeeting: Bool {
-        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+        guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress,
               let state = sessionController?.state else { return false }
         return state == .active || state == .paused
     }
 
     var canEndMeeting: Bool {
-        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+        guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress,
               let state = sessionController?.state else { return false }
         if case .storageError = state { return true }
@@ -479,13 +521,13 @@ final class MeetingRuntimeController {
     }
 
     var canForceGenerate: Bool {
-        sessionActionTask == nil && !serviceRecoveryInProgress
+        sessionActionTask == nil && !serviceRecovery.isInProgress
             && !sessionDesynchronization.isInProgress
             && sessionController?.state == .active
     }
 
     var isConfigurationLocked: Bool {
-        sessionActionTask != nil || serviceRecoveryInProgress
+        sessionActionTask != nil || serviceRecovery.isInProgress
             || sessionDesynchronization.isInProgress
             || runtimeTeardownTask != nil || quarantinedSupervisor != nil
             || hasUnfinishedMeeting || recoveredMeetingAwaitingAttach
@@ -719,7 +761,7 @@ final class MeetingRuntimeController {
     }
 
     func setLanguage(_ language: AnswerLanguage) {
-        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+        guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress else { return }
         sessionActionTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -737,7 +779,7 @@ final class MeetingRuntimeController {
     }
 
     func resumeMeeting(_ id: String) {
-        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+        guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress,
               sessionController?.state == .idle,
               recoverableMeetings.contains(where: { $0.id == id }) else { return }
@@ -756,7 +798,7 @@ final class MeetingRuntimeController {
     }
 
     func archiveMeeting(_ id: String) {
-        guard sessionActionTask == nil, !serviceRecoveryInProgress,
+        guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress,
               sessionController?.state == .idle,
               recoverableMeetings.contains(where: { $0.id == id }) else { return }
@@ -775,6 +817,9 @@ final class MeetingRuntimeController {
 
     func shutdown() async {
         await sessionDesynchronization.waitForCompletion()
+        invalidateRuntimeGeneration()
+        let activeRecovery = serviceRecovery.cancelCurrent()
+        await activeRecovery?.value
         if let activeAction = sessionActionTask {
             let sessionBeforeTeardown = sessionController
             await Self.settleSessionActionForShutdown(
@@ -823,21 +868,30 @@ final class MeetingRuntimeController {
 
     static func performSessionDesynchronizationRecovery(
         activeAction: Task<Void, Never>?,
+        activeRecovery: Task<Void, Never>? = nil,
         discardLocal: @escaping @MainActor @Sendable () async -> Void,
         discardBridge: @escaping @MainActor @Sendable () async -> Void,
         teardown: @escaping @MainActor @Sendable () async -> Void,
         publishIdle: @escaping @MainActor @Sendable () -> Void
     ) async {
         activeAction?.cancel()
+        activeRecovery?.cancel()
         await activeAction?.value
         await discardLocal()
         await discardBridge()
+        await activeRecovery?.value
         await teardown()
         publishIdle()
     }
 
     func waitForSessionDesynchronization() async {
         await sessionDesynchronization.waitForCompletion()
+    }
+
+    func runTrackedServiceRecovery(
+        _ operation: @escaping @MainActor @Sendable () async -> Void
+    ) async {
+        await serviceRecovery.run(operation)
     }
 
     private func startMeetingNow() async {
@@ -952,10 +1006,10 @@ final class MeetingRuntimeController {
             launchSpec: launchSpec,
             credentialProvider: { try credentialSource.load() }
         )
+        invalidateRuntimeGeneration()
+        let generation = runtimeGeneration
         let recoveryRelay = RecoveryRelay()
-        let bridge = MeetingServiceBridge { [weak self] event in
-            await self?.handle(event)
-        }
+        let bridge = MeetingServiceBridge(eventSink: runtimeEventSink())
         let client = WebSocketIPCClient(
             eventSink: { event in await bridge.receive(event) },
             recoveryHandler: { reason in await recoveryRelay(reason) }
@@ -967,10 +1021,10 @@ final class MeetingRuntimeController {
                 do {
                     try await client.handleCaptureEvent(event)
                     if case let .degraded(reason) = event {
-                        await self?.handleCaptureDegraded(reason)
+                        await self?.handleCaptureDegraded(reason, runtimeGeneration: generation)
                     }
                 } catch {
-                    await self?.handleCaptureTransportFailure()
+                    await self?.handleCaptureTransportFailure(runtimeGeneration: generation)
                 }
             },
             replayBuffer: replay
@@ -994,45 +1048,67 @@ final class MeetingRuntimeController {
         configureCommand = configuration
         sessionController = session
         await recoveryRelay.install { [weak self] reason in
-            await self?.recoverService(reason)
+            await self?.recoverService(reason, runtimeGeneration: generation)
         }
 
         do {
             lastRuntimeErrorCode = nil
             let endpoint = try await supervisor.start()
+            guard isCurrentRuntime(generation) else { throw CancellationError() }
             runtimeValidationStatus = endpoint.runtimeValidationStatus
             try await client.connect(endpoint: endpoint.url, sessionToken: endpoint.sessionToken)
+            guard isCurrentRuntime(generation) else { throw CancellationError() }
             try await client.configure(configuration)
+            guard isCurrentRuntime(generation) else { throw CancellationError() }
             await session.loadRecoverableMeetings()
+            guard isCurrentRuntime(generation) else { throw CancellationError() }
             if case let .requiresAttention(code) = session.state {
                 throw MeetingSessionError.service(code)
             }
             startHeartbeat(client)
-            observeSupervisor(supervisor)
+            observeSupervisor(supervisor, runtimeGeneration: generation)
         } catch {
             await teardownRuntime()
             throw error
         }
     }
 
-    private func recoverService(_ reason: IPCRecoveryReason) async {
-        guard !serviceRecoveryInProgress else { return }
-        serviceRecoveryInProgress = true
-        defer { serviceRecoveryInProgress = false }
-        guard let supervisor, let client, let configureCommand else { return }
+    private func recoverService(
+        _ reason: IPCRecoveryReason,
+        runtimeGeneration generation: UInt64
+    ) async {
+        guard isCurrentRuntime(generation) else { return }
+        await runTrackedServiceRecovery { [weak self] in
+            guard let self else { return }
+            await self.performServiceRecovery(reason, runtimeGeneration: generation)
+        }
+    }
+
+    private func performServiceRecovery(
+        _ reason: IPCRecoveryReason,
+        runtimeGeneration generation: UInt64
+    ) async {
+        guard isCurrentRuntime(generation),
+              let supervisor, let client, let configureCommand else { return }
         overlayModel.captureStatus = .recovering
         overlayModel.send(.failed(requestID: nil, code: "service_recovering"))
         lastRuntimeErrorCode = nil
         do {
             let endpoint = try await supervisor.recover()
+            guard isCurrentRuntime(generation) else { return }
             runtimeValidationStatus = endpoint.runtimeValidationStatus
             try await client.connect(endpoint: endpoint.url, sessionToken: endpoint.sessionToken)
+            guard isCurrentRuntime(generation) else { return }
             try await client.configure(configureCommand)
+            guard isCurrentRuntime(generation) else { return }
             if let bridge, let sessionID = await bridge.activeSessionID() {
+                guard isCurrentRuntime(generation) else { return }
                 guard let checkpoint = await client.checkpoint, let replayBuffer else {
+                    guard isCurrentRuntime(generation) else { return }
                     if let sessionController, sessionController.state == .active {
                         try? await sessionController.pause()
                     }
+                    guard isCurrentRuntime(generation) else { return }
                     overlayModel.captureStatus = .paused
                     overlayModel.controlStatus = .storageError
                     throw MeetingSessionError.service("recovery_checkpoint_unavailable")
@@ -1042,6 +1118,7 @@ final class MeetingRuntimeController {
                     after: checkpoint.lastAudioAck,
                     completedSuggestion: checkpoint.lastSuggestion
                 )
+                guard isCurrentRuntime(generation) else { return }
                 let command = try ClientCommand.resumeCheckpoint(
                     meetingID: checkpoint.meetingID,
                     ledgerGeneration: checkpoint.ledgerGeneration,
@@ -1051,12 +1128,15 @@ final class MeetingRuntimeController {
                     lastSuggestion: checkpoint.lastSuggestion
                 )
                 let serial = await bridge.currentCheckpointRestoredEventSerial()
+                guard isCurrentRuntime(generation) else { return }
                 try await client.resumeCheckpoint(
                     command,
                     sessionID: sessionID,
                     retainedFrames: retained
                 )
+                guard isCurrentRuntime(generation) else { return }
                 try await bridge.waitForCheckpointRestored(after: serial)
+                guard isCurrentRuntime(generation) else { return }
                 if sessionController?.state == .paused {
                     let operationID = "recovery-pause-\(UUID().uuidString.lowercased())"
                     guard try await client.togglePause(
@@ -1065,18 +1145,23 @@ final class MeetingRuntimeController {
                     ) else {
                         throw MeetingSessionError.service("recovery_pause_state_mismatch")
                     }
+                    guard isCurrentRuntime(generation) else { return }
                     try await bridge.waitForLifecycleCheckpoint(
                         operationID: operationID
                     )
+                    guard isCurrentRuntime(generation) else { return }
                 }
             }
+            guard isCurrentRuntime(generation) else { return }
             overlayModel.captureStatus = sessionController?.state == .paused ? .paused : .listening
             overlayModel.send(.serviceRecovered)
             statusCode = nil
         } catch {
+            guard isCurrentRuntime(generation) else { return }
             if let sessionController, sessionController.state == .active {
                 try? await sessionController.pause()
             }
+            guard isCurrentRuntime(generation) else { return }
             let code = lastRuntimeErrorCode ?? normalized(
                     error,
                     fallback: "service_recovery_failed_\(Self.recoveryCode(reason))"
@@ -1094,6 +1179,18 @@ final class MeetingRuntimeController {
     }
 
     func handle(_ event: ServerEvent) {
+        handle(event, runtimeGeneration: runtimeGeneration)
+    }
+
+    func runtimeEventSink() -> IPCEventSink {
+        let generation = runtimeGeneration
+        return { [weak self] event in
+            await self?.handle(event, runtimeGeneration: generation)
+        }
+    }
+
+    private func handle(_ event: ServerEvent, runtimeGeneration generation: UInt64) {
+        guard generation == runtimeGeneration else { return }
         switch event {
         case let .transcriptPartial(value):
             guard value.channel == .remote else { return }
@@ -1166,11 +1263,14 @@ final class MeetingRuntimeController {
     }
 
     private func recoverFromSessionDesynchronization(_ code: String) {
+        invalidateRuntimeGeneration()
         let action = sessionActionTask
+        let recovery = serviceRecovery.cancelCurrent()
         sessionDesynchronization.begin { @MainActor [weak self] in
             guard let self else { return }
             await Self.performSessionDesynchronizationRecovery(
                 activeAction: action,
+                activeRecovery: recovery,
                 discardLocal: { [weak self] in
                     guard let session = self?.sessionController else { return }
                     await session.discardAfterServiceLoss()
@@ -1227,11 +1327,14 @@ final class MeetingRuntimeController {
         }
     }
 
-    private func observeSupervisor(_ supervisor: CopilotServiceSupervisor) {
+    private func observeSupervisor(
+        _ supervisor: CopilotServiceSupervisor,
+        runtimeGeneration generation: UInt64
+    ) {
         supervisorStateTask?.cancel()
         supervisorStateTask = Task { @MainActor [weak self] in
             for await state in supervisor.states() {
-                guard let self else { return }
+                guard let self, self.runtimeGeneration == generation else { return }
                 switch state {
                 case .recovering, .starting:
                     self.overlayModel.captureStatus = .recovering
@@ -1368,6 +1471,7 @@ final class MeetingRuntimeController {
     }
 
     private func scheduleRuntimeTeardown() {
+        invalidateRuntimeGeneration()
         heartbeatTask?.cancel()
         supervisorStateTask?.cancel()
         let client = self.client
@@ -1433,12 +1537,14 @@ final class MeetingRuntimeController {
         return state == .active || state == .paused
     }
 
-    private func handleCaptureDegraded(_: String) {
+    private func handleCaptureDegraded(_: String, runtimeGeneration generation: UInt64) {
+        guard generation == runtimeGeneration else { return }
         statusCode = "audio_capture_degraded"
         overlayModel.captureStatus = .recovering
     }
 
-    private func handleCaptureTransportFailure() {
+    private func handleCaptureTransportFailure(runtimeGeneration generation: UInt64) {
+        guard generation == runtimeGeneration else { return }
         statusCode = "audio_transport_send_failed"
         overlayModel.captureStatus = .recovering
     }
@@ -1504,6 +1610,14 @@ final class MeetingRuntimeController {
 
     private static func transcriptKey(_ sessionID: UUID, _ utteranceID: String) -> String {
         "\(sessionID.uuidString):\(utteranceID)"
+    }
+
+    private func invalidateRuntimeGeneration() {
+        runtimeGeneration &+= 1
+    }
+
+    private func isCurrentRuntime(_ generation: UInt64) -> Bool {
+        generation == runtimeGeneration && !Task.isCancelled
     }
 
     private static let shortTime: DateFormatter = {

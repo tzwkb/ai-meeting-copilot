@@ -229,6 +229,100 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
         XCTAssertNil(overlay.state.normalizedErrorCode)
     }
 
+    func testTerminalHandlerAwaitsTrackedRecoveryBeforeDiscardingActiveCapture() async throws {
+        let suiteName = "MeetingServiceBridgeStartTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let capture = TerminalRecoveryCapture()
+        let service = TerminalRecoveryService()
+        let session = MeetingSessionController(capture: capture, service: service)
+        try await session.start(title: "Weekly")
+        let overlay = SuggestionOverlayModel(
+            state: SuggestionState(suggestion: "stale suggestion"),
+            captureStatus: .listening,
+            controlStatus: .active
+        )
+        let controller = MeetingRuntimeController(
+            overlayModel: overlay,
+            defaults: defaults,
+            initialSessionController: session
+        )
+        let blocker = CancellationIgnoringRecoveryBlocker()
+        let runtimeEvents = controller.runtimeEventSink()
+        let recovery = Task { @MainActor in
+            await controller.runTrackedServiceRecovery {
+                await blocker.wait()
+                overlay.captureStatus = .recovering
+                overlay.controlStatus = .error
+                overlay.send(.failed(requestID: nil, code: "checkpoint_timeout"))
+            }
+        }
+        await blocker.waitUntilEntered()
+        let terminal = try ControlMessageCodec().decodeServerEvent(
+            #"{"protocol_version":1,"type":"error","code":"session_not_active","message":"Session diverged.","retryable":false}"#
+        )
+
+        await runtimeEvents(terminal)
+        await blocker.waitUntilCancellationObserved()
+        try await waitForCaptureEventCount(3, capture: capture)
+        let eventsBeforeRecoveryReleased = await capture.recordedEvents()
+        XCTAssertEqual(eventsBeforeRecoveryReleased, ["start", "stop", "clear"])
+        await blocker.release()
+        await controller.waitForSessionDesynchronization()
+        await recovery.value
+        let staleRequest = try ControlMessageCodec().decodeServerEvent(
+            #"{"protocol_version":1,"type":"retrieval_status","request_id":"stale-request","status":"started","knowledge_source_ids":[]}"#
+        )
+        let staleError = try ControlMessageCodec().decodeServerEvent(
+            #"{"protocol_version":1,"type":"error","code":"credential_unavailable","message":"Old runtime error.","retryable":false}"#
+        )
+        await runtimeEvents(staleRequest)
+        await runtimeEvents(staleError)
+
+        let cancellationObserved = await blocker.didObserveCancellation()
+        let captureEvents = await capture.recordedEvents()
+        let serviceEvents = await service.recordedEvents()
+        XCTAssertTrue(cancellationObserved)
+        XCTAssertEqual(session.state, .idle)
+        XCTAssertEqual(captureEvents, ["start", "stop", "clear"])
+        XCTAssertEqual(serviceEvents, ["start"])
+        XCTAssertEqual(overlay.captureStatus, .idle)
+        XCTAssertEqual(overlay.controlStatus, .idle)
+        XCTAssertNil(overlay.state.suggestion)
+        XCTAssertNil(overlay.state.currentRequestID)
+        XCTAssertFalse(overlay.state.degraded)
+        XCTAssertEqual(controller.statusCode, "session_not_active")
+    }
+
+    func testTrackedServiceRecoveryIsSingleFlight() async throws {
+        let suiteName = "MeetingServiceBridgeStartTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let controller = MeetingRuntimeController(
+            overlayModel: SuggestionOverlayModel(),
+            defaults: defaults
+        )
+        let blocker = CancellationIgnoringRecoveryBlocker()
+        let recorder = RecoveryOrderRecorder()
+        let first = Task { @MainActor in
+            await controller.runTrackedServiceRecovery {
+                recorder.record("first")
+                await blocker.wait()
+            }
+        }
+        await blocker.waitUntilEntered()
+
+        await controller.runTrackedServiceRecovery {
+            recorder.record("second")
+        }
+
+        XCTAssertEqual(recorder.values, ["first"])
+        await blocker.release()
+        await first.value
+    }
+
     private func waitForSentCount(
         _ expected: Int,
         transport: BridgeRecordingTransport
@@ -252,6 +346,17 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             }
             return object
         }
+    }
+
+    private func waitForCaptureEventCount(
+        _ expected: Int,
+        capture: TerminalRecoveryCapture
+    ) async throws {
+        for _ in 0..<1_000 {
+            if await capture.recordedEvents().count >= expected { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw BridgeTestError.timeout
     }
 }
 
@@ -318,4 +423,75 @@ private actor BridgeRecordingTransport: WebSocketTransporting {
     func close() async {}
     func count() -> Int { sent.count }
     func snapshot() -> [WebSocketTransportMessage] { sent }
+}
+
+private actor TerminalRecoveryCapture: MeetingCaptureControlling {
+    private var events: [String] = []
+
+    func start(scope _: CopilotFeature.CaptureScope) async throws { events.append("start") }
+    func pause() async { events.append("pause") }
+    func resume(scope _: CopilotFeature.CaptureScope) async throws { events.append("resume") }
+    func stop() async { events.append("stop") }
+    func clearReplay() async { events.append("clear") }
+    func recordedEvents() -> [String] { events }
+}
+
+private actor TerminalRecoveryService: MeetingSessionServicing {
+    private var events: [String] = []
+
+    func startSession(title _: String, language _: AnswerLanguage) async throws {
+        events.append("start")
+    }
+    func abortSession() async { events.append("abort") }
+    func pauseInputAndCheckpoint() async throws { events.append("pause_checkpoint") }
+    func resumeInput() async throws { events.append("resume") }
+    func finishSession() async throws { events.append("finish") }
+    func forceGenerate() async throws { events.append("force") }
+    func regenerate(language _: AnswerLanguage) async throws { events.append("regenerate") }
+    func listRecoverableMeetings() async throws -> [RecoverableMeeting] { [] }
+    func resumeRecoveredMeeting(id _: String) async throws { events.append("recover") }
+    func archiveRecoveredMeeting(id _: String) async throws { events.append("archive") }
+    func recordedEvents() -> [String] { events }
+}
+
+private actor CancellationIgnoringRecoveryBlocker {
+    private var entered = false
+    private var released = false
+    private var cancellationObserved = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        entered = true
+        await withTaskCancellationHandler {
+            if !released {
+                await withCheckedContinuation { continuation = $0 }
+            }
+        } onCancel: {
+            Task { await self.recordCancellation() }
+        }
+        cancellationObserved = Task.isCancelled
+    }
+
+    func waitUntilEntered() async {
+        while !entered { await Task.yield() }
+    }
+
+    func waitUntilCancellationObserved() async {
+        while !cancellationObserved {
+            await Task.yield()
+        }
+    }
+
+    func release() {
+        released = true
+        let continuation = continuation
+        self.continuation = nil
+        continuation?.resume()
+    }
+
+    func didObserveCancellation() -> Bool { cancellationObserved }
+
+    private func recordCancellation() {
+        cancellationObserved = true
+    }
 }

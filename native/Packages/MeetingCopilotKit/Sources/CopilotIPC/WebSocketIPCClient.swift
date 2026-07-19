@@ -60,6 +60,7 @@ public actor WebSocketIPCClient {
     private var pendingResetID: String?
     private var heartbeatRecoveryRequested = false
     private var pendingResume: PendingResume?
+    private var pendingRecoveredMeetingID: String?
     private var pendingSessionStart: PendingSessionStart?
     private var closeOperations: Set<UUID> = []
     private var serverRejectionCode: String?
@@ -94,6 +95,7 @@ public actor WebSocketIPCClient {
         receiveTask = nil
         outstandingHeartbeats.removeAll()
         heartbeatRecoveryRequested = false
+        pendingRecoveredMeetingID = nil
         pendingSessionStart = nil
         serverRejectionCode = nil
         state = .connecting
@@ -153,6 +155,7 @@ public actor WebSocketIPCClient {
         currentRequestID = nil
         pendingResetID = nil
         pendingResume = nil
+        pendingRecoveredMeetingID = nil
         serverRejectionCode = nil
         checkpoint = nil
         coalescingTask?.cancel()
@@ -168,6 +171,7 @@ public actor WebSocketIPCClient {
         currentRequestID = nil
         pendingResetID = nil
         pendingResume = nil
+        pendingRecoveredMeetingID = nil
         checkpoint = nil
         coalescingTask?.cancel()
         coalescingTask = nil
@@ -309,6 +313,21 @@ public actor WebSocketIPCClient {
             retainedFrames: retainedFrames
         )
         try await send(command)
+    }
+
+    public func resumeRecoveredMeeting(meetingID: String) async throws {
+        pendingRecoveredMeetingID = meetingID
+        do {
+            try await send(try .resumeRecoveredMeeting(meetingID: meetingID))
+        } catch {
+            pendingRecoveredMeetingID = nil
+            throw error
+        }
+    }
+
+    public func cancelRecoveredMeetingResume(meetingID: String) {
+        guard pendingRecoveredMeetingID == meetingID else { return }
+        pendingRecoveredMeetingID = nil
     }
 
     public func requestAudioReset(
@@ -462,8 +481,11 @@ public actor WebSocketIPCClient {
                 checkpoint = value
                 self.pendingResume = nil
                 try await replayAfterRestore(pendingResume, restored: value)
-            } else {
+            } else if pendingRecoveredMeetingID == value.meetingID {
+                pendingRecoveredMeetingID = nil
                 checkpoint = value
+            } else {
+                return
             }
         case let .error(value):
             if pendingSessionStart != nil {
