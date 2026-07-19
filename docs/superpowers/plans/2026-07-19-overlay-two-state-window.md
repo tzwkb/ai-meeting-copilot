@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Compact window height is exactly 260 pt.
+- Compact target height is 260 pt, capped by the active screen's visible height.
 - Expanded target height is exactly 560 pt, capped by the active screen's visible height.
 - Width remains unchanged during expansion changes.
 - Preserve the window's top edge when the target frame fits; otherwise clamp the entire frame to the visible screen.
