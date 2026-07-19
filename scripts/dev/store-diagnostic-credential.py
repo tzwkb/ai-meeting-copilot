@@ -21,26 +21,43 @@ class CredentialProvisionError(ValueError):
     pass
 
 
-def _private_directory(path: Path) -> bool:
+def _harden_created_directory(path: Path) -> None:
     try:
-        metadata = os.lstat(path)
-    except OSError:
-        return False
-    return (
-        stat.S_ISDIR(metadata.st_mode)
-        and metadata.st_uid == os.geteuid()
-        and stat.S_IMODE(metadata.st_mode) == 0o700
-    )
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+        try:
+            os.fchmod(descriptor, 0o700)
+            metadata = os.fstat(descriptor)
+            if not (
+                stat.S_ISDIR(metadata.st_mode)
+                and metadata.st_uid == os.geteuid()
+                and stat.S_IMODE(metadata.st_mode) == 0o700
+            ):
+                raise CredentialProvisionError("credential_target_unsafe")
+        finally:
+            try:
+                _close(descriptor)
+            except OSError as error:
+                raise CredentialProvisionError("credential_target_unsafe") from error
+    except CredentialProvisionError:
+        raise
+    except OSError as error:
+        raise CredentialProvisionError("credential_target_unsafe") from error
 
 
 def _create_or_validate_directory(path: Path) -> None:
     try:
         metadata = os.lstat(path)
     except FileNotFoundError:
+        previous_umask = os.umask(0)
         try:
             os.mkdir(path, 0o700)
         except OSError as error:
             raise CredentialProvisionError("credential_target_unsafe") from error
+        finally:
+            os.umask(previous_umask)
     except OSError as error:
         raise CredentialProvisionError("credential_target_unsafe") from error
     else:
@@ -51,8 +68,7 @@ def _create_or_validate_directory(path: Path) -> None:
         ):
             raise CredentialProvisionError("credential_target_unsafe")
         return
-    if not _private_directory(path):
-        raise CredentialProvisionError("credential_target_unsafe")
+    _harden_created_directory(path)
 
 
 def _prepare_parent(target: Path) -> None:

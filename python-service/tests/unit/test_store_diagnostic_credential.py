@@ -52,6 +52,23 @@ def test_store_credential_clean_install_creates_both_private_directories(
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
 
 
+def test_clean_install_forces_private_directories_under_restrictive_umask(
+    tmp_path: Path,
+) -> None:
+    provisioner = load_provisioner()
+    container = tmp_path / "AI-Meeting-Copilot"
+    target = container / "Credentials" / "deepseek.key"
+    previous_umask = os.umask(0o777)
+    try:
+        provisioner.store_credential(io.BytesIO(b"sk-seeded"), target=target)
+    finally:
+        os.umask(previous_umask)
+
+    assert target.read_bytes() == b"sk-seeded"
+    assert stat.S_IMODE(container.stat().st_mode) == 0o700
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+
+
 @pytest.mark.parametrize(
     "payload",
     [
