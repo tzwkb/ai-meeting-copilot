@@ -64,6 +64,13 @@ public struct ServiceLaunchSpec: Sendable, Equatable {
         let debugProfile = root
             .appendingPathComponent("config", isDirectory: true)
             .appendingPathComponent("debug-runtime-profile.json", isDirectory: false)
+        let profileValues = try? debugProfile.resourceValues(forKeys: [
+            .isRegularFileKey, .isSymbolicLinkKey,
+        ])
+        guard profileValues?.isRegularFile == true,
+              profileValues?.isSymbolicLink != true else {
+            throw ServiceLaunchSpecError.serviceMissing
+        }
         return ServiceLaunchSpec(
             mode: .source,
             executable: executable,

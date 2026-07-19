@@ -72,6 +72,7 @@ targets:
     sources:
       - App/MeetingRuntimeController.swift
       - App/OverlayWindowController.swift
+      - App/ServiceLaunchResolver.swift
       - AppTests
     dependencies:
       - package: MeetingCopilotKit

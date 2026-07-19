@@ -1322,12 +1322,7 @@ final class MeetingRuntimeController {
     }
 
     private static func serviceLaunchSpec() throws -> ServiceLaunchSpec {
-#if DEBUG
-        if let explicit = ProcessInfo.processInfo.environment["AI_MEETING_COPILOT_REPOSITORY_ROOT"] {
-            return try .source(repositoryRoot: URL(fileURLWithPath: explicit, isDirectory: true))
-        }
-#endif
-        return try .bundled()
+        try MeetingServiceLaunchResolver.makeLaunchSpec()
     }
 
     private static func timestampTitle() -> String {
