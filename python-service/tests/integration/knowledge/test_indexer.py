@@ -52,6 +52,7 @@ class FakeEmbedding:
 
     def __init__(self) -> None:
         self.fail_documents = False
+        self.document_embedding_calls = 0
 
     def count_document_tokens(self, text: str) -> int:
         return max(1, len(text.split()))
@@ -59,6 +60,7 @@ class FakeEmbedding:
     async def embed_documents(
         self, texts: Sequence[str]
     ) -> tuple[tuple[float, ...], ...]:
+        self.document_embedding_calls += 1
         if self.fail_documents:
             raise RuntimeError("fixture embedding failure with secret content")
         return tuple(self._vector(text) for text in texts)
@@ -515,3 +517,22 @@ async def test_caller_cancellation_removes_blocked_put_waiter() -> None:
             if not task.done():
                 task.cancel()
         await asyncio.gather(first, queued, blocked, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_second_unchanged_scan_performs_no_document_embedding(tmp_path: Path) -> None:
+    stack = build_stack(tmp_path)
+    note = stack.root / "plan.md"
+    note.write_text("# Plan\nThursday delivery", encoding="utf-8")
+    try:
+        await stack.indexer.scan()
+        first_call_count = stack.embedding.document_embedding_calls
+        first_snapshot = await stack.state.active_snapshot(stack.indexer.index_version)
+
+        await stack.indexer.scan()
+
+        assert first_call_count > 0
+        assert stack.embedding.document_embedding_calls == first_call_count
+        assert await stack.state.active_snapshot(stack.indexer.index_version) == first_snapshot
+    finally:
+        await stack.indexer.aclose()

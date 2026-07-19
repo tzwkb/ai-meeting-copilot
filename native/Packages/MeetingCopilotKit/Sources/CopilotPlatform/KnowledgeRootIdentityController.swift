@@ -191,7 +191,6 @@ public final class KnowledgeRootIdentityController {
     private let bookmarker: any KnowledgeRootBookmarking
     private let store: any KnowledgeRootIdentityStoring
     private let launchID: UUID
-    private var launchFallbacks: [String: UUID] = [:]
 
     public init(
         resolver: any KnowledgeRootResourceResolving = FoundationKnowledgeRootResolver(),
@@ -241,9 +240,13 @@ public final class KnowledgeRootIdentityController {
                     && $0.identityProofSHA256 == proof
             }
         } else {
-            let rootUUID = launchFallbacks[path] ?? UUID()
-            launchFallbacks[path] = rootUUID
-            let proof = Self.sha256([
+            let existing = records.reversed().first {
+                $0.identityKind == .launchFallback
+                    && $0.volumeUUID == snapshot.volumeUUID
+                    && $0.canonicalPathSHA256 == pathHash
+            }
+            let rootUUID = existing?.rootUUID ?? UUID()
+            let proof = existing?.identityProofSHA256 ?? Self.sha256([
                 "launch_bound_fallback_v1",
                 launchID.uuidString.lowercased(),
                 snapshot.volumeUUID.uuidString.lowercased(),
@@ -258,9 +261,11 @@ public final class KnowledgeRootIdentityController {
                 canonicalPath: path,
                 bookmarkData: bookmark
             )
-            warning = "root_identity_not_persistent"
+            warning = "root_identity_path_bound"
             records.removeAll {
-                $0.identityKind == .launchFallback && $0.identityProofSHA256 == proof
+                $0.identityKind == .launchFallback
+                    && $0.volumeUUID == snapshot.volumeUUID
+                    && $0.canonicalPathSHA256 == pathHash
             }
         }
         records.append(record)

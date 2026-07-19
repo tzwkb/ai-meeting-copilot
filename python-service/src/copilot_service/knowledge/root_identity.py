@@ -208,7 +208,7 @@ class KnowledgeRootIdentityRegistry:
             preexisting=preexisting,
             root_uuid=identity.root_uuid,
             warning=(
-                "root_identity_not_persistent"
+                "root_identity_path_bound"
                 if identity.identity_kind == "launch_fallback"
                 else None
             ),

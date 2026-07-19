@@ -95,22 +95,17 @@ def test_copied_or_replaced_root_at_same_path_uses_a_new_swift_uuid(tmp_path: Pa
     assert accepted.root_uuid == replacement.root_uuid
 
 
-def test_fallback_launches_require_new_swift_owned_identity(tmp_path: Path) -> None:
+def test_fallback_identity_reports_path_bound_warning(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
     registry = KnowledgeRootIdentityRegistry(tmp_path / "registry.json")
-    first = identity_for(root, identity_kind="launch_fallback", proof="c" * 64)
-    second = identity_for(
-        root,
-        root_uuid=UUID("22222222-2222-2222-2222-222222222222"),
-        identity_kind="launch_fallback",
-        proof="d" * 64,
-    )
-    accepted_first = registry.accept(first, root)
-    accepted_second = registry.accept(second, root)
-    assert accepted_first.warning == "root_identity_not_persistent"
-    assert accepted_second.warning == "root_identity_not_persistent"
-    assert accepted_first.root_uuid != accepted_second.root_uuid
+    identity = identity_for(root, identity_kind="launch_fallback", proof="c" * 64)
+    first = registry.accept(identity, root)
+    restarted = registry.accept(identity, root)
+    assert first.warning == "root_identity_path_bound"
+    assert restarted.warning == "root_identity_path_bound"
+    assert not first.preexisting
+    assert restarted.preexisting
 
 
 def test_path_only_identity_and_wrong_canonical_path_are_rejected(tmp_path: Path) -> None:

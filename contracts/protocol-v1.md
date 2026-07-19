@@ -102,11 +102,15 @@ All fields below are required unless marked optional.
 | `heartbeat` | `heartbeat_id`, `client_monotonic_ns` |
 
 `knowledge_root_identity` contains `schema_version: 1`, `root_uuid`, `volume_uuid`,
-`identity_kind` (`document_identifier` or `canonical_path`), `identity_proof_sha256`, and
+`identity_kind` (`document_identifier` or `launch_fallback`), `identity_proof_sha256`, and
 `canonical_path_sha256`. The two hashes are lowercase SHA-256 hex. `llm` contains `provider_id`,
 `base_url`, `model_id`, `context_window_tokens`, `connect_timeout_ms`, `total_timeout_ms`, and a
 non-secret `credential_reference_id`. It never contains an API key, secret, or bookmark bytes.
 `model_root` must be canonical and below the current user's Application Support container.
+`document_identifier` requires a non-null `volume_uuid`. `launch_fallback` keeps a null wire
+`volume_uuid`; the macOS identity store binds and reuses the complete UUID/proof pair by local
+volume UUID plus NFC canonical-path SHA-256. A same-volume replacement at the same path is
+reconciled by the mandatory startup scan.
 
 Recovery commands accept only server-issued IDs, never client paths. `SequenceCursor` is
 `(session_id, sequence)`. `FinalRevisionCursor` is `(session_id, utterance_id, revision,

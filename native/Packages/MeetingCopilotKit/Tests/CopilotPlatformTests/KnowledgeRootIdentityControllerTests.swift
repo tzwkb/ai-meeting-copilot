@@ -42,21 +42,105 @@ final class KnowledgeRootIdentityControllerTests: XCTestCase {
         XCTAssertNotEqual(first.identity.rootUUID, second.identity.rootUUID)
     }
 
-    func testFallbackIdentityIsReusedOnlyWithinOneLaunch() throws {
+    func testFallbackIdentityReusesUUIDAndProofAcrossControllerRestart() throws {
         let store = MemoryIdentityStore()
-        let resolver = FakeRootResolver(volume: volumeA, documentIdentifier: nil)
+        let resolver = FakeRootResolver(
+            volume: volumeA,
+            documentIdentifier: nil,
+            canonicalPath: "/network-vault"
+        )
         let firstController = makeController(resolver: resolver, store: store, launch: "aaaaaaaa")
         let first = try firstController.select(URL(fileURLWithPath: "/network-vault"))
-        let sameLaunch = try firstController.select(URL(fileURLWithPath: "/network-vault"))
-        let nextController = makeController(resolver: resolver, store: store, launch: "bbbbbbbb")
-        let nextLaunch = try nextController.select(URL(fileURLWithPath: "/network-vault"))
+        let restarted = makeController(resolver: resolver, store: store, launch: "bbbbbbbb")
+        let reopened = try restarted.reopen(bookmarkData: first.bookmarkData)
 
-        XCTAssertEqual(first.identity.rootUUID, sameLaunch.identity.rootUUID)
-        XCTAssertNotEqual(first.identity.rootUUID, nextLaunch.identity.rootUUID)
-        XCTAssertEqual(nextLaunch.warningCode, "root_identity_not_persistent")
+        XCTAssertEqual(reopened.identity.rootUUID, first.identity.rootUUID)
+        XCTAssertEqual(
+            reopened.identity.identityProofSHA256,
+            first.identity.identityProofSHA256
+        )
+        XCTAssertEqual(reopened.warningCode, "root_identity_path_bound")
     }
 
-    func testStaleBookmarkRefreshStillCreatesLaunchBoundFallback() throws {
+    func testFallbackSelectionKeepsNewestIdentityAndCollapsesDuplicates() throws {
+        let store = MemoryIdentityStore()
+        let resolver = FakeRootResolver(
+            volume: volumeA,
+            documentIdentifier: nil,
+            canonicalPath: "/network-vault"
+        )
+        let firstController = makeController(
+            resolver: resolver, store: store, launch: "aaaaaaaa"
+        )
+        let first = try firstController.select(URL(fileURLWithPath: "/network-vault"))
+        let old = try XCTUnwrap(try store.load().first)
+        let newestUUID = UUID(uuidString: "33333333-3333-3333-3333-333333333333")!
+        let newestProof = String(repeating: "f", count: 64)
+        let newest = StoredKnowledgeRootIdentity(
+            rootUUID: newestUUID,
+            volumeUUID: volumeA,
+            identityKind: .launchFallback,
+            identityProofSHA256: newestProof,
+            canonicalPathSHA256: first.identity.canonicalPathSHA256,
+            canonicalPath: "/network-vault",
+            bookmarkData: Data("newest".utf8)
+        )
+        let unrelated = StoredKnowledgeRootIdentity(
+            rootUUID: UUID(uuidString: "44444444-4444-4444-4444-444444444444")!,
+            volumeUUID: volumeB,
+            identityKind: .launchFallback,
+            identityProofSHA256: String(repeating: "e", count: 64),
+            canonicalPathSHA256: String(repeating: "d", count: 64),
+            canonicalPath: "/other-vault",
+            bookmarkData: Data("other".utf8)
+        )
+        try store.save([old, unrelated, newest])
+
+        let restarted = makeController(
+            resolver: resolver, store: store, launch: "bbbbbbbb"
+        )
+        let selected = try restarted.reopen(bookmarkData: newest.bookmarkData)
+        let stored = try store.load()
+        let matching = stored.filter {
+            $0.identityKind == .launchFallback
+                && $0.volumeUUID == volumeA
+                && $0.canonicalPathSHA256 == first.identity.canonicalPathSHA256
+        }
+
+        XCTAssertEqual(selected.identity.rootUUID, newestUUID)
+        XCTAssertEqual(selected.identity.identityProofSHA256, newestProof)
+        XCTAssertEqual(selected.bookmarkData, Data("/network-vault".utf8))
+        XCTAssertEqual(matching.map(\.rootUUID), [newestUUID])
+        XCTAssertTrue(stored.contains(unrelated))
+    }
+
+    func testFallbackSamePathOnDifferentVolumeGetsNewIdentity() throws {
+        let store = MemoryIdentityStore()
+        let resolver = FakeRootResolver(
+            volume: volumeA,
+            documentIdentifier: nil,
+            canonicalPath: "/network-vault"
+        )
+        let firstController = makeController(
+            resolver: resolver, store: store, launch: "aaaaaaaa"
+        )
+        let first = try firstController.select(URL(fileURLWithPath: "/network-vault"))
+
+        resolver.volume = volumeB
+        let restarted = makeController(
+            resolver: resolver, store: store, launch: "bbbbbbbb"
+        )
+        let second = try restarted.select(URL(fileURLWithPath: "/network-vault"))
+
+        XCTAssertNotEqual(first.identity.rootUUID, second.identity.rootUUID)
+        XCTAssertNotEqual(
+            first.identity.identityProofSHA256,
+            second.identity.identityProofSHA256
+        )
+        XCTAssertEqual(try store.load().map(\.volumeUUID), [volumeA, volumeB])
+    }
+
+    func testStaleBookmarkRefreshUsesPathBoundFallback() throws {
         let store = MemoryIdentityStore()
         let resolver = FakeRootResolver(volume: volumeA, documentIdentifier: nil)
         let bookmarker = FakeBookmarker(resolvedPath: "/network-vault", stale: true)
@@ -67,7 +151,7 @@ final class KnowledgeRootIdentityControllerTests: XCTestCase {
             launchID: UUID(uuidString: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")!
         )
         let selection = try controller.reopen(bookmarkData: Data("old".utf8))
-        XCTAssertEqual(selection.warningCode, "root_identity_not_persistent")
+        XCTAssertEqual(selection.warningCode, "root_identity_path_bound")
         XCTAssertEqual(bookmarker.createCount, 1)
     }
 
