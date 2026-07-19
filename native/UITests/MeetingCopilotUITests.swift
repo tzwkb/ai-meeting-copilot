@@ -55,6 +55,28 @@ final class MeetingCopilotUITests: XCTestCase {
         }
     }
 
+    func testCompactOverflowKeepsActiveControlsHittableInsideOverlay() {
+        let app = launch(state: "compact-overflow")
+        let overlay = app.groups["suggestion-overlay"]
+        XCTAssertTrue(overlay.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(overlay.frame.height, 260)
+
+        let controls = [
+            app.buttons["suggestion-details-toggle"],
+            app.buttons["Pause"],
+            app.buttons["Draft now"],
+            app.buttons["End"],
+        ]
+        for control in controls {
+            XCTAssertTrue(control.waitForExistence(timeout: 2))
+            XCTAssertTrue(control.isHittable)
+            XCTAssertTrue(
+                overlay.frame.contains(control.frame),
+                "\(control.identifier) frame \(control.frame) is outside overlay \(overlay.frame)"
+            )
+        }
+    }
+
     func testNoEvidenceAndDegradedStatesStayVisible() {
         let noEvidence = launch(state: "no-evidence")
         XCTAssertTrue(noEvidence.staticTexts["No knowledge evidence"].waitForExistence(timeout: 5))

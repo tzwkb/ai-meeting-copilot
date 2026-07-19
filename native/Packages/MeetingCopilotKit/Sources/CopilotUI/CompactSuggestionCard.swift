@@ -77,7 +77,8 @@ public struct CompactSuggestionCard: View {
                 Text(transcript)
                     .font(.system(.subheadline, design: .rounded))
                     .foregroundStyle(Palette.secondaryText)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .textSelection(.enabled)
             }
         }
@@ -101,7 +102,8 @@ public struct CompactSuggestionCard: View {
                     Text(line)
                         .font(.system(.body, design: .rounded, weight: .semibold))
                         .foregroundStyle(Palette.primaryText)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .textSelection(.enabled)
                 }
             }
@@ -172,6 +174,7 @@ public struct CompactSuggestionCard: View {
             }
         }
         .font(.system(.caption2, design: .monospaced, weight: .semibold))
+        .layoutPriority(1)
     }
 
     private func controlButton(

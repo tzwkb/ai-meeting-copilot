@@ -11,6 +11,7 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
     private let visibleFrameProvider: (NSWindow) -> NSRect?
     private let reduceMotionProvider: () -> Bool
     private let frameApplier: (NSWindow, NSRect, Bool) -> Void
+    private var expansionStateRegistration: ExpansionStateActionRegistration?
 
     private enum OverlayLayout {
         static let compactHeight: CGFloat = 260
@@ -56,7 +57,7 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
         panel.isOpaque = false
         panel.contentView = NSHostingView(rootView: SuggestionOverlayView(model: model))
         super.init(window: panel)
-        model.configureExpansionStateAction { [weak self] isExpanded in
+        expansionStateRegistration = model.configureExpansionStateAction { [weak self] isExpanded in
             self?.applyLayout(isExpanded: isExpanded)
         }
         panel.delegate = self
@@ -70,6 +71,24 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
             self,
             selector: #selector(nonOverlayWindowWillClose(_:)),
             name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(nonOverlayWindowDidLeaveScreen(_:)),
+            name: windowDidOrderOffScreenNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(nonOverlayWindowDidLeaveScreen(_:)),
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(nonOverlayWindowDidLeaveScreen(_:)),
+            name: NSWindow.didMiniaturizeNotification,
             object: nil
         )
         restoreAndClampFrame()
@@ -97,7 +116,9 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
     func windowDidMove(_: Notification) { persistFrame() }
     func windowDidResize(_: Notification) { persistFrame() }
     func windowWillClose(_: Notification) {
-        model.configureExpansionStateAction(nil)
+        guard let expansionStateRegistration else { return }
+        model.cancelExpansionStateAction(expansionStateRegistration)
+        self.expansionStateRegistration = nil
     }
 
     @objc private func nonOverlayWindowDidBecomeKey(_ notification: Notification) {
@@ -131,6 +152,20 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
             window?.level = .floating
             return
         }
+        orderOverlayForCurrentPresentation()
+    }
+
+    @objc private func nonOverlayWindowDidLeaveScreen(_ notification: Notification) {
+        guard
+            let overlayWindow = window,
+            let presentedWindow = notification.object as? NSWindow,
+            presentedWindow !== overlayWindow,
+            !presentedWindow.isVisible || presentedWindow.isMiniaturized
+        else { return }
+
+        let identifier = ObjectIdentifier(presentedWindow)
+        guard presentedWindows.removeValue(forKey: identifier) != nil else { return }
+        presentationOrder.removeAll { $0 == identifier }
         orderOverlayForCurrentPresentation()
     }
 
@@ -208,6 +243,10 @@ final class OverlayWindowController: NSWindowController, NSWindowDelegate {
         window?.saveFrame(usingName: frameName)
     }
 }
+
+private let windowDidOrderOffScreenNotification = Notification.Name(
+    "NSWindowDidOrderOffScreenNotification"
+)
 
 private final class WeakWindowReference {
     weak var window: NSWindow?

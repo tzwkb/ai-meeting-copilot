@@ -12,6 +12,14 @@ public enum MeetingControlStatus: String, Equatable, Sendable {
     case error
 }
 
+public struct ExpansionStateActionRegistration: Hashable, Sendable {
+    fileprivate let id: UUID
+
+    fileprivate init() {
+        id = UUID()
+    }
+}
+
 @MainActor
 @Observable
 public final class SuggestionOverlayModel {
@@ -34,6 +42,8 @@ public final class SuggestionOverlayModel {
     @ObservationIgnored private var languageAction: (@MainActor @Sendable (AnswerLanguage) -> Void)?
     @ObservationIgnored
     private var expansionStateAction: (@MainActor @Sendable (Bool) -> Void)?
+    @ObservationIgnored
+    private var expansionStateActionRegistration: ExpansionStateActionRegistration?
 
     public init(
         state: SuggestionState = SuggestionState(),
@@ -61,10 +71,20 @@ public final class SuggestionOverlayModel {
         isExpanded.toggle()
     }
 
+    @discardableResult
     public func configureExpansionStateAction(
-        _ action: (@MainActor @Sendable (Bool) -> Void)?
-    ) {
+        _ action: @escaping @MainActor @Sendable (Bool) -> Void
+    ) -> ExpansionStateActionRegistration {
+        let registration = ExpansionStateActionRegistration()
+        expansionStateActionRegistration = registration
         expansionStateAction = action
+        return registration
+    }
+
+    public func cancelExpansionStateAction(_ registration: ExpansionStateActionRegistration) {
+        guard expansionStateActionRegistration == registration else { return }
+        expansionStateActionRegistration = nil
+        expansionStateAction = nil
     }
 
     public func configureMeetingActions(

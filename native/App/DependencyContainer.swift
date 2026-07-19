@@ -102,6 +102,21 @@ final class DependencyContainer {
                 externalSources: externalSources,
                 transcript: transcript
             )
+        case "compact-overflow":
+            state = SuggestionState(
+                lastRemoteFinal: "The customer is asking for a complete localization rollout summary that covers ownership, dependencies, validation gates, regional sequencing, rollback readiness, unresolved risks, and the exact communication plan for every stakeholder before the next checkpoint.",
+                completeSentences: [
+                    "First, freeze the shared terminology and assign an accountable owner to every locale, then validate the highest-risk languages against product screenshots, voice-over timing, legal requirements, and customer-support workflows before approving any regional release wave.",
+                    "Second, publish a staged rollout calendar with explicit entry and exit criteria, tested rollback instructions, daily risk reviews, named escalation contacts, and a final go-or-no-go checkpoint that records every unresolved dependency for leadership.",
+                ],
+                evidenceStatus: .grounded,
+                externalSources: [ExternalKnowledgeSnippet(
+                    id: .s1,
+                    relativePath: "fixtures/compact-overflow/source.md",
+                    heading: "Compact overflow fixture",
+                    text: "Launch-only deterministic evidence."
+                )]
+            )
         case "degraded":
             state = SuggestionState(
                 lastRemoteFinal: "What should we do next?",
@@ -135,7 +150,8 @@ final class DependencyContainer {
             state: state,
             isExpanded: arguments.contains("--ui-expanded"),
             opacity: opacity,
-            captureStatus: captureStatus
+            captureStatus: captureStatus,
+            controlStatus: selectedState == "compact-overflow" ? .active : .idle
         )
     }
 

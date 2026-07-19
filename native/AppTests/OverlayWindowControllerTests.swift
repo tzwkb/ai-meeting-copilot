@@ -22,6 +22,35 @@ final class OverlayWindowControllerTests: XCTestCase {
         XCTAssertEqual(frameApplierCallCount, callsBeforeClose)
     }
 
+    func testClosingOlderControllerKeepsNewerExpansionRegistrationActive() {
+        let model = SuggestionOverlayModel()
+        var oldControllerApplyCount = 0
+        let oldController = OverlayWindowController(
+            model: model,
+            frameApplier: { window, frame, _ in
+                oldControllerApplyCount += 1
+                window.setFrame(frame, display: false)
+            }
+        )
+        var newControllerApplyCount = 0
+        let newController = OverlayWindowController(
+            model: model,
+            frameApplier: { window, frame, _ in
+                newControllerApplyCount += 1
+                window.setFrame(frame, display: false)
+            }
+        )
+        defer { newController.close() }
+        let oldCountBeforeClose = oldControllerApplyCount
+        let newCountBeforeToggle = newControllerApplyCount
+
+        oldController.close()
+        model.toggleExpanded()
+
+        XCTAssertEqual(oldControllerApplyCount, oldCountBeforeClose)
+        XCTAssertEqual(newControllerApplyCount, newCountBeforeToggle + 1)
+    }
+
     func testExpansionUsesLatestVisibleFrameAfterScreenChange() throws {
         let screenA = NSRect(x: 100, y: 100, width: 800, height: 700)
         let screenB = NSRect(x: 1_400, y: 200, width: 760, height: 400)
@@ -348,6 +377,62 @@ final class OverlayWindowControllerTests: XCTestCase {
         )
 
         XCTAssertEqual(controller.window?.level, .normal)
+    }
+
+    func testOrderingOutTrackedSettingsRestoresVisibleFloatingOverlay() throws {
+        let controller = OverlayWindowController(model: SuggestionOverlayModel())
+        let settingsWindow = NSWindow()
+        defer {
+            settingsWindow.close()
+            controller.close()
+        }
+
+        controller.showWindow(nil)
+        settingsWindow.orderFrontRegardless()
+        NotificationCenter.default.post(
+            name: NSWindow.didBecomeKeyNotification,
+            object: settingsWindow
+        )
+        let overlayWindow = try XCTUnwrap(controller.window)
+        XCTAssertTrue(overlayWindow.isVisible)
+        XCTAssertEqual(overlayWindow.level, .normal)
+
+        settingsWindow.orderOut(nil)
+        NotificationCenter.default.post(
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: settingsWindow
+        )
+
+        XCTAssertTrue(overlayWindow.isVisible)
+        XCTAssertEqual(overlayWindow.level, .floating)
+    }
+
+    func testOrderingOutTrackedSettingsDoesNotRevealHiddenOverlay() throws {
+        let controller = OverlayWindowController(model: SuggestionOverlayModel())
+        let settingsWindow = NSWindow()
+        defer {
+            settingsWindow.close()
+            controller.close()
+        }
+
+        controller.showWindow(nil)
+        settingsWindow.orderFrontRegardless()
+        NotificationCenter.default.post(
+            name: NSWindow.didBecomeKeyNotification,
+            object: settingsWindow
+        )
+        controller.toggleVisibility()
+        let overlayWindow = try XCTUnwrap(controller.window)
+        XCTAssertFalse(overlayWindow.isVisible)
+
+        settingsWindow.orderOut(nil)
+        NotificationCenter.default.post(
+            name: NSWindow.didChangeOcclusionStateNotification,
+            object: settingsWindow
+        )
+
+        XCTAssertFalse(overlayWindow.isVisible)
+        XCTAssertEqual(overlayWindow.level, .floating)
     }
 
     func testShowingOverlayAgainKeepsPresentedWindowInFront() throws {
