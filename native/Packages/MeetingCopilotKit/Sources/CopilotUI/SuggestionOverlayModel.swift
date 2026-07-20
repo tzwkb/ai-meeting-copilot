@@ -70,6 +70,17 @@ public final class SuggestionOverlayModel {
         startDisabledReason == nil
     }
 
+    public var displayedAnswerLines: [String] {
+        state.completeSentences.isEmpty
+            ? state.suggestion.map { [$0] } ?? []
+            : state.completeSentences
+    }
+
+    public var displayedAnswer: String? {
+        guard !displayedAnswerLines.isEmpty else { return nil }
+        return displayedAnswerLines.joined(separator: "\n")
+    }
+
     public func send(_ action: SuggestionAction) {
         SuggestionReducer.reduce(&state, action)
     }

@@ -140,6 +140,9 @@ public struct SuggestionState: Equatable, Sendable {
     public var indexVersion: String?
     public var normalizedErrorCode: String?
     public var language: AnswerLanguage
+    public var streamingPrefixRequestID: String?
+    fileprivate var retrievedExternalSources: [ExternalKnowledgeSnippet]
+    fileprivate var referencedKnowledgeSourceIDs: Set<KnowledgeSourceID>?
 
     public init(
         currentRequestID: String? = nil,
@@ -156,7 +159,8 @@ public struct SuggestionState: Equatable, Sendable {
         latencyMilliseconds: Int? = nil,
         indexVersion: String? = nil,
         normalizedErrorCode: String? = nil,
-        language: AnswerLanguage = .auto
+        language: AnswerLanguage = .auto,
+        streamingPrefixRequestID: String? = nil
     ) {
         self.currentRequestID = currentRequestID
         self.lastRemoteFinal = lastRemoteFinal
@@ -173,6 +177,9 @@ public struct SuggestionState: Equatable, Sendable {
         self.indexVersion = indexVersion
         self.normalizedErrorCode = normalizedErrorCode
         self.language = language
+        self.streamingPrefixRequestID = streamingPrefixRequestID
+        retrievedExternalSources = externalSources
+        referencedKnowledgeSourceIDs = nil
     }
 
     public var externalSourceCount: Int { externalSources.count }
@@ -209,11 +216,16 @@ public enum SuggestionReducer {
             state.currentRequestID = nil
             state.processingNewUtterance = true
             state.completeSentences = []
+            state.streamingPrefixRequestID = nil
             state.normalizedErrorCode = nil
         case let .requestStarted(requestID):
             state.currentRequestID = requestID
             state.processingNewUtterance = true
             state.completeSentences = []
+            state.streamingPrefixRequestID = nil
+            state.retrievedExternalSources = []
+            state.referencedKnowledgeSourceIDs = nil
+            state.externalSources = []
             state.degraded = false
             state.normalizedErrorCode = nil
         case let .transcriptFinal(text):
@@ -228,23 +240,46 @@ public enum SuggestionReducer {
         case let .suggestionDelta(event):
             guard event.requestID == state.currentRequestID else { return }
             guard event.type == "suggestion_delta", !event.text.isEmpty else { return }
-            state.completeSentences = Array((state.completeSentences + [event.text]).suffix(2))
+            state.referencedKnowledgeSourceIDs = Set(event.knowledgeSourceIDs)
+            state.externalSources = state.retrievedExternalSources.filter {
+                state.referencedKnowledgeSourceIDs?.contains($0.id) == true
+            }
+            state.evidenceStatus = event.evidenceStatus
+            if event.generationOrigin == .cloudStreaming {
+                state.completeSentences = [event.text]
+                state.streamingPrefixRequestID = event.requestID
+            } else if state.streamingPrefixRequestID == event.requestID {
+                state.completeSentences = [event.text]
+                state.streamingPrefixRequestID = nil
+            } else {
+                state.completeSentences = Array((state.completeSentences + [event.text]).suffix(2))
+            }
             state.degraded = state.degraded || event.degraded
             state.processingNewUtterance = true
         case let .suggestionFinal(event):
             guard event.requestID == state.currentRequestID else { return }
             guard event.type == "suggestion_final", !event.text.isEmpty else { return }
-            let cited = Set(event.knowledgeSourceIDs)
-            state.externalSources.removeAll { !cited.contains($0.id) }
+            state.referencedKnowledgeSourceIDs = Set(event.knowledgeSourceIDs)
+            state.externalSources = state.retrievedExternalSources.filter {
+                state.referencedKnowledgeSourceIDs?.contains($0.id) == true
+            }
             state.suggestion = event.text
             state.completeSentences = []
+            state.streamingPrefixRequestID = nil
             state.evidenceStatus = event.evidenceStatus
             state.degraded = state.degraded || event.degraded
             state.processingNewUtterance = false
             state.normalizedErrorCode = nil
         case let .evidence(requestID, external, meeting, indexVersion):
             guard requestID == state.currentRequestID else { return }
-            state.externalSources = external
+            state.retrievedExternalSources = external
+            if let referencedKnowledgeSourceIDs = state.referencedKnowledgeSourceIDs {
+                state.externalSources = external.filter {
+                    referencedKnowledgeSourceIDs.contains($0.id)
+                }
+            } else {
+                state.externalSources = external
+            }
             state.meetingContext = meeting
             state.indexVersion = indexVersion
             state.evidenceStatus = external.isEmpty ? .noKnowledgeEvidence : .grounded
@@ -259,6 +294,7 @@ public enum SuggestionReducer {
         case .serviceRecovered:
             state.currentRequestID = nil
             state.completeSentences = []
+            state.streamingPrefixRequestID = nil
             state.degraded = false
             state.normalizedErrorCode = nil
             state.processingNewUtterance = false
@@ -267,6 +303,7 @@ public enum SuggestionReducer {
             state.normalizedErrorCode = code
             state.degraded = true
             state.processingNewUtterance = false
+            state.streamingPrefixRequestID = nil
         case .cleared:
             state = SuggestionState(language: state.language)
         }

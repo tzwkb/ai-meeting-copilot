@@ -65,6 +65,57 @@ async def test_provider_streams_openai_compatible_sse_without_conversation_state
 
 
 @pytest.mark.asyncio
+async def test_provider_reports_output_truncated_when_finish_reason_is_length() -> None:
+    body = (
+        'data: {"choices":[{"delta":{"content":"Ship Thursday."},'
+        '"finish_reason":null}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+    provider = provider_for(
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+    )
+
+    with pytest.raises(ProviderStreamError) as captured:
+        _ = [
+            chunk
+            async for chunk in provider.stream_answer(
+                ({"role": "user", "content": "When?"},), Cancellation()
+            )
+        ]
+
+    assert captured.value.code == "output_truncated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "terminal_event",
+    (
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+    ),
+)
+async def test_provider_accepts_clean_stream_completion(terminal_event: str) -> None:
+    body = (
+        'data: {"choices":[{"delta":{"content":"Ship Thursday."},'
+        '"finish_reason":null}]}\n\n'
+        + terminal_event
+    )
+    provider = provider_for(
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+    )
+
+    chunks = [
+        chunk
+        async for chunk in provider.stream_answer(
+            ({"role": "user", "content": "When?"},), Cancellation()
+        )
+    ]
+
+    assert chunks == ["Ship Thursday."]
+
+
+@pytest.mark.asyncio
 async def test_provider_can_explicitly_disable_deepseek_thinking() -> None:
     observed: dict[str, object] = {}
 

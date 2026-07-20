@@ -421,3 +421,4 @@ def test_committed_debug_profile_names_only_the_provisional_real_stack() -> None
     ) == ("whisper-cpp", "metal", "e5-onnx", "qdrant-client-local")
     assert selected.profile.embedding.sparse_encoder == SPARSE_MODEL_ID
     assert selected.profile.embedding.evidence_threshold == 0.8
+    assert selected.profile.asr.endpoint_silence_ms == 500

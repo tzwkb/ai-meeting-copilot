@@ -199,6 +199,41 @@ def test_suggestion_requires_strict_content_free_generation_attestation() -> Non
             SuggestionEvent.model_validate(invalid)
 
 
+def test_cloud_streaming_attestation_is_limited_to_content_free_delta() -> None:
+    payload = _fixture("suggestion-final.json")
+    payload.update({
+        "type": "suggestion_delta",
+        "text": "Ship Friday after review…",
+        "evidence_status": "no_knowledge_evidence",
+        "knowledge_source_ids": [],
+        "meeting_refs": [],
+        "degraded": False,
+        "generation_pass": "initial",
+        "generation_origin": "cloud_streaming",
+        "llm_attempted": True,
+        "llm_succeeded": False,
+    })
+
+    event = SuggestionEvent.model_validate(payload)
+    assert event.type == "suggestion_delta"
+    assert event.generation_origin == "cloud_streaming"
+    assert event.llm_attempted is True
+    assert event.llm_succeeded is False
+
+    invalid_updates = (
+        {"type": "suggestion_final"},
+        {"knowledge_source_ids": ["S1"], "evidence_status": "grounded"},
+        {"llm_succeeded": True},
+        {"llm_attempted": False},
+        {"degraded": True},
+    )
+    for update in invalid_updates:
+        invalid = dict(payload)
+        invalid.update(update)
+        with pytest.raises(ValidationError):
+            SuggestionEvent.model_validate(invalid)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

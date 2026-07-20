@@ -14,6 +14,18 @@ public enum MicrophoneCaptureError: Error, Sendable, Equatable {
     case unavailableInputFormat
 }
 
+public struct DisabledMicrophoneCapture: MicrophoneCapturing {
+    public init() {}
+
+    public func start(ingress: RealtimeIngressHandle) async throws {
+        guard ingress.channel == .me else {
+            throw MicrophoneCaptureError.invalidIngressChannel
+        }
+    }
+
+    public func stop() async {}
+}
+
 public actor MicrophoneCapture: MicrophoneCapturing {
     private let engine: AVAudioEngine
     private let clock: ContinuousTime

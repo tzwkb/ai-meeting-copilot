@@ -85,34 +85,44 @@ public struct CompactSuggestionCard: View {
     }
 
     private var suggestions: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if model.state.processingNewUtterance {
-                Label("Processing new utterance", systemImage: "waveform")
-                    .font(.system(.caption, design: .rounded, weight: .medium))
-                    .foregroundStyle(Palette.cyan)
-            }
-            let lines = model.state.completeSentences.isEmpty
-                ? model.state.suggestion.map { [$0] } ?? []
-                : model.state.completeSentences
-            ForEach(Array(lines.prefix(2).enumerated()), id: \.offset) { _, line in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 1)
-                        .fill(Palette.cyan)
-                        .frame(width: 4, height: 4)
-                    Text(line)
-                        .font(.system(.body, design: .rounded, weight: .semibold))
-                        .foregroundStyle(Palette.primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .textSelection(.enabled)
+        Group {
+            if model.state.processingNewUtterance || !model.displayedAnswerLines.isEmpty {
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if model.state.processingNewUtterance {
+                            Label("Processing new utterance", systemImage: "waveform")
+                                .font(.system(.caption, design: .rounded, weight: .medium))
+                                .foregroundStyle(Palette.cyan)
+                        }
+                        ForEach(
+                            Array(model.displayedAnswerLines.prefix(2).enumerated()),
+                            id: \.offset
+                        ) { index, line in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(Palette.cyan)
+                                    .frame(width: 4, height: 4)
+                                Text(line)
+                                    .font(.system(.body, design: .rounded, weight: .semibold))
+                                    .foregroundStyle(Palette.primaryText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("compact-answer-text-\(index)")
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-            if lines.isEmpty, !model.state.processingNewUtterance {
+                .frame(height: 68)
+                .accessibilityIdentifier("compact-answer-scroll")
+            } else {
                 Text("Start a meeting to receive answer drafts.")
                     .font(.system(.body, design: .rounded))
                     .foregroundStyle(Palette.secondaryText)
             }
         }
+        .layoutPriority(0)
     }
 
     private var footer: some View {
@@ -182,7 +192,7 @@ public struct CompactSuggestionCard: View {
             }
         }
         .font(.system(.caption2, design: .monospaced, weight: .semibold))
-        .layoutPriority(1)
+        .layoutPriority(2)
     }
 
     private func controlButton(

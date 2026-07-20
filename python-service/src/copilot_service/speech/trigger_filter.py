@@ -7,7 +7,7 @@ from copilot_service.domain.models import AudioChannel, TranscriptEvent
 
 
 _ONLY_PUNCTUATION = re.compile(r"[^\w\u3400-\u9fff]+", re.UNICODE)
-_NOISE = frozenset({"", "ah", "er", "erm", "hmm", "uh", "um", "啊", "呃", "嗯"})
+_NOISE = frozenset({"", "ah", "er", "erm", "hmm", "uh", "um", "you", "啊", "呃", "嗯"})
 _GREETINGS = frozenset(
     {
         "hello",

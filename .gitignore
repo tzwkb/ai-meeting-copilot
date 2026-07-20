@@ -34,6 +34,7 @@ models/
 *.py[cod]
 qdrant_data/
 /MeetingCopilot-Debug.app/
+/.MeetingCopilot-Debug.app.package.lock
 /我的知识库/*
 !/我的知识库/README.md
 !/我的知识库/常见问题-示例.md

@@ -78,6 +78,79 @@ final class SuggestionReducerTests: XCTestCase {
         XCTAssertTrue(state.degraded)
     }
 
+    func testCompleteCloudDeltaReplacesStreamingPrefixInsteadOfDuplicatingIt() {
+        var state = SuggestionState(currentRequestID: "r1")
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "Ship Friday after review…",
+            generationOrigin: .cloudStreaming,
+            llmSucceeded: false
+        )))
+        XCTAssertEqual(state.completeSentences, ["Ship Friday after review…"])
+
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "Ship Friday after review [S1]."
+        )))
+
+        XCTAssertEqual(state.completeSentences, ["Ship Friday after review [S1]."])
+    }
+
+    func testStreamingPrefixDoesNotExposeUnreferencedRetrievalSources() {
+        let sources = [source(.s1), source(.s2)]
+        var state = SuggestionState(currentRequestID: "r1")
+        SuggestionReducer.reduce(
+            &state,
+            .evidence(requestID: "r1", external: sources, meeting: [], indexVersion: "v1")
+        )
+
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "A safe early answer…",
+            generationOrigin: .cloudStreaming,
+            llmSucceeded: false
+        )))
+
+        XCTAssertTrue(state.externalSources.isEmpty)
+        XCTAssertTrue(state.showsNoKnowledgeWarning)
+    }
+
+    func testCompleteDeltaAndFinalRestoreOnlyTheirReferencedRetrievalSources() {
+        let sources = [source(.s1), source(.s2)]
+        var state = SuggestionState(currentRequestID: "r1")
+        SuggestionReducer.reduce(
+            &state,
+            .evidence(requestID: "r1", external: sources, meeting: [], indexVersion: "v1")
+        )
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "A safe early answer…",
+            generationOrigin: .cloudStreaming,
+            llmSucceeded: false
+        )))
+
+        SuggestionReducer.reduce(&state, .suggestionDelta(event(
+            type: "suggestion_delta",
+            requestID: "r1",
+            text: "A complete answer [S2].",
+            evidenceStatus: .grounded,
+            knowledgeSourceIDs: [.s2]
+        )))
+        XCTAssertEqual(state.externalSources.map(\.id), [.s2])
+
+        SuggestionReducer.reduce(&state, .suggestionFinal(event(
+            requestID: "r1",
+            text: "The final answer [S1].",
+            evidenceStatus: .grounded,
+            knowledgeSourceIDs: [.s1]
+        )))
+        XCTAssertEqual(state.externalSources.map(\.id), [.s1])
+    }
+
     func testTypedTranscriptSeparatesRemoteAndMicrophoneContext() {
         var state = SuggestionState()
         let remote = TranscriptSnippet(
@@ -102,7 +175,11 @@ final class SuggestionReducerTests: XCTestCase {
         type: String = "suggestion_final",
         requestID: String,
         text: String,
-        degraded: Bool = false
+        degraded: Bool = false,
+        evidenceStatus: EvidenceStatus = .noKnowledgeEvidence,
+        knowledgeSourceIDs: [KnowledgeSourceID] = [],
+        generationOrigin: GenerationOrigin = .cloudGrounded,
+        llmSucceeded: Bool = true
     ) -> SuggestionEvent {
         SuggestionEvent.v1(
             type: type,
@@ -112,9 +189,21 @@ final class SuggestionReducerTests: XCTestCase {
             requestID: requestID,
             serviceEmittedMonotonicNanos: 10,
             text: text,
-            evidenceStatus: .noKnowledgeEvidence,
+            evidenceStatus: evidenceStatus,
+            knowledgeSourceIDs: knowledgeSourceIDs,
             degraded: degraded,
+            generationOrigin: generationOrigin,
+            llmSucceeded: llmSucceeded,
             endSequence: 12
+        )
+    }
+
+    private func source(_ id: KnowledgeSourceID) -> ExternalKnowledgeSnippet {
+        ExternalKnowledgeSnippet(
+            id: id,
+            relativePath: "knowledge/\(id.rawValue).md",
+            heading: id.rawValue,
+            text: "Evidence \(id.rawValue)"
         )
     }
 }

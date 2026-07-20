@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,104 @@ async def test_store_rejects_partial_events_and_idempotently_replays_finals(tmp_
     with pytest.raises(ValueError, match="final"):
         await store.append_transcript(partial("remote:100:420", 1, "partial"))
 
+    await store.stop(final_checkpoint=False)
+
+
+async def test_new_request_replaces_selected_suggestion_and_sources_across_recovery(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, fixed_clock())
+    await store.start("Review")
+    await store.append_transcript(remote_final(text="What changed?"))
+    original = suggestion_final(request_id="request-1", text="Old answer [S1].")
+    replacement = suggestion_final(
+        request_id="forced-1",
+        text="Replacement answer [S2].",
+        knowledge_source_ids=["S2"],
+    )
+    original_source = source_ref("S1")
+    replacement_source = replace(
+        source_ref("S2"),
+        chunk_id="2" * 64,
+        relative_path="plans/replacement.md",
+        title="Replacement",
+    )
+
+    assert await store.append_suggestion(
+        original,
+        source_refs=(original_source,),
+    ) is True
+    assert await store.append_suggestion(
+        replacement,
+        source_refs=(replacement_source,),
+    ) is True
+    assert await store.checkpoint(force=True) is True
+    await store.stop(final_checkpoint=False)
+
+    restarted = make_store(tmp_path, fixed_clock())
+    recovered = await restarted.restore(restarted.meeting_id)
+    await restarted.resume(recovered)
+
+    assert [(item.request_id, item.text) for item in recovered.suggestions] == [
+        ("forced-1", "Replacement answer [S2].")
+    ]
+    assert [
+        (item.request_id, item.source_id, item.relative_path)
+        for item in recovered.sources
+    ] == [("forced-1", "S2", "plans/replacement.md")]
+    assert await restarted.append_suggestion(
+        replacement,
+        source_refs=(replacement_source,),
+    ) is False
+    await restarted.stop(final_checkpoint=False)
+
+
+async def test_same_request_id_with_conflicting_suggestion_is_rejected(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, fixed_clock())
+    await store.start("Review")
+    await store.append_transcript(remote_final(text="What changed?"))
+    original = suggestion_final(request_id="request-1", text="Old answer [S1].")
+    await store.append_suggestion(original, source_refs=(source_ref(),))
+
+    with pytest.raises(ValueError, match="suggestion identity conflicts"):
+        await store.append_suggestion(
+            original.model_copy(update={"text": "Conflicting answer [S1]."}),
+            source_refs=(source_ref(),),
+        )
+
+    await store.stop(final_checkpoint=False)
+
+
+async def test_invalid_replacement_keeps_current_suggestion_and_sources(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path, fixed_clock())
+    await store.start("Review")
+    await store.append_transcript(remote_final(text="What changed?"))
+    original = suggestion_final(request_id="request-1", text="Old answer [S1].")
+    await store.append_suggestion(original, source_refs=(source_ref("S1"),))
+    invalid_replacement = suggestion_final(
+        request_id="forced-1",
+        text="Replacement answer [S2].",
+        knowledge_source_ids=["S2"],
+    )
+
+    with pytest.raises(ValueError, match="source references must match"):
+        await store.append_suggestion(
+            invalid_replacement,
+            source_refs=(source_ref("S1"),),
+        )
+    assert await store.checkpoint(force=True) is True
+
+    recovered = await store.restore(store.meeting_id)
+    assert [(item.request_id, item.text) for item in recovered.suggestions] == [
+        ("request-1", "Old answer [S1].")
+    ]
+    assert [(item.request_id, item.source_id) for item in recovered.sources] == [
+        ("request-1", "S1")
+    ]
     await store.stop(final_checkpoint=False)
 
 

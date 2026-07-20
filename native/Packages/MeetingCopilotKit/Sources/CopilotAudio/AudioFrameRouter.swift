@@ -76,6 +76,7 @@ public actor AudioFrameRouter: AudioFrameRouting {
 
     public func stop() async {
         await stopWorker(clearState: true)
+        nextSequence = 0
     }
 
     public func replay() -> AudioReplayBuffer {

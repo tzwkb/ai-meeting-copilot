@@ -11,7 +11,7 @@
       "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
       "runtime_variant": "metal",
       "first_usable_partial_p95_ms": null,
-      "endpoint_silence_ms": 275,
+      "endpoint_silence_ms": 500,
       "minimum_speech_ms": 200,
       "confidence_threshold": 0.0,
       "reset_policy": "generation-scoped"
@@ -40,7 +40,7 @@
     },
     "asr_runtime_manifest": {
       "path": "artifacts/asr/whisper-cpp/runtime/libwhisper/artifact-manifest.json",
-      "sha256": "e0d86faa09460e89edb2dc07dc1fd0d8c5283ecb46d6309b461bab21a9d1386f",
+      "sha256": "cb6ffd6d7f55388a50198db115589cefee8c08d0e536806d59fe505558bb2df6",
       "source_revision": "a8d002cfd879315632a579e73f0148d06959de36"
     },
     "embedding_model_manifest": {

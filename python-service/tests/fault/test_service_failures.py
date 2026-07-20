@@ -81,15 +81,16 @@ async def test_cloud_stream_failures_use_trusted_fallback_without_false_citation
 
 
 @pytest.mark.asyncio
-async def test_half_sse_never_releases_partial_sentence_or_unverified_citation() -> None:
+async def test_half_sse_preserves_safe_prefix_without_unverified_citation() -> None:
     generator = AnswerGenerator(HalfStreamCloud())
 
     result = await generator.generate(make_request("Ship Thursday."), Cancellation())
 
     assert result is not None
     assert result.degraded is True
-    assert result.text == "Ship Thursday. [S1]"
-    assert "unfinished" not in result.text
+    assert result.status == "generation_interrupted"
+    assert result.text == "unfinished response without sentence…"
+    assert result.knowledge_source_ids == ()
 
 
 class TimeoutRetriever:

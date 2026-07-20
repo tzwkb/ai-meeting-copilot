@@ -418,6 +418,7 @@ final class MeetingRuntimeController {
     private var runtimeGeneration: UInt64 = 0
     private var recoveredMeetingAwaitingAttach = false
     private var captureEndBySequence: [UInt64: UInt64] = [:]
+    private var latencyRecordedRequestID: String?
     private var transcriptByIdentity: [String: TranscriptSnippet] = [:]
     private var externalByRequest: [String: [ExternalKnowledgeSnippet]] = [:]
     private var lastRuntimeErrorCode: String?
@@ -1015,6 +1016,7 @@ final class MeetingRuntimeController {
                     await self?.handleCaptureTransportFailure(runtimeGeneration: generation)
                 }
             },
+            microphoneCapture: DisabledMicrophoneCapture(),
             replayBuffer: replay
         )
         let capture = MeetingCaptureAdapter(
@@ -1201,6 +1203,9 @@ final class MeetingRuntimeController {
             if value.channel == .remote { overlayModel.send(.transcriptFinal(value.text)) }
         case let .retrievalStatus(value):
             if value.status == .started {
+                if overlayModel.state.currentRequestID != value.requestID {
+                    latencyRecordedRequestID = nil
+                }
                 overlayModel.send(.requestStarted(requestID: value.requestID))
             }
         case let .evidenceDetail(value):
@@ -1222,18 +1227,11 @@ final class MeetingRuntimeController {
         case let .suggestionDelta(value):
             applyMeetingRefs(value)
             overlayModel.send(.suggestionDelta(value))
+            recordFirstVisibleLatency(value)
         case let .suggestionFinal(value):
             applyMeetingRefs(value)
             overlayModel.send(.suggestionFinal(value))
-            if let captureEnd = captureEndBySequence[value.endSequence] {
-                let now = ContinuousTime.system.nowNanoseconds()
-                if now >= captureEnd {
-                    overlayModel.send(.latency(
-                        requestID: value.requestID,
-                        milliseconds: Int((now - captureEnd) / 1_000_000)
-                    ))
-                }
-            }
+            recordFirstVisibleLatency(value)
         case let .degraded(value):
             let code = "\(value.component)_\(value.reason)"
             overlayModel.send(.failed(requestID: nil, code: code))
@@ -1303,6 +1301,19 @@ final class MeetingRuntimeController {
             meeting: meeting,
             indexVersion: overlayModel.state.indexVersion
         ))
+    }
+
+    private func recordFirstVisibleLatency(_ event: SuggestionEvent) {
+        guard latencyRecordedRequestID != event.requestID,
+              event.requestID == overlayModel.state.currentRequestID,
+              let captureEnd = captureEndBySequence[event.endSequence] else { return }
+        let now = ContinuousTime.system.nowNanoseconds()
+        guard now >= captureEnd else { return }
+        overlayModel.send(.latency(
+            requestID: event.requestID,
+            milliseconds: Int((now - captureEnd) / 1_000_000)
+        ))
+        latencyRecordedRequestID = event.requestID
     }
 
     private func startHeartbeat(_ client: WebSocketIPCClient) {

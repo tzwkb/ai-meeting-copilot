@@ -19,10 +19,10 @@ public struct SuggestionOverlayView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .frame(minWidth: 420, idealWidth: 520, maxWidth: 720)
         .opacity(model.opacity)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.isExpanded)
         .padding(16)
+        .frame(minWidth: 420, idealWidth: 520, maxWidth: 720)
         .background(Color.clear)
     }
 }

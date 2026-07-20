@@ -15,7 +15,7 @@ from copilot_service.ipc.audio_frame import AudioFrameHeader
 from copilot_service.providers.asr_worker import AsrWorker, AsrWorkerStatus
 
 
-_SUPPORTED_ENDPOINTS = {200, 275, 350}
+_SUPPORTED_ENDPOINTS = {200, 275, 350, 500}
 _SAMPLES_PER_FRAME = 320
 _BYTES_PER_FRAME = 640
 _DEFAULT_MAX_WINDOW_SAMPLES = 30 * 16_000
@@ -297,7 +297,7 @@ class WhisperCppProvider:
         if runtime_variant not in {"metal", "coreml-metal"}:
             raise ValueError("unsupported whisper.cpp runtime variant")
         if endpoint_silence_ms not in _SUPPORTED_ENDPOINTS:
-            raise ValueError("endpoint silence must be 200, 275, or 350 ms")
+            raise ValueError("endpoint silence must be 200, 275, 350, or 500 ms")
         if minimum_speech_ms < 180 or minimum_speech_ms > 250:
             raise ValueError("minimum speech must be between 180 and 250 ms")
         if not 0 <= confidence_threshold <= 1:

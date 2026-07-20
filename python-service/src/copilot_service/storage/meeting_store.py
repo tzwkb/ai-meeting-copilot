@@ -399,7 +399,9 @@ class MeetingStore:
             )
             if matching_entry is None or matching_entry.end_sequence != event.end_sequence:
                 raise ValueError("suggestion trigger must identify an exact ledger final")
-            for existing in self._suggestions:
+            replacement_index: int | None = None
+            replaced_request_id: str | None = None
+            for index, existing in enumerate(self._suggestions):
                 existing_identity = (
                     existing.session_id,
                     existing.trigger_utterance_id,
@@ -409,7 +411,11 @@ class MeetingStore:
                     continue
                 if _same_suggestion_event(existing, event):
                     return False
-                raise ValueError("suggestion identity conflicts with persisted final")
+                if existing.request_id == event.request_id:
+                    raise ValueError("suggestion identity conflicts with persisted final")
+                replacement_index = index
+                replaced_request_id = existing.request_id
+                break
 
             supplied_source_ids = tuple(source.source_id for source in source_refs)
             if supplied_source_ids != event.knowledge_source_ids:
@@ -429,6 +435,27 @@ class MeetingStore:
                 degraded=event.degraded,
                 end_sequence=event.end_sequence,
             )
+            persisted_sources = tuple(
+                PersistedSourceRefV1.from_source_ref(
+                    source, request_id=event.request_id
+                )
+                for source in source_refs
+            )
+            if replacement_index is None:
+                suggestions = (*self._suggestions, persisted)
+                sources = (*self._sources, *persisted_sources)
+            else:
+                updated = list(self._suggestions)
+                updated[replacement_index] = persisted
+                suggestions = tuple(updated)
+                sources = (
+                    *(
+                        source
+                        for source in self._sources
+                        if source.request_id != replaced_request_id
+                    ),
+                    *persisted_sources,
+                )
             generation = self._ledger.ledger_generation + 1
             ledger = TranscriptLedgerStateV1(
                 ledger_generation=generation,
@@ -442,16 +469,8 @@ class MeetingStore:
                 entries=self._ledger.entries,
             )
             self._ledger = ledger
-            self._suggestions = (*self._suggestions, persisted)
-            self._sources = (
-                *self._sources,
-                *(
-                    PersistedSourceRefV1.from_source_ref(
-                        source, request_id=event.request_id
-                    )
-                    for source in source_refs
-                ),
-            )
+            self._suggestions = suggestions
+            self._sources = sources
             self._memory_snapshot = self._rebased_memory(ledger)
         self._autosave.mark_dirty()
         return True

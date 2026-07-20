@@ -57,6 +57,16 @@ def test_whisper_bridge_compile_includes_public_ggml_headers() -> None:
     assert '-I"$temporary/source/ggml/include"' in script
 
 
+def test_whisper_bridge_auto_detects_language_without_translation() -> None:
+    project_root = Path(__file__).resolve().parents[4]
+    bridge = (project_root / "scripts/models/whisper_bridge.cpp").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'params.language = "auto";' in bridge
+    assert "params.translate = false;" in bridge
+
+
 def test_whisper_runtime_recipes_are_derived_from_distinct_cmake_caches(
     tmp_path: Path,
 ) -> None:

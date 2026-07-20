@@ -26,6 +26,8 @@ extern "C" int amc_whisper_transcribe_pcm_s16le(
         return static_cast<float>(value) / 32768.0f;
     });
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    params.language = "auto";
+    params.translate = false;
     params.no_context = true;
     params.no_timestamps = true;
     params.single_segment = true;

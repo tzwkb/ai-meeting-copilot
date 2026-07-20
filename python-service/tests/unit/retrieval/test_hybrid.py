@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 
@@ -11,7 +12,7 @@ import pytest
 
 from copilot_service.providers.protocols import EmbeddedQuery
 from copilot_service.retrieval.hybrid import HybridRetriever
-from copilot_service.vector.models import SparseVector, VectorHit
+from copilot_service.vector.models import RevisionCommit, SparseVector, VectorHit
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,9 @@ class State:
     async def active_snapshot(self, index_version: str) -> Snapshot:
         return Snapshot(index_version=index_version, active_revisions={"doc": "r2"})
 
+    async def active_revision(self, index_version: str, document_id: str) -> RevisionCommit | None:
+        return None
+
 
 class Sparse:
     def encode_query(self, text: str) -> SparseVector:
@@ -84,7 +88,7 @@ def hit(chunk_id: str, score: float, revision: str = "r2") -> VectorHit:
 
 class Store:
     async def search_dense(self, index_version, vector, limit):
-        assert (index_version, tuple(vector), limit) == ("v1", (1.0, 0.0), 20)
+        assert (index_version, tuple(vector), limit) == ("v1", (1.0, 0.0), 50)
         return [hit("a" * 64, 0.9), hit("b" * 64, 0.8, revision="old")]
 
     async def search_sparse(self, index_version, vector, limit):
@@ -148,6 +152,9 @@ class MutableState:
             active_chunk_ids=self.active_chunk_ids,
         )
 
+    async def active_revision(self, index_version: str, document_id: str) -> RevisionCommit | None:
+        return None
+
 
 class CountingStore:
     def __init__(self, state: MutableState, *, empty_first: bool = False) -> None:
@@ -167,6 +174,222 @@ class CountingStore:
         if self.empty_first and self.sparse_calls == 1:
             return []
         return [hit("e" * 64, 0.8, revision=self.state.revision)]
+
+
+def structured_hit(
+    marker: str,
+    score: float,
+    *,
+    document_id: str = "doc",
+    heading_path: tuple[str, ...],
+) -> VectorHit:
+    chunk_id = hashlib.sha256(marker.encode()).hexdigest()
+    content_hash = hashlib.sha256(f"content:{marker}".encode()).hexdigest()
+    return VectorHit(
+        chunk_id=chunk_id,
+        score=score,
+        payload={
+            "index_version": "v1",
+            "document_id": document_id,
+            "document_revision": "r2",
+            "relative_path": f"{document_id}.md",
+            "title": f"Title {marker}",
+            "heading_path": list(heading_path),
+            "source_start_char": len(marker),
+            "source_end_char": len(marker) + 10,
+            "content": f"Content {marker}",
+            "content_hash": content_hash,
+            "modified_at": "2026-07-20T00:00:00Z",
+        },
+    )
+
+
+class AdjacentState:
+    def __init__(self, hits: tuple[VectorHit, ...]) -> None:
+        self._by_document: dict[str, tuple[str, ...]] = {}
+        for candidate in hits:
+            document_id = str(candidate.payload["document_id"])
+            self._by_document[document_id] = (
+                *self._by_document.get(document_id, ()),
+                candidate.chunk_id,
+            )
+        self.revision_calls = 0
+
+    async def active_snapshot(self, index_version: str) -> Snapshot:
+        return Snapshot(
+            index_version=index_version,
+            active_revisions={document_id: "r2" for document_id in self._by_document},
+            active_chunk_ids=frozenset(
+                chunk_id for chunk_ids in self._by_document.values() for chunk_id in chunk_ids
+            ),
+        )
+
+    async def active_revision(self, index_version: str, document_id: str) -> RevisionCommit | None:
+        self.revision_calls += 1
+        chunk_ids = self._by_document.get(document_id)
+        if chunk_ids is None:
+            return None
+        return RevisionCommit(
+            document_id=document_id,
+            revision="r2",
+            index_version=index_version,
+            chunk_ids=chunk_ids,
+        )
+
+
+class AdjacentStore:
+    reconciled = True
+
+    def __init__(
+        self,
+        *,
+        dense: tuple[VectorHit, ...],
+        sparse_chunk_ids: tuple[str, ...],
+    ) -> None:
+        self._dense = dense
+        self._sparse_chunk_ids = sparse_chunk_ids
+        self.dense_limits: list[int] = []
+        self.dense_calls = 0
+        self.sparse_calls = 0
+
+    async def search_dense(self, index_version, vector, limit):
+        self.dense_calls += 1
+        self.dense_limits.append(limit)
+        return self._dense[:limit]
+
+    async def search_sparse(self, index_version, vector, limit):
+        self.sparse_calls += 1
+        by_id = {candidate.chunk_id: candidate for candidate in self._dense}
+        return [
+            VectorHit(
+                chunk_id=chunk_id,
+                score=1.0,
+                payload=by_id[chunk_id].payload,
+            )
+            for chunk_id in self._sparse_chunk_ids[:limit]
+        ]
+
+
+def adjacent_retriever(
+    hits: tuple[VectorHit, ...],
+    *,
+    sparse_chunk_ids: tuple[str, ...],
+) -> tuple[HybridRetriever, AdjacentState, AdjacentStore]:
+    state = AdjacentState(hits)
+    store = AdjacentStore(dense=hits, sparse_chunk_ids=sparse_chunk_ids)
+    return (
+        HybridRetriever(
+            vector_store=store,
+            index_state=state,
+            index_lock=Lock(),
+            sparse_encoder=FlexibleSparse(),
+            index_version="v1",
+            embedding_model_id="e5",
+            dimension=2,
+            evidence_threshold=0.8,
+        ),
+        state,
+        store,
+    )
+
+
+def adjacent_query() -> EmbeddedQuery:
+    return EmbeddedQuery(
+        text="parent question",
+        vector=(1.0, 0.0),
+        provider_id="e5",
+        dimension=2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_hybrid_retrieval_fills_unused_source_slot_with_adjacent_child() -> None:
+    parent = structured_hit("parent", 0.95, heading_path=("Workflow",))
+    child = structured_hit(
+        "child",
+        0.37,
+        heading_path=("Workflow", "Safeguards"),
+    )
+    retriever, state, store = adjacent_retriever(
+        (parent, child),
+        sparse_chunk_ids=(parent.chunk_id,),
+    )
+
+    refs = await retriever.query(adjacent_query())
+
+    assert [ref.source_id for ref in refs] == ["S1", "S2"]
+    assert [ref.chunk_id for ref in refs] == [parent.chunk_id, child.chunk_id]
+    neighbor = refs[1]
+    assert neighbor.score == pytest.approx(0.37)
+    assert neighbor.document_id == child.payload["document_id"]
+    assert neighbor.document_revision == child.payload["document_revision"]
+    assert neighbor.relative_path == child.payload["relative_path"]
+    assert neighbor.title == child.payload["title"]
+    assert neighbor.heading_path == tuple(child.payload["heading_path"])
+    assert neighbor.source_start_char == child.payload["source_start_char"]
+    assert neighbor.source_end_char == child.payload["source_end_char"]
+    assert neighbor.content == child.payload["content"]
+    assert neighbor.content_hash == child.payload["content_hash"]
+    assert neighbor.modified_at == child.payload["modified_at"]
+    assert state.revision_calls == 1
+    assert (store.dense_calls, store.sparse_calls) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_hybrid_retrieval_inserts_rank_22_child_and_evicts_tail_at_five() -> None:
+    parent = structured_hit("parent", 0.99, heading_path=("Workflow",))
+    decoys = tuple(
+        structured_hit(
+            f"decoy-{index}",
+            0.98 - index / 1000,
+            document_id=f"decoy-{index}",
+            heading_path=("Other",),
+        )
+        for index in range(1, 21)
+    )
+    child = structured_hit(
+        "child",
+        0.31,
+        heading_path=("Workflow", "Recovery"),
+    )
+    hits = (parent, *decoys, child)
+    retriever, state, store = adjacent_retriever(
+        hits,
+        sparse_chunk_ids=(parent.chunk_id, *(hit.chunk_id for hit in decoys)),
+    )
+
+    first = await retriever.query(adjacent_query())
+    revision_calls_after_first = state.revision_calls
+    repeated = await retriever.query(adjacent_query())
+
+    assert len(first) == 5
+    assert [ref.source_id for ref in first] == ["S1", "S2", "S3", "S4", "S5"]
+    assert [ref.chunk_id for ref in first[:2]] == [parent.chunk_id, child.chunk_id]
+    assert first[1].score == pytest.approx(0.31)
+    assert decoys[3].chunk_id not in {ref.chunk_id for ref in first}
+    assert repeated == first
+    assert store.dense_limits == [50]
+    assert (store.dense_calls, store.sparse_calls) == (1, 1)
+    assert state.revision_calls == revision_calls_after_first
+
+
+@pytest.mark.asyncio
+async def test_hybrid_retrieval_does_not_skip_non_child_next_chunk() -> None:
+    parent = structured_hit("parent", 0.95, heading_path=("Workflow",))
+    unrelated_next = structured_hit("unrelated", 0.42, heading_path=("Other",))
+    later_child = structured_hit(
+        "later-child",
+        0.41,
+        heading_path=("Workflow", "Details"),
+    )
+    retriever, _, _ = adjacent_retriever(
+        (parent, unrelated_next, later_child),
+        sparse_chunk_ids=(parent.chunk_id,),
+    )
+
+    refs = await retriever.query(adjacent_query())
+
+    assert [ref.chunk_id for ref in refs] == [parent.chunk_id]
 
 
 @pytest.mark.asyncio

@@ -61,6 +61,7 @@ public enum GenerationPass: String, Codable, Equatable, Sendable {
 
 public enum GenerationOrigin: String, Codable, Equatable, Sendable {
     case localProvisional = "local_provisional"
+    case cloudStreaming = "cloud_streaming"
     case cloudGrounded = "cloud_grounded"
     case localGroundingFallback = "local_grounding_fallback"
     case localRetrievalFallback = "local_retrieval_fallback"
@@ -1242,10 +1243,18 @@ public enum ServerEvent: Codable, Equatable, Sendable {
             let localWithoutLLM = [
                 GenerationOrigin.localProvisional, .localInputFallback,
             ].contains(value.generationOrigin)
+            let cloudStreaming = value.generationOrigin == .cloudStreaming
             let validGenerationAttestation = (!value.llmSucceeded || value.llmAttempted)
                 && (!localWithoutLLM || (!value.llmAttempted && !value.llmSucceeded))
                 && (value.generationOrigin != .cloudGrounded
                     || (value.llmAttempted && value.llmSucceeded))
+                && (!cloudStreaming
+                    || (value.type == "suggestion_delta"
+                        && value.llmAttempted
+                        && !value.llmSucceeded
+                        && value.knowledgeSourceIDs.isEmpty
+                        && value.meetingRefs.isEmpty
+                        && !value.degraded))
             guard !value.requestID.isEmpty, value.evidenceStatus == expected,
                   validGenerationAttestation else {
                 throw DecodingError.dataCorrupted(

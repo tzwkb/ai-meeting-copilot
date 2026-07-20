@@ -16,6 +16,19 @@ public struct ExpandedSuggestionDetail: View {
                 Spacer()
             }
             Divider().overlay(Palette.border)
+            if let answer = model.displayedAnswer {
+                Text("ANSWER")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .tracking(1.1)
+                    .foregroundStyle(Palette.secondaryText)
+                    .accessibilityIdentifier("expanded-answer-section")
+                Text(answer)
+                    .font(.system(.body, design: .rounded, weight: .semibold))
+                    .foregroundStyle(Palette.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("expanded-answer-text")
+            }
             if model.state.externalSources.isEmpty {
                 Label(
                     "No external knowledge supports this draft.",

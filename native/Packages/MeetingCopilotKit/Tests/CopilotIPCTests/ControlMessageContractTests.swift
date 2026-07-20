@@ -99,6 +99,48 @@ final class ControlMessageContractTests: XCTestCase {
         }
     }
 
+    func testStreamingSuggestionDeltaHasDistinctIncompleteAttestation() throws {
+        let data = try fixture(named: "suggestion-final")
+        var object = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        object["type"] = "suggestion_delta"
+        object["generation_origin"] = "cloud_streaming"
+        object["llm_attempted"] = true
+        object["llm_succeeded"] = false
+        object["evidence_status"] = "no_knowledge_evidence"
+        object["knowledge_source_ids"] = []
+        object["meeting_refs"] = []
+
+        let validData = try JSONSerialization.data(withJSONObject: object)
+        guard case let .suggestionDelta(event) = try JSONDecoder().decode(
+            ServerEvent.self,
+            from: validData
+        ) else {
+            return XCTFail("expected streaming suggestion delta")
+        }
+        XCTAssertEqual(event.generationOrigin, .cloudStreaming)
+        XCTAssertTrue(event.llmAttempted)
+        XCTAssertFalse(event.llmSucceeded)
+
+        for invalid in [
+            ["type": "suggestion_final"],
+            ["llm_attempted": false],
+            ["llm_succeeded": true],
+            ["generation_origin": "cloud_streaming", "knowledge_source_ids": ["S1"]],
+        ] as [[String: Any]] {
+            var invalidObject = object
+            invalid.forEach { invalidObject[$0.key] = $0.value }
+            if invalidObject["knowledge_source_ids"] as? [String] == ["S1"] {
+                invalidObject["evidence_status"] = "grounded"
+            }
+            XCTAssertThrowsError(try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: invalidObject)
+            ))
+        }
+    }
+
     func testNestedCursorExtraKeyIsRejected() throws {
         let data = try fixture(named: "resume-checkpoint")
         var object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])

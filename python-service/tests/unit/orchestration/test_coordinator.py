@@ -14,7 +14,8 @@ from copilot_service.domain.models import (
     SuggestionEvent,
     TranscriptEvent,
 )
-from copilot_service.generation.models import ProviderContextLimits
+from copilot_service.generation.models import GenerationDelta, ProviderContextLimits
+from copilot_service.generation.generator import AnswerGenerator
 from copilot_service.knowledge.indexer import PrioritizedEmbeddingQueue
 from copilot_service.orchestration.coordinator import (
     CoordinatorStatus,
@@ -116,6 +117,140 @@ class CancellationResistantGenerator:
             self.finished.set()
         if False:
             yield
+
+
+class GatedDeltaGenerator:
+    def __init__(
+        self,
+        delta_text: str,
+        *,
+        delta_degraded: bool = False,
+        delta_status: str = "ok",
+    ) -> None:
+        self.delta_text = delta_text
+        self.delta_degraded = delta_degraded
+        self.delta_status = delta_status
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def stream(self, request, _cancellation):
+        self.started.set()
+        streaming = self.delta_status == "streaming_prefix"
+        yield GenerationDelta(
+            type="delta",
+            request_id=request.request_id,
+            text=self.delta_text,
+            knowledge_source_ids=() if streaming else ("S1",),
+            meeting_ref_ids=(),
+            degraded=self.delta_degraded,
+            status=self.delta_status,
+            generation_origin="cloud_streaming" if streaming else "cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=not streaming,
+        )
+        await self.release.wait()
+        yield GenerationDelta(
+            type="final",
+            request_id=request.request_id,
+            text="Ship Friday [S1].",
+            knowledge_source_ids=("S1",),
+            meeting_ref_ids=(),
+            degraded=False,
+            status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
+        )
+
+
+class PrefixThenCompleteGenerator:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release_complete = asyncio.Event()
+        self.complete_emitted = asyncio.Event()
+        self.release_final = asyncio.Event()
+
+    async def stream(self, request, _cancellation):
+        self.started.set()
+        yield GenerationDelta(
+            type="delta",
+            request_id=request.request_id,
+            text="Ship Friday after review…",
+            knowledge_source_ids=(),
+            meeting_ref_ids=(),
+            degraded=False,
+            status="streaming_prefix",
+            generation_origin="cloud_streaming",
+            llm_attempted=True,
+            llm_succeeded=False,
+        )
+        await self.release_complete.wait()
+        yield GenerationDelta(
+            type="delta",
+            request_id=request.request_id,
+            text="Ship Friday after review [S1].",
+            knowledge_source_ids=("S1",),
+            meeting_ref_ids=(),
+            degraded=False,
+            status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
+        )
+        self.complete_emitted.set()
+        await self.release_final.wait()
+        yield GenerationDelta(
+            type="final",
+            request_id=request.request_id,
+            text="Ship Friday after review [S1].",
+            knowledge_source_ids=("S1",),
+            meeting_ref_ids=(),
+            degraded=False,
+            status="ok",
+            generation_origin="cloud_grounded",
+            llm_attempted=True,
+            llm_succeeded=True,
+        )
+
+
+class PrefixThenInterruptedGenerator:
+    def __init__(self, *, final_text: str = "The release date should be Friday…") -> None:
+        self.final_text = final_text
+
+    async def stream(self, request, _cancellation):
+        text = "The release date should be Friday…"
+        yield GenerationDelta(
+            type="delta",
+            request_id=request.request_id,
+            text=text,
+            knowledge_source_ids=(),
+            meeting_ref_ids=(),
+            degraded=False,
+            status="streaming_prefix",
+            generation_origin="cloud_streaming",
+            llm_attempted=True,
+            llm_succeeded=False,
+        )
+        yield GenerationDelta(
+            type="final",
+            request_id=request.request_id,
+            text=self.final_text,
+            knowledge_source_ids=(),
+            meeting_ref_ids=(),
+            degraded=True,
+            status="generation_interrupted",
+            generation_origin="local_grounding_fallback",
+            llm_attempted=True,
+            llm_succeeded=False,
+        )
+
+
+class OneChunkLLM:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    async def stream_answer(self, _messages, _cancellation):
+        yield self.text
 
 
 class SourceRetriever(RecordingRetriever):
@@ -273,9 +408,9 @@ async def test_cancelled_semantic_comparison_never_occupies_realtime_embedding_l
     quality_provider = GatedSemanticEmbedding()
     metrics = RecordingMetricSink()
     coordinator, _sink, _retriever = coordinator_with(
-        ImmediateGenerator("fast answer"),
+        ImmediateGenerator("fast answer."),
         embedding=realtime_queue,  # type: ignore[arg-type]
-        quality_generator=ImmediateGenerator("quality answer"),
+        quality_generator=ImmediateGenerator("quality answer."),
         adaptive_quality_enabled=True,
         load_probe=StaticLoadProbe(),
         semantic_comparator=EmbeddingAnswerSemanticComparator(quality_provider),
@@ -291,7 +426,9 @@ async def test_cancelled_semantic_comparison_never_occupies_realtime_embedding_l
         await coordinator.on_transcript(
             remote_final(utterance_id="remote:20:30", text="Second question")
         )
-        await _wait_until(lambda: realtime_provider.queries == ["First question", "Second question"])
+        await _wait_until(
+            lambda: realtime_provider.queries == ["First question", "Second question"]
+        )
 
         assert not quality_provider.release.is_set()
     finally:
@@ -320,9 +457,7 @@ async def test_new_remote_speech_cancels_old_inflight_final_context() -> None:
         embedding=embedding,
         retriever=SourceRetriever(),
     )
-    await coordinator.on_transcript(
-        remote_final(utterance_id="remote:1:10", text="First question")
-    )
+    await coordinator.on_transcript(remote_final(utterance_id="remote:1:10", text="First question"))
     await embedding.started.wait()
 
     await coordinator.on_transcript(
@@ -382,8 +517,9 @@ async def test_final_revalidates_empty_prefetch_even_when_text_is_identical() ->
     clock = FakeClock()
     embedding = CountingEmbedding()
     retriever = EmptyThenSourceRetriever()
+    generator = ImmediateGenerator()
     coordinator, sink, _ = coordinator_with(
-        ImmediateGenerator(),
+        generator,
         clock=clock,
         embedding=embedding,
         retriever=retriever,
@@ -406,7 +542,8 @@ async def test_final_revalidates_empty_prefetch_even_when_text_is_identical() ->
     await _wait_until(lambda: bool(sink.suggestions))
 
     assert embedding.queries == [event.text, event.text]
-    assert sink.suggestions[0].evidence_status is EvidenceStatus.GROUNDED
+    assert [source.source_id for source in generator.requests[0].sources] == ["S1"]
+    assert sink.suggestions[0].generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
@@ -414,8 +551,9 @@ async def test_final_revalidates_empty_prefetch_even_when_text_is_identical() ->
 async def test_final_confirms_empty_retrieval_without_reembedding_query() -> None:
     embedding = CountingEmbedding()
     retriever = EmptyThenSourceRetriever()
+    generator = ImmediateGenerator()
     coordinator, sink, _ = coordinator_with(
-        ImmediateGenerator(),
+        generator,
         embedding=embedding,
         retriever=retriever,
     )
@@ -428,7 +566,8 @@ async def test_final_confirms_empty_retrieval_without_reembedding_query() -> Non
 
     assert embedding.queries == [event.text]
     assert retriever.queries == [event.text, event.text]
-    assert sink.suggestions[0].evidence_status is EvidenceStatus.GROUNDED
+    assert [source.source_id for source in generator.requests[0].sources] == ["S1"]
+    assert sink.suggestions[0].generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
@@ -437,8 +576,9 @@ async def test_final_revalidates_close_partial_when_retrieval_result_can_cross_t
     clock = FakeClock()
     embedding = CountingEmbedding()
     retriever = ExactTextSourceRetriever("German deadline is Thursday")
+    generator = ImmediateGenerator()
     coordinator, sink, _ = coordinator_with(
-        ImmediateGenerator(),
+        generator,
         clock=clock,
         embedding=embedding,
         retriever=retriever,
@@ -462,7 +602,8 @@ async def test_final_revalidates_close_partial_when_retrieval_result_can_cross_t
         "German deadline Thursday",
         "German deadline is Thursday",
     ]
-    assert sink.suggestions[0].evidence_status is EvidenceStatus.GROUNDED
+    assert [source.source_id for source in generator.requests[0].sources] == ["S1"]
+    assert sink.suggestions[0].generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
@@ -470,8 +611,9 @@ async def test_final_revalidates_close_partial_when_retrieval_result_can_cross_t
 async def test_force_generate_shares_inflight_final_context_after_auto_generation() -> None:
     embedding = GatedCountingEmbedding()
     retriever = DiagnosticSourceRetriever()
+    generator = ImmediateGenerator()
     coordinator, sink, _ = coordinator_with(
-        ImmediateGenerator(),
+        generator,
         embedding=embedding,
         retriever=retriever,
     )
@@ -482,10 +624,7 @@ async def test_force_generate_shares_inflight_final_context_after_auto_generatio
     assert coordinator.force_generate(request_id="manual-request") == "manual-request"
     embedding.release.set()
     await _wait_until(
-        lambda: any(
-            suggestion.request_id == "manual-request"
-            for suggestion in sink.suggestions
-        )
+        lambda: any(suggestion.request_id == "manual-request" for suggestion in sink.suggestions)
     )
 
     assert embedding.queries == [event.text]
@@ -498,11 +637,13 @@ async def test_force_generate_shares_inflight_final_context_after_auto_generatio
     )
     assert manual_retrieval.retrieval_diagnostic == retriever.diagnostic
     manual = next(
-        suggestion
-        for suggestion in sink.suggestions
-        if suggestion.request_id == "manual-request"
+        suggestion for suggestion in sink.suggestions if suggestion.request_id == "manual-request"
     )
-    assert manual.evidence_status is EvidenceStatus.GROUNDED
+    manual_request = next(
+        request for request in generator.requests if request.request_id == "manual-request"
+    )
+    assert [source.source_id for source in manual_request.sources] == ["S1"]
+    assert manual.generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
@@ -517,14 +658,19 @@ async def test_force_generate_takes_over_before_auto_generation_enters_llm() -> 
     await coordinator.on_transcript(
         remote_final(utterance_id="remote:1:10", text="German deadline is Thursday")
     )
-    await _wait_until(lambda: bool(sink.suggestions))
+    await _wait_until(
+        lambda: any(
+            isinstance(event, CoordinatorStatus) and event.status == "complete"
+            for event in sink.events
+        )
+    )
+    assert sink.suggestions == []
     assert generator.requests == []
 
     assert coordinator.force_generate(request_id="manual-request") == "manual-request"
     await _wait_until(
         lambda: any(
-            suggestion.type == "suggestion_final"
-            and suggestion.request_id == "manual-request"
+            suggestion.type == "suggestion_final" and suggestion.request_id == "manual-request"
             for suggestion in sink.suggestions
         )
     )
@@ -556,7 +702,13 @@ async def test_duplicate_final_does_not_cancel_force_generation_takeover() -> No
         text="German deadline is Thursday",
     )
     await coordinator.on_transcript(event)
-    await _wait_until(lambda: bool(sink.suggestions))
+    await _wait_until(
+        lambda: any(
+            isinstance(item, CoordinatorStatus) and item.status == "complete"
+            for item in sink.events
+        )
+    )
+    assert sink.suggestions == []
 
     assert coordinator.force_generate(request_id="manual-request") == "manual-request"
     await generator.started.wait()
@@ -565,8 +717,7 @@ async def test_duplicate_final_does_not_cancel_force_generation_takeover() -> No
     generator.release.set()
     await _wait_until(
         lambda: any(
-            suggestion.type == "suggestion_final"
-            and suggestion.request_id == "manual-request"
+            suggestion.type == "suggestion_final" and suggestion.request_id == "manual-request"
             for suggestion in sink.suggestions
         )
     )
@@ -575,8 +726,7 @@ async def test_duplicate_final_does_not_cancel_force_generation_takeover() -> No
     manual_finals = [
         suggestion
         for suggestion in sink.suggestions
-        if suggestion.type == "suggestion_final"
-        and suggestion.request_id == "manual-request"
+        if suggestion.type == "suggestion_final" and suggestion.request_id == "manual-request"
     ]
     assert len(manual_finals) == 1
     assert [request.request_id for request in generator.requests] == ["manual-request"]
@@ -806,8 +956,7 @@ async def test_nonconsecutive_replay_keeps_force_generation_on_latest_remote_fin
     assert coordinator.force_generate(request_id="manual-request") == "manual-request"
     await _wait_until(
         lambda: any(
-            event.type == "suggestion_final"
-            and event.request_id == "manual-request"
+            event.type == "suggestion_final" and event.request_id == "manual-request"
             for event in sink.suggestions
         )
     )
@@ -831,8 +980,7 @@ async def test_restored_exact_replay_does_not_cancel_explicit_force_generation()
     generator.release.set()
     await _wait_until(
         lambda: any(
-            suggestion.type == "suggestion_final"
-            and suggestion.request_id == "manual-request"
+            suggestion.type == "suggestion_final" and suggestion.request_id == "manual-request"
             for suggestion in sink.suggestions
         )
     )
@@ -897,7 +1045,13 @@ async def test_auto_force_duplicate_terminalization_stress(iteration: int) -> No
         text="German deadline is Thursday",
     )
     await coordinator.on_transcript(event)
-    await _wait_until(lambda: bool(sink.suggestions))
+    await _wait_until(
+        lambda: any(
+            isinstance(item, CoordinatorStatus) and item.status == "complete"
+            for item in sink.events
+        )
+    )
+    assert sink.suggestions == []
 
     assert coordinator.force_generate(request_id="manual-request") == "manual-request"
     for _ in range(iteration % 4):
@@ -913,8 +1067,7 @@ async def test_auto_force_duplicate_terminalization_stress(iteration: int) -> No
     await duplicate
     await _wait_until(
         lambda: any(
-            suggestion.type == "suggestion_final"
-            and suggestion.request_id == "manual-request"
+            suggestion.type == "suggestion_final" and suggestion.request_id == "manual-request"
             for suggestion in sink.suggestions
         )
     )
@@ -923,14 +1076,12 @@ async def test_auto_force_duplicate_terminalization_stress(iteration: int) -> No
     manual_finals = [
         suggestion
         for suggestion in sink.suggestions
-        if suggestion.type == "suggestion_final"
-        and suggestion.request_id == "manual-request"
+        if suggestion.type == "suggestion_final" and suggestion.request_id == "manual-request"
     ]
     assert len(manual_finals) == 1
     assert [request.request_id for request in generator.requests] == ["manual-request"]
     assert not any(
-        suggestion.type == "suggestion_final"
-        and suggestion.request_id != "manual-request"
+        suggestion.type == "suggestion_final" and suggestion.request_id != "manual-request"
         for suggestion in sink.suggestions
     )
     await coordinator.aclose()
@@ -939,8 +1090,9 @@ async def test_auto_force_duplicate_terminalization_stress(iteration: int) -> No
 @pytest.mark.asyncio
 async def test_force_generate_retries_failed_final_context() -> None:
     embedding = FailOnceEmbedding()
+    generator = ImmediateGenerator()
     coordinator, sink, _ = coordinator_with(
-        ImmediateGenerator(),
+        generator,
         embedding=embedding,
         retriever=SourceRetriever(),
     )
@@ -950,19 +1102,18 @@ async def test_force_generate_retries_failed_final_context() -> None:
 
     assert coordinator.force_generate(request_id="manual-request") == "manual-request"
     await _wait_until(
-        lambda: any(
-            suggestion.request_id == "manual-request"
-            for suggestion in sink.suggestions
-        )
+        lambda: any(suggestion.request_id == "manual-request" for suggestion in sink.suggestions)
     )
 
     assert embedding.queries == [event.text, event.text]
     manual = next(
-        suggestion
-        for suggestion in sink.suggestions
-        if suggestion.request_id == "manual-request"
+        suggestion for suggestion in sink.suggestions if suggestion.request_id == "manual-request"
     )
-    assert manual.evidence_status is EvidenceStatus.GROUNDED
+    manual_request = next(
+        request for request in generator.requests if request.request_id == "manual-request"
+    )
+    assert [source.source_id for source in manual_request.sources] == ["S1"]
+    assert manual.generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
@@ -1026,7 +1177,7 @@ async def test_force_generate_uses_current_stable_partial() -> None:
 
 
 @pytest.mark.asyncio
-async def test_local_provisional_draft_precedes_remote_generator_with_grounded_source() -> None:
+async def test_processing_state_does_not_publish_local_source_excerpt() -> None:
     generator = ControlledGenerator()
     coordinator, sink, _retriever = coordinator_with(
         generator,
@@ -1038,16 +1189,269 @@ async def test_local_provisional_draft_precedes_remote_generator_with_grounded_s
     )
     await generator.wait_until_streaming("remote:1:10")
 
-    assert len(sink.suggestions) == 1
-    assert sink.suggestions[0].type == "suggestion_delta"
-    assert sink.suggestions[0].knowledge_source_ids == ("S1",)
-    assert sink.suggestions[0].evidence_status is EvidenceStatus.GROUNDED
-    assert sink.suggestions[0].text
-    assert sink.suggestions[0].degraded is False
-    assert sink.suggestions[0].generation_pass == "initial"
-    assert sink.suggestions[0].generation_origin == "local_provisional"
-    assert sink.suggestions[0].llm_attempted is False
+    statuses = [event.status for event in sink.events if isinstance(event, CoordinatorStatus)]
+    assert statuses[-2:] == ["started", "complete"]
+    assert sink.suggestions == []
+    assert "Quick knowledge draft" not in sink.visible_text
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_first_visible_suggestion_is_healthy_cloud_complete_sentence() -> None:
+    coordinator, sink, _retriever = coordinator_with(
+        ImmediateGenerator(
+            "Ship Friday [S1].",
+            source_ids=("S1",),
+        ),
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    assert [item.type for item in sink.suggestions] == [
+        "suggestion_delta",
+        "suggestion_final",
+    ]
+    first = sink.suggestions[0]
+    assert first.type == "suggestion_delta"
+    assert first.text == "Ship Friday [S1]."
+    assert first.generation_origin == "cloud_grounded"
+    assert first.llm_attempted is True
+    assert first.llm_succeeded is True
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_healthy_cloud_delta_is_visible_before_gated_final() -> None:
+    generator = GatedDeltaGenerator("Ship Friday [S1].")
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    await _wait_until(lambda: bool(sink.suggestions))
+
+    assert [item.type for item in sink.suggestions] == ["suggestion_delta"]
+    assert sink.suggestions[0].generation_origin == "cloud_grounded"
+    assert sink.suggestions[0].llm_succeeded is True
+
+    generator.release.set()
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+    assert [item.type for item in sink.suggestions] == [
+        "suggestion_delta",
+        "suggestion_final",
+    ]
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_readable_streaming_prefix_is_visible_without_terminal_punctuation() -> None:
+    generator = GatedDeltaGenerator(
+        "Ship Friday after the final review…",
+        delta_status="streaming_prefix",
+    )
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    await _wait_until(lambda: bool(sink.suggestions))
+
+    assert [item.type for item in sink.suggestions] == ["suggestion_delta"]
+    assert sink.suggestions[0].text == "Ship Friday after the final review…"
+    assert sink.suggestions[0].knowledge_source_ids == ()
+    assert sink.suggestions[0].generation_origin == "cloud_streaming"
+    assert sink.suggestions[0].llm_attempted is True
     assert sink.suggestions[0].llm_succeeded is False
+
+    generator.release.set()
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+    assert [item.type for item in sink.suggestions] == [
+        "suggestion_delta",
+        "suggestion_final",
+    ]
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_streaming_prefix_is_replaced_by_the_first_complete_cloud_delta() -> None:
+    generator = PrefixThenCompleteGenerator()
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    await _wait_until(lambda: len(sink.suggestions) == 1)
+    assert sink.suggestions[0].generation_origin == "cloud_streaming"
+
+    generator.release_complete.set()
+    await generator.complete_emitted.wait()
+    await _wait_until(lambda: len(sink.suggestions) == 2)
+    assert [item.generation_origin for item in sink.suggestions] == [
+        "cloud_streaming",
+        "cloud_grounded",
+    ]
+    assert sink.suggestions[-1].text == "Ship Friday after review [S1]."
+
+    generator.release_final.set()
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+    assert [item.type for item in sink.suggestions] == [
+        "suggestion_delta",
+        "suggestion_delta",
+        "suggestion_final",
+    ]
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_final_preserves_the_already_visible_streaming_prefix() -> None:
+    coordinator, sink, _retriever = coordinator_with(
+        PrefixThenInterruptedGenerator(),
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    assert [item.type for item in sink.suggestions] == [
+        "suggestion_delta",
+        "suggestion_final",
+    ]
+    prefix, final = sink.suggestions
+    assert final.text == prefix.text == "The release date should be Friday…"
+    assert final.generation_origin == "local_grounding_fallback"
+    assert final.degraded is True
+    assert final.llm_attempted is True
+    assert final.llm_succeeded is False
+    assert final.knowledge_source_ids == ()
+    assert final.meeting_refs == ()
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_final_cannot_replace_a_visible_prefix_with_different_text() -> None:
+    coordinator, sink, _retriever = coordinator_with(
+        PrefixThenInterruptedGenerator(final_text="The release date should be Thursday…"),
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    prefix, final = sink.suggestions
+    assert prefix.text == "The release date should be Friday…"
+    assert final.text != "The release date should be Thursday…"
+    assert final.text != prefix.text
+    assert final.generation_origin == "local_grounding_fallback"
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unsafe_prefix",
+    (
+        "The official Sharpe threshold is 1",
+        "# The approved release plan",
+    ),
+    ids=["numeric_tail", "markdown"],
+)
+async def test_unsafe_streaming_prefix_is_hidden_until_complete_final(
+    unsafe_prefix: str,
+) -> None:
+    generator = GatedDeltaGenerator(
+        unsafe_prefix,
+        delta_status="streaming_prefix",
+    )
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    await asyncio.sleep(0)
+    assert sink.suggestions == []
+
+    generator.release.set()
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+    assert [item.type for item in sink.suggestions] == ["suggestion_final"]
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_truncates_bare_citation_from_streaming_prefix() -> None:
+    generator = GatedDeltaGenerator(
+        "Use the source backed threshold S1",
+        delta_status="streaming_prefix",
+    )
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    await _wait_until(lambda: bool(sink.suggestions))
+
+    assert sink.suggestions[0].text == "Use the source backed threshold…"
+    assert sink.suggestions[0].knowledge_source_ids == ()
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_long_cloud_sentence_is_not_replaced_with_local_excerpt() -> None:
+    sentence = " ".join([*(f"detail{index}" for index in range(65)), "tail-marker", "[S1]."])
+    coordinator, sink, _retriever = coordinator_with(
+        AnswerGenerator(OneChunkLLM(sentence)),
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="Give me the full detail."))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    assert [item.type for item in sink.suggestions] == [
+        "suggestion_delta",
+        "suggestion_final",
+    ]
+    assert all(item.text == sentence for item in sink.suggestions)
+    assert all(item.generation_origin == "cloud_grounded" for item in sink.suggestions)
+    assert sink.suggestions[-1].text.endswith("tail-marker [S1].")
+    await coordinator.aclose()
+
+
+@pytest.mark.parametrize(
+    ("delta_text", "delta_degraded"),
+    [("[Sfoo].", False), ("Ship Friday [S1].", True)],
+    ids=["citation-only-after-sanitize", "degraded"],
+)
+@pytest.mark.asyncio
+async def test_unhealthy_cloud_delta_stays_hidden_until_final(
+    delta_text: str,
+    delta_degraded: bool,
+) -> None:
+    generator = GatedDeltaGenerator(delta_text, delta_degraded=delta_degraded)
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        retriever=SourceRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    await asyncio.sleep(0)
+
+    assert sink.suggestions == []
+
+    generator.release.set()
+    await _wait_until(lambda: bool(sink.suggestions))
+    assert [item.type for item in sink.suggestions] == ["suggestion_final"]
+    assert sink.suggestions[0].text == "Ship Friday [S1]."
     await coordinator.aclose()
 
 
@@ -1063,16 +1467,11 @@ async def test_generation_hard_deadline_promotes_current_local_draft_to_final() 
     )
     await asyncio.sleep(0.02)
     await _wait_until(
-        lambda: any(
-            suggestion.type == "suggestion_final"
-            for suggestion in sink.suggestions
-        )
+        lambda: any(suggestion.type == "suggestion_final" for suggestion in sink.suggestions)
     )
 
     final = next(
-        suggestion
-        for suggestion in sink.suggestions
-        if suggestion.type == "suggestion_final"
+        suggestion for suggestion in sink.suggestions if suggestion.type == "suggestion_final"
     )
     assert final.generation_origin == "local_grounding_fallback"
     assert final.evidence_status is EvidenceStatus.GROUNDED
@@ -1096,9 +1495,7 @@ async def test_generation_watchdog_does_not_wait_for_cancellation_resistant_stre
     await asyncio.sleep(0.02)
 
     finals = [
-        suggestion
-        for suggestion in sink.suggestions
-        if suggestion.type == "suggestion_final"
+        suggestion for suggestion in sink.suggestions if suggestion.type == "suggestion_final"
     ]
     assert len(finals) == 1
     assert finals[0].generation_origin == "local_grounding_fallback"
@@ -1106,13 +1503,12 @@ async def test_generation_watchdog_does_not_wait_for_cancellation_resistant_stre
     generator.release.set()
     await asyncio.wait_for(generator.finished.wait(), timeout=0.1)
     await asyncio.sleep(0)
-    assert len(
-        [
-            suggestion
-            for suggestion in sink.suggestions
-            if suggestion.type == "suggestion_final"
-        ]
-    ) == 1
+    assert (
+        len(
+            [suggestion for suggestion in sink.suggestions if suggestion.type == "suggestion_final"]
+        )
+        == 1
+    )
     await coordinator.aclose()
 
 
@@ -1126,16 +1522,11 @@ async def test_provider_cancellation_promotes_current_local_draft_to_final() -> 
         remote_final(utterance_id="remote:1:10", text="When do we ship?")
     )
     await _wait_until(
-        lambda: any(
-            suggestion.type == "suggestion_final"
-            for suggestion in sink.suggestions
-        )
+        lambda: any(suggestion.type == "suggestion_final" for suggestion in sink.suggestions)
     )
 
     final = next(
-        suggestion
-        for suggestion in sink.suggestions
-        if suggestion.type == "suggestion_final"
+        suggestion for suggestion in sink.suggestions if suggestion.type == "suggestion_final"
     )
     assert final.generation_origin == "local_grounding_fallback"
     assert final.llm_attempted is True
@@ -1144,7 +1535,7 @@ async def test_provider_cancellation_promotes_current_local_draft_to_final() -> 
 
 
 @pytest.mark.asyncio
-async def test_local_provisional_draft_marks_missing_external_evidence() -> None:
+async def test_processing_without_external_evidence_publishes_no_suggestion() -> None:
     generator = ControlledGenerator()
     coordinator, sink, _retriever = coordinator_with(generator)
 
@@ -1153,16 +1544,14 @@ async def test_local_provisional_draft_marks_missing_external_evidence() -> None
     )
     await generator.wait_until_streaming("remote:1:10")
 
-    assert len(sink.suggestions) == 1
-    assert sink.suggestions[0].knowledge_source_ids == ()
-    assert sink.suggestions[0].evidence_status is EvidenceStatus.NO_KNOWLEDGE_EVIDENCE
-    assert sink.suggestions[0].text
-    assert sink.suggestions[0].degraded is False
+    statuses = [event.status for event in sink.events if isinstance(event, CoordinatorStatus)]
+    assert statuses[-2:] == ["started", "complete"]
+    assert sink.suggestions == []
     await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_local_provisional_draft_marks_unavailable_retrieval_as_degraded() -> None:
+async def test_processing_with_unavailable_retrieval_publishes_no_suggestion() -> None:
     generator = ControlledGenerator()
     coordinator, sink, _retriever = coordinator_with(
         generator,
@@ -1174,15 +1563,9 @@ async def test_local_provisional_draft_marks_unavailable_retrieval_as_degraded()
     )
     await generator.wait_until_streaming("remote:1:10")
 
-    provisional = sink.suggestions[0]
     statuses = [event.status for event in sink.events if isinstance(event, CoordinatorStatus)]
     assert "unavailable" in statuses
-    assert provisional.knowledge_source_ids == ()
-    assert provisional.evidence_status is EvidenceStatus.NO_KNOWLEDGE_EVIDENCE
-    assert provisional.text == (
-        "Knowledge retrieval is temporarily unavailable; this is only a provisional prompt."
-    )
-    assert provisional.degraded is True
+    assert sink.suggestions == []
     await coordinator.aclose()
 
 
@@ -1220,27 +1603,31 @@ async def test_local_provisional_draft_marks_unavailable_retrieval_as_degraded()
     ],
 )
 @pytest.mark.asyncio
-async def test_local_provisional_source_draft_uses_language_appropriate_complete_sentence(
+async def test_generation_failure_fallback_uses_language_appropriate_complete_sentence(
     language: str,
     question: str,
     content: str,
     title: str,
     expected: str,
 ) -> None:
-    generator = ControlledGenerator()
     coordinator, sink, _retriever = coordinator_with(
-        generator,
+        BlockingGenerator(),
         retriever=FixedSourceRetriever(content=content, title=title),
+        generation_hard_deadline_seconds=0.01,
     )
     coordinator.set_language(language)
 
-    await coordinator.on_transcript(
-        remote_final(utterance_id="remote:1:10", text=question)
-    )
-    await generator.wait_until_streaming("remote:1:10")
+    await coordinator.on_transcript(remote_final(utterance_id="remote:1:10", text=question))
+    await asyncio.sleep(0.02)
+    await _wait_until(lambda: bool(sink.suggestions))
 
-    assert sink.suggestions[0].text == expected
-    assert sink.suggestions[0].text[-1] in ".?!。！？"
+    assert len(sink.suggestions) == 1
+    fallback = sink.suggestions[0]
+    assert fallback.type == "suggestion_final"
+    assert fallback.text == expected
+    assert fallback.text[-1] in ".?!。！？"
+    assert fallback.generation_origin == "local_grounding_fallback"
+    assert fallback.llm_succeeded is False
     await coordinator.aclose()
 
 
@@ -1355,9 +1742,9 @@ async def test_input_fallback_origin_survives_final_normalization_without_llm_cl
 
 
 @pytest.mark.asyncio
-async def test_healthy_no_source_final_never_exposes_cloud_general_knowledge() -> None:
+async def test_healthy_no_source_final_exposes_complete_cloud_general_knowledge() -> None:
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("REMOTE_GENERAL_KNOWLEDGE", final_only=True),
+        ImmediateGenerator("REMOTE_GENERAL_KNOWLEDGE.", final_only=True),
         retriever=RecordingRetriever(),
     )
 
@@ -1365,59 +1752,128 @@ async def test_healthy_no_source_final_never_exposes_cloud_general_knowledge() -
     await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
 
     final = next(item for item in sink.suggestions if item.type == "suggestion_final")
-    assert final.text == "No matching knowledge evidence yet; verify the question scope."
+    assert final.text == "REMOTE_GENERAL_KNOWLEDGE."
     assert final.knowledge_source_ids == ()
     assert final.evidence_status is EvidenceStatus.NO_KNOWLEDGE_EVIDENCE
     assert final.degraded is False
-    assert "REMOTE_GENERAL_KNOWLEDGE" not in sink.visible_text
+    assert final.llm_succeeded is True
     await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_cited_hallucination_is_replaced_with_strict_extractive_fallback() -> None:
+async def test_cloud_general_knowledge_without_sources_is_published_without_citation() -> None:
     coordinator, sink, _retriever = coordinator_with(
         ImmediateGenerator(
-            "Paris is the capital of France. [S1]",
+            "Paris is the capital of France.",
+            final_only=True,
+        ),
+        retriever=RecordingRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="What is the capital of France?"))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    final = next(item for item in sink.suggestions if item.type == "suggestion_final")
+    assert final.text == "Paris is the capital of France."
+    assert final.knowledge_source_ids == ()
+    assert final.evidence_status is EvidenceStatus.NO_KNOWLEDGE_EVIDENCE
+    assert final.degraded is False
+    assert final.generation_origin == "cloud_grounded"
+    assert final.llm_succeeded is True
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cloud_paraphrase_with_valid_source_is_published() -> None:
+    coordinator, sink, _retriever = coordinator_with(
+        ImmediateGenerator(
+            "The release should go out Friday [S1].",
             source_ids=("S1",),
             final_only=True,
         ),
-        retriever=FixedSourceRetriever(content="Ship Friday", title="Release"),
+        retriever=FixedSourceRetriever(
+            content="Ship Friday because that is the approved launch window.",
+            title="Release",
+        ),
     )
 
     await coordinator.on_transcript(remote_final(text="When do we ship?"))
     await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
 
     final = next(item for item in sink.suggestions if item.type == "suggestion_final")
-    assert final.text == "Quick knowledge draft: Ship Friday."
+    assert final.text == "The release should go out Friday [S1]."
     assert final.knowledge_source_ids == ("S1",)
-    assert "Paris is the capital of France" not in sink.visible_text
+    assert final.evidence_status is EvidenceStatus.GROUNDED
+    assert final.degraded is False
+    assert final.generation_origin == "cloud_grounded"
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unknown_citation_is_removed_without_discarding_cloud_answer() -> None:
+    coordinator, sink, _retriever = coordinator_with(
+        ImmediateGenerator(
+            "Paris is the capital of France [Sfoo] [S9].",
+            source_ids=("S2",),
+            final_only=True,
+        ),
+        retriever=RecordingRetriever(),
+    )
+
+    await coordinator.on_transcript(remote_final(text="What is the capital of France?"))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    final = next(item for item in sink.suggestions if item.type == "suggestion_final")
+    assert final.text == "Paris is the capital of France."
+    assert final.knowledge_source_ids == ()
+    assert final.evidence_status is EvidenceStatus.NO_KNOWLEDGE_EVIDENCE
+    assert "[S9]" not in sink.visible_text
+    assert "[Sfoo]" not in sink.visible_text
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cross_language_paraphrase_with_allowed_citation_is_published() -> None:
+    coordinator, sink, _retriever = coordinator_with(
+        ImmediateGenerator(
+            "Paris is the capital of France [S1].",
+            source_ids=("S1",),
+            final_only=True,
+        ),
+        retriever=FixedSourceRetriever(content="法国的首都是巴黎。", title="法国"),
+    )
+
+    await coordinator.on_transcript(remote_final(text="What is France's capital?"))
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+
+    final = next(item for item in sink.suggestions if item.type == "suggestion_final")
+    assert final.text == "Paris is the capital of France [S1]."
+    assert final.knowledge_source_ids == ("S1",)
+    assert final.generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
 @pytest.mark.parametrize(
-    ("source_content", "unsafe_answer", "expected_fallback"),
+    ("source_content", "cloud_answer"),
     [
         (
-            "Do not ship Friday.",
+            "The approved plan is to ship Friday.",
             "Ship Friday [S1].",
-            "Quick knowledge draft: Do not ship Friday.",
         ),
         (
-            "Ship Friday?",
+            "Friday is the current ship date.",
             "Ship Friday [S1].",
-            "Quick knowledge draft: Ship Friday?",
         ),
     ],
-    ids=["deleted-negation", "changed-question-mark"],
+    ids=["summary", "rewording"],
 )
 @pytest.mark.asyncio
-async def test_strict_extractive_final_rejects_semantic_deletion_or_punctuation_change(
+async def test_cloud_final_accepts_supported_nonverbatim_wording(
     source_content: str,
-    unsafe_answer: str,
-    expected_fallback: str,
+    cloud_answer: str,
 ) -> None:
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator(unsafe_answer, source_ids=("S1",), final_only=True),
+        ImmediateGenerator(cloud_answer, source_ids=("S1",), final_only=True),
         retriever=FixedSourceRetriever(content=source_content, title="Release"),
     )
 
@@ -1425,16 +1881,16 @@ async def test_strict_extractive_final_rejects_semantic_deletion_or_punctuation_
     await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
 
     final = next(item for item in sink.suggestions if item.type == "suggestion_final")
-    assert final.text == expected_fallback
-    assert unsafe_answer not in sink.visible_text
+    assert final.text == cloud_answer
+    assert final.knowledge_source_ids == ("S1",)
     await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_meeting_reference_cannot_ground_external_knowledge_final() -> None:
+async def test_unknown_meeting_reference_is_removed_without_discarding_answer() -> None:
     coordinator, sink, _retriever = coordinator_with(
         ImmediateGenerator(
-            "Ship Friday [S1] based on the meeting [M1].",
+            "Ship Friday [S1]. [M1]",
             source_ids=("S1",),
             meeting_ref_ids=("M1",),
             final_only=True,
@@ -1446,8 +1902,10 @@ async def test_meeting_reference_cannot_ground_external_knowledge_final() -> Non
     await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
 
     final = next(item for item in sink.suggestions if item.type == "suggestion_final")
-    assert final.text == "Quick knowledge draft: Ship Friday."
-    assert "based on the meeting" not in sink.visible_text
+    assert final.text == "Ship Friday [S1]."
+    assert final.knowledge_source_ids == ("S1",)
+    assert final.meeting_refs == ()
+    assert "[M1]" not in sink.visible_text
     await coordinator.aclose()
 
 
@@ -1503,13 +1961,13 @@ async def test_rejected_initial_final_is_not_selected_persisted_or_quality_refin
 
 
 @pytest.mark.asyncio
-async def test_adaptive_quality_cited_hallucination_cannot_bypass_grounding() -> None:
+async def test_adaptive_quality_can_apply_supported_paraphrase() -> None:
     metrics = RecordingMetricSink()
     coordinator, sink, _retriever = coordinator_with(
         ImmediateGenerator("Ship Friday [S1].", source_ids=("S1",), final_only=True),
         retriever=FixedSourceRetriever(content="Ship Friday", title="Release"),
         quality_generator=ImmediateGenerator(
-            "Paris is the capital of France. [S1]",
+            "Friday is the approved ship date [S1].",
             source_ids=("S1",),
             final_only=True,
         ),
@@ -1520,42 +1978,46 @@ async def test_adaptive_quality_cited_hallucination_cannot_bypass_grounding() ->
     )
 
     await coordinator.on_transcript(remote_final(text="When do we ship?"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
-    assert "Paris is the capital of France" not in sink.visible_text
-    assert all(
-        item.text in {"Quick knowledge draft: Ship Friday.", "Ship Friday [S1]."}
-        for item in sink.suggestions
-    )
+    assert "Friday is the approved ship date [S1]." in sink.visible_text
+    assert [record.status for record in _quality_metrics(metrics)] == ["applied"]
     await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_unaudited_remote_delta_does_not_replace_local_provisional() -> None:
+async def test_incomplete_cloud_delta_is_not_published_before_cloud_final() -> None:
+    generator = GatedGenerator("Ship Friday [S1].", source_ids=("S1",))
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("Ship Friday [S1].", source_ids=("S1",)),
+        generator,
         retriever=SourceRetriever(),
     )
 
     await coordinator.on_transcript(remote_final(text="When do we ship?"))
+    await generator.started.wait()
+    assert sink.suggestions == []
+
+    generator.release.set()
     await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
 
-    assert [item.type for item in sink.suggestions] == [
-        "suggestion_delta",
-        "suggestion_final",
-    ]
-    assert sink.suggestions[-1].text == "Ship Friday [S1]."
+    assert [item.type for item in sink.suggestions] == ["suggestion_final"]
+    assert sink.suggestions[0].text == "Ship Friday [S1]."
+    assert sink.suggestions[0].generation_origin == "cloud_grounded"
     await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_adaptive_quality_normalizes_matching_fallback_before_comparison() -> None:
+async def test_adaptive_quality_normalizes_matching_complete_answers_before_comparison() -> None:
     comparator = FixedSemanticComparator(0.1)
     metrics = RecordingMetricSink()
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("UNSAFE_FAST_FINAL", final_only=True),
+        ImmediateGenerator("Ship Friday [S1].", source_ids=("S1",), final_only=True),
         retriever=FixedSourceRetriever(content="Ship Friday", title="Release"),
-        quality_generator=ImmediateGenerator("UNSAFE_QUALITY_FINAL", final_only=True),
+        quality_generator=ImmediateGenerator(
+            "SHIP FRIDAY [S1].",
+            source_ids=("S1",),
+            final_only=True,
+        ),
         adaptive_quality_enabled=True,
         load_probe=StaticLoadProbe(),
         semantic_comparator=comparator,
@@ -1563,17 +2025,15 @@ async def test_adaptive_quality_normalizes_matching_fallback_before_comparison()
     )
 
     await coordinator.on_transcript(remote_final(text="When do we ship?"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     finals = [item for item in sink.suggestions if item.type == "suggestion_final"]
-    assert [item.text for item in finals] == ["Quick knowledge draft: Ship Friday."]
+    assert [item.text for item in finals] == ["Ship Friday [S1]."]
     assert finals[0].knowledge_source_ids == ("S1",)
     assert comparator.calls == [
-        ("quick knowledge draft: ship friday.", "quick knowledge draft: ship friday.")
+        ("ship friday [s1].", "ship friday [s1].")
     ]
-    assert [record.status for record in metrics.records] == ["no_material_change"]
-    assert "UNSAFE_FAST_FINAL" not in sink.visible_text
-    assert "UNSAFE_QUALITY_FINAL" not in sink.visible_text
+    assert [record.status for record in _quality_metrics(metrics)] == ["no_material_change"]
     await coordinator.aclose()
 
 
@@ -1591,9 +2051,9 @@ async def test_quality_skips_when_new_speech_arrives_before_admission(
 ) -> None:
     load = GatedLoadProbe()
     metrics = RecordingMetricSink()
-    quality = ImmediateGenerator("secret quality answer")
+    quality = ImmediateGenerator("secret quality answer.")
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("fast answer"),
+        ImmediateGenerator("fast answer."),
         quality_generator=quality,
         adaptive_quality_enabled=True,
         load_probe=load,
@@ -1604,10 +2064,10 @@ async def test_quality_skips_when_new_speech_arrives_before_admission(
     await coordinator.on_transcript(remote_final(text="SECRET-fast-trigger"))
     await load.started.wait()
     await coordinator.on_transcript(new_speech)
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert quality.requests == []
-    assert [record.status for record in metrics.records] == ["skipped_new_speech"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_new_speech"]
     assert "secret quality answer" not in sink.visible_text
     await coordinator.aclose()
 
@@ -1624,10 +2084,10 @@ async def test_quality_skips_when_new_speech_arrives_before_admission(
 async def test_quality_stops_and_never_emits_after_new_speech_mid_stream(
     new_speech,
 ) -> None:
-    quality = GatedGenerator("quality final must stay hidden")
+    quality = GatedGenerator("quality final must stay hidden.")
     metrics = RecordingMetricSink()
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("fast stays visible"),
+        ImmediateGenerator("fast stays visible."),
         quality_generator=quality,
         adaptive_quality_enabled=True,
         load_probe=StaticLoadProbe(),
@@ -1638,10 +2098,10 @@ async def test_quality_stops_and_never_emits_after_new_speech_mid_stream(
     await coordinator.on_transcript(remote_final(text="Original question"))
     await quality.started.wait()
     await coordinator.on_transcript(new_speech)
-    await _wait_until(lambda: quality.cancelled and bool(metrics.records))
+    await _wait_until(lambda: quality.cancelled and _has_quality_metric(metrics))
 
     assert "quality" not in sink.visible_text
-    assert [record.status for record in metrics.records] == ["skipped_new_speech"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_new_speech"]
     await coordinator.aclose()
 
 
@@ -1663,8 +2123,8 @@ async def test_quality_rechecks_fresh_load_before_each_delta(backlog: LoadSnapsh
     )
     metrics = RecordingMetricSink()
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("fast remains selected"),
-        quality_generator=ImmediateGenerator("quality must stay hidden"),
+        ImmediateGenerator("fast remains selected."),
+        quality_generator=ImmediateGenerator("quality must stay hidden."),
         adaptive_quality_enabled=True,
         load_probe=load,
         semantic_comparator=FixedSemanticComparator(0.1),
@@ -1672,10 +2132,10 @@ async def test_quality_rechecks_fresh_load_before_each_delta(backlog: LoadSnapsh
     )
 
     await coordinator.on_transcript(remote_final(text="Backlog appears after admission"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert load.calls == 2
-    assert [record.status for record in metrics.records] == ["skipped_load"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_load"]
     assert "quality must stay hidden" not in sink.visible_text
     await coordinator.aclose()
 
@@ -1701,8 +2161,8 @@ async def test_quality_rechecks_fresh_load_immediately_before_publish(
     )
     metrics = RecordingMetricSink()
     coordinator, sink, _retriever = coordinator_with(
-        ImmediateGenerator("fast remains selected"),
-        quality_generator=ImmediateGenerator("quality must stay hidden", final_only=True),
+        ImmediateGenerator("fast remains selected."),
+        quality_generator=ImmediateGenerator("quality must stay hidden.", final_only=True),
         adaptive_quality_enabled=True,
         load_probe=load,
         semantic_comparator=FixedSemanticComparator(0.1),
@@ -1710,10 +2170,10 @@ async def test_quality_rechecks_fresh_load_immediately_before_publish(
     )
 
     await coordinator.on_transcript(remote_final(text="Backlog appears before publish"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert load.calls == 3
-    assert [record.status for record in metrics.records] == ["skipped_load"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_load"]
     assert "quality must stay hidden" not in sink.visible_text
     await coordinator.aclose()
 
@@ -1730,7 +2190,7 @@ async def test_quality_skips_when_load_is_backlogged_or_unknown(
 ) -> None:
     embedding = CountingEmbedding()
     retriever = SourceRetriever()
-    quality = ImmediateGenerator("quality should not run")
+    quality = ImmediateGenerator("quality should not run.")
     metrics = RecordingMetricSink()
     coordinator, _sink, _ = coordinator_with(
         ImmediateGenerator(),
@@ -1747,26 +2207,30 @@ async def test_quality_skips_when_load_is_backlogged_or_unknown(
     )
 
     await coordinator.on_transcript(remote_final(text="single prepared context"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert quality.requests == []
     assert embedding.queries == ["single prepared context"]
     assert retriever.queries == ["single prepared context"]
-    assert [record.status for record in metrics.records] == ["skipped_load"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_load"]
     await coordinator.aclose()
 
 
 @pytest.mark.parametrize(
-    ("clock_ns", "capture_end_ns"),
-    [(3_000_000_001, 1_000_000_000), (900_000_000, 1_000_000_000)],
+    ("clock_ns", "service_emitted_ns", "capture_end_ns"),
+    [
+        (3_000_000_001, 1_000_000_000, 500_000_000),
+        (900_000_000, 1_000_000_000, 9_000_000_000),
+    ],
     ids=["over-budget", "timestamp-unknown"],
 )
 @pytest.mark.asyncio
-async def test_quality_skips_when_fast_first_sentence_latency_is_unhealthy_or_unknown(
+async def test_quality_uses_service_clock_to_reject_unhealthy_or_unknown_latency(
     clock_ns: int,
+    service_emitted_ns: int,
     capture_end_ns: int,
 ) -> None:
-    quality = ImmediateGenerator("quality should not run")
+    quality = ImmediateGenerator("quality should not run.")
     metrics = RecordingMetricSink()
     coordinator, _sink, _retriever = coordinator_with(
         ImmediateGenerator(),
@@ -1781,18 +2245,19 @@ async def test_quality_skips_when_fast_first_sentence_latency_is_unhealthy_or_un
     await coordinator.on_transcript(
         remote_final(
             text="latency probe",
+            service_emitted_monotonic_ns=service_emitted_ns,
             capture_end_monotonic_ns=capture_end_ns,
         )
     )
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert quality.requests == []
-    assert [record.status for record in metrics.records] == ["skipped_load"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_load"]
     await coordinator.aclose()
 
 
 @pytest.mark.asyncio
-async def test_quality_never_delays_first_complete_fast_sentence() -> None:
+async def test_quality_never_precedes_first_complete_cloud_final() -> None:
     fast = GatedGenerator("Ship Friday [S1].", source_ids=("S1",))
     quality = GatedGenerator("Ship Friday [S1].", source_ids=("S1",))
     coordinator, sink, _retriever = coordinator_with(
@@ -1809,12 +2274,179 @@ async def test_quality_never_delays_first_complete_fast_sentence() -> None:
     await fast.started.wait()
 
     assert not quality.started.is_set()
-    assert [item.type for item in sink.suggestions] == ["suggestion_delta"]
-    assert sink.suggestions[0].text[-1] in ".?!。！？"
+    assert sink.suggestions == []
     fast.release.set()
     await quality.started.wait()
+    assert [item.type for item in sink.suggestions] == ["suggestion_final"]
+    assert sink.suggestions[0].generation_origin == "cloud_grounded"
     assert "Ship Friday [S1]." in sink.visible_text
     assert "Ship Friday [S1]. draft" not in sink.visible_text
+    await coordinator.aclose()
+
+
+@pytest.mark.parametrize(
+    "capture_end_ns",
+    (100_000_000, 9_000_000_000),
+    ids=["capture_before_service", "capture_after_service"],
+)
+@pytest.mark.asyncio
+async def test_quality_admission_uses_only_matching_service_clock(
+    capture_end_ns: int,
+) -> None:
+    clock = FakeClock(start_monotonic_ns=2_500_000_000)
+    quality = ImmediateGenerator("A materially different quality answer.")
+    metrics = RecordingMetricSink()
+    coordinator, _sink, _retriever = coordinator_with(
+        ImmediateGenerator("Fast complete answer."),
+        clock=clock,
+        quality_generator=quality,
+        adaptive_quality_enabled=True,
+        load_probe=StaticLoadProbe(),
+        semantic_comparator=FixedSemanticComparator(0.1),
+        metrics=metrics,
+    )
+
+    await coordinator.on_transcript(
+        remote_final(
+            text="Use service latency",
+            service_emitted_monotonic_ns=2_000_000_000,
+            capture_end_monotonic_ns=capture_end_ns,
+        )
+    )
+    await _wait_until(lambda: _has_quality_metric(metrics))
+
+    assert len(quality.requests) == 1
+    await coordinator.aclose()
+
+
+@pytest.mark.parametrize(
+    "capture_end_ns",
+    (3_000_000_000, 9_000_000_000),
+    ids=["capture_before_complete", "capture_after_complete"],
+)
+@pytest.mark.asyncio
+async def test_quality_admission_ignores_fast_prefix_when_service_complete_is_slow(
+    capture_end_ns: int,
+) -> None:
+    clock = FakeClock(start_monotonic_ns=1_100_000_000)
+    fast = PrefixThenCompleteGenerator()
+    quality = ImmediateGenerator("A materially different quality answer.")
+    metrics = RecordingMetricSink()
+    coordinator, sink, _retriever = coordinator_with(
+        fast,
+        clock=clock,
+        retriever=SourceRetriever(),
+        quality_generator=quality,
+        adaptive_quality_enabled=True,
+        load_probe=StaticLoadProbe(),
+        semantic_comparator=FixedSemanticComparator(0.1),
+        metrics=metrics,
+    )
+
+    await coordinator.on_transcript(
+        remote_final(
+            text="When do we ship?",
+            service_emitted_monotonic_ns=1_000_000_000,
+            capture_end_monotonic_ns=capture_end_ns,
+        )
+    )
+    await fast.started.wait()
+    await _wait_until(lambda: bool(sink.suggestions))
+    clock.advance_ms(2_500)
+    fast.release_complete.set()
+    await fast.complete_emitted.wait()
+    fast.release_final.set()
+    await _wait_until(
+        lambda: any(record.stage == "quality_pass" for record in metrics.records)
+    )
+
+    assert quality.requests == []
+    quality_records = [record for record in metrics.records if record.stage == "quality_pass"]
+    assert [record.status for record in quality_records] == ["skipped_load"]
+    await coordinator.aclose()
+
+
+@pytest.mark.parametrize(
+    "capture_end_ns",
+    (500_000_000, 9_000_000_000),
+    ids=["capture_before_service", "capture_after_service"],
+)
+@pytest.mark.asyncio
+async def test_service_first_visible_streaming_metric_ignores_capture_clock(
+    capture_end_ns: int,
+) -> None:
+    clock = FakeClock(start_monotonic_ns=1_200_000_000)
+    generator = PrefixThenCompleteGenerator()
+    metrics = RecordingMetricSink()
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        clock=clock,
+        retriever=SourceRetriever(),
+        metrics=metrics,
+    )
+
+    await coordinator.on_transcript(
+        remote_final(
+            text="When do we ship?",
+            service_emitted_monotonic_ns=1_000_000_000,
+            capture_end_monotonic_ns=capture_end_ns,
+        )
+    )
+    await generator.started.wait()
+    await _wait_until(lambda: bool(sink.suggestions))
+
+    records = [
+        record for record in metrics.records if record.stage == "service_first_visible_draft"
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record.request_id == "request-1"
+    assert record.started_monotonic_ns == 1_000_000_000
+    assert record.ended_monotonic_ns == 1_200_000_000
+    assert record.duration_ms == 200.0
+    assert record.status == "cloud_streaming"
+    assert "text" not in record.model_dump()
+
+    generator.release_complete.set()
+    await generator.complete_emitted.wait()
+    generator.release_final.set()
+    await _wait_until(lambda: any(item.type == "suggestion_final" for item in sink.suggestions))
+    records = [
+        record for record in metrics.records if record.stage == "service_first_visible_draft"
+    ]
+    assert len(records) == 1
+    await coordinator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_first_visible_complete_sentence_records_complete_latency_status() -> None:
+    clock = FakeClock(start_monotonic_ns=1_250_000_000)
+    generator = GatedDeltaGenerator("Ship Friday [S1].")
+    metrics = RecordingMetricSink()
+    coordinator, sink, _retriever = coordinator_with(
+        generator,
+        clock=clock,
+        retriever=SourceRetriever(),
+        metrics=metrics,
+    )
+
+    await coordinator.on_transcript(
+        remote_final(
+            text="When do we ship?",
+            service_emitted_monotonic_ns=1_000_000_000,
+            capture_end_monotonic_ns=9_000_000_000,
+        )
+    )
+    await generator.started.wait()
+    await _wait_until(lambda: bool(sink.suggestions))
+
+    records = [
+        record for record in metrics.records if record.stage == "service_first_visible_draft"
+    ]
+    assert len(records) == 1
+    assert records[0].status == "complete_sentence"
+    assert records[0].started_monotonic_ns == 1_000_000_000
+    assert records[0].duration_ms == 250.0
     await coordinator.aclose()
 
 
@@ -1853,9 +2485,9 @@ async def test_quality_applies_only_for_source_set_or_low_semantic_similarity(
     )
 
     await coordinator.on_transcript(remote_final(text="When is launch?"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
-    assert [record.status for record in metrics.records] == [expected]
+    assert [record.status for record in _quality_metrics(metrics)] == [expected]
     if expected == "applied":
         assert sink.suggestions[-1].text == quality_text
         assert sink.suggestions[-1].generation_pass == "quality"
@@ -1869,8 +2501,8 @@ async def test_quality_applies_only_for_source_set_or_low_semantic_similarity(
 async def test_quality_reuses_fast_typed_request_without_second_retrieval() -> None:
     embedding = CountingEmbedding()
     retriever = SourceRetriever()
-    fast = ImmediateGenerator("Fast answer")
-    quality = ImmediateGenerator("Quality answer")
+    fast = ImmediateGenerator("Fast answer.")
+    quality = ImmediateGenerator("Quality answer.")
     metrics = RecordingMetricSink()
     coordinator, _sink, _ = coordinator_with(
         fast,
@@ -1884,7 +2516,7 @@ async def test_quality_reuses_fast_typed_request_without_second_retrieval() -> N
     )
 
     await coordinator.on_transcript(remote_final(text="Reuse this request"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert quality.requests[0] is fast.requests[0]
     assert embedding.queries == ["Reuse this request"]
@@ -1902,9 +2534,7 @@ async def test_applied_quality_uses_the_normal_single_persistence_path() -> None
             content="Fast persisted fallback. Quality persisted result.",
             title="Persistence",
         ),
-        quality_generator=ImmediateGenerator(
-            "Quality persisted result [S1].", source_ids=("S1",)
-        ),
+        quality_generator=ImmediateGenerator("Quality persisted result [S1].", source_ids=("S1",)),
         adaptive_quality_enabled=True,
         load_probe=StaticLoadProbe(),
         semantic_comparator=FixedSemanticComparator(0.1),
@@ -1913,7 +2543,7 @@ async def test_applied_quality_uses_the_normal_single_persistence_path() -> None
     )
 
     await coordinator.on_transcript(remote_final(text="Persist the selected answer"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert [suggestion.text for suggestion in store.suggestions] == [
         "Quality persisted result [S1]."
@@ -1937,9 +2567,7 @@ async def test_applied_quality_reports_skipped_persist_when_selected_result_is_n
             content="Fast persisted fallback. Quality persisted result.",
             title="Persistence",
         ),
-        quality_generator=ImmediateGenerator(
-            "Quality persisted result [S1].", source_ids=("S1",)
-        ),
+        quality_generator=ImmediateGenerator("Quality persisted result [S1].", source_ids=("S1",)),
         adaptive_quality_enabled=True,
         load_probe=StaticLoadProbe(),
         semantic_comparator=FixedSemanticComparator(0.1),
@@ -1948,10 +2576,10 @@ async def test_applied_quality_reports_skipped_persist_when_selected_result_is_n
     )
 
     await coordinator.on_transcript(remote_final(text="Persist the selected answer"))
-    await _wait_until(lambda: bool(metrics.records))
+    await _wait_until(lambda: _has_quality_metric(metrics))
 
     assert store.suggestions == []
-    assert [record.status for record in metrics.records] == ["skipped_persist"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_persist"]
     await coordinator.aclose()
 
 
@@ -1985,13 +2613,13 @@ async def test_cancelled_quality_publish_keeps_fast_selection_and_persistence() 
             text="new speech cancels pending quality publish",
         )
     )
-    await _wait_until(lambda: sink.cancelled and bool(metrics.records))
+    await _wait_until(lambda: sink.cancelled and _has_quality_metric(metrics))
 
     assert quality_text not in [suggestion.text for suggestion in sink.suggestions]
     assert [suggestion.text for suggestion in store.suggestions] == [
         "Fast persisted fallback [S1]."
     ]
-    assert [record.status for record in metrics.records] == ["skipped_new_speech"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["skipped_new_speech"]
     await coordinator.aclose()
 
 
@@ -2005,9 +2633,7 @@ async def test_applied_quality_persistence_is_drained_on_close_after_new_speech(
             content="Fast persisted fallback. Quality persisted result.",
             title="Persistence",
         ),
-        quality_generator=ImmediateGenerator(
-            "Quality persisted result [S1].", source_ids=("S1",)
-        ),
+        quality_generator=ImmediateGenerator("Quality persisted result [S1].", source_ids=("S1",)),
         adaptive_quality_enabled=True,
         load_probe=StaticLoadProbe(),
         semantic_comparator=FixedSemanticComparator(0.1),
@@ -2028,14 +2654,14 @@ async def test_applied_quality_persistence_is_drained_on_close_after_new_speech(
     await asyncio.sleep(0)
 
     assert not close_task.done()
-    assert metrics.records == []
+    assert _quality_metrics(metrics) == []
     store.release_suggestion.set()
     await close_task
 
     assert [suggestion.text for suggestion in store.suggestions] == [
         "Quality persisted result [S1]."
     ]
-    assert [record.status for record in metrics.records] == ["applied"]
+    assert [record.status for record in _quality_metrics(metrics)] == ["applied"]
 
 
 @pytest.mark.asyncio
@@ -2066,18 +2692,19 @@ async def test_quality_metric_is_once_only_approved_and_content_free() -> None:
             metrics=metrics,
         )
         await coordinator.on_transcript(remote_final(text=f"{secret} transcript"))
-        await _wait_until(lambda: bool(metrics.records))
-        assert len(metrics.records) == 1
-        outcomes.append(metrics.records[0].status)
-        serialized.append(json.dumps(metrics.records[0].model_dump(mode="json")))
-        assert metrics.records[0].status == expected
+        await _wait_until(lambda: _has_quality_metric(metrics))
+        records = _quality_metrics(metrics)
+        assert len(records) == 1
+        outcomes.append(records[0].status)
+        serialized.append(json.dumps(records[0].model_dump(mode="json")))
+        assert records[0].status == expected
         await coordinator.aclose()
 
     gated_load = GatedLoadProbe()
     speech_metrics = RecordingMetricSink()
     coordinator, _sink, _retriever = coordinator_with(
-        ImmediateGenerator(f"{secret} fast"),
-        quality_generator=ImmediateGenerator(f"{secret} hidden quality"),
+        ImmediateGenerator(f"{secret} fast."),
+        quality_generator=ImmediateGenerator(f"{secret} hidden quality."),
         adaptive_quality_enabled=True,
         load_probe=gated_load,
         semantic_comparator=FixedSemanticComparator(0.1),
@@ -2092,10 +2719,11 @@ async def test_quality_metric_is_once_only_approved_and_content_free() -> None:
             text="microphone interrupts quality",
         )
     )
-    await _wait_until(lambda: bool(speech_metrics.records))
-    assert len(speech_metrics.records) == 1
-    outcomes.append(speech_metrics.records[0].status)
-    serialized.append(json.dumps(speech_metrics.records[0].model_dump(mode="json")))
+    await _wait_until(lambda: _has_quality_metric(speech_metrics))
+    records = _quality_metrics(speech_metrics)
+    assert len(records) == 1
+    outcomes.append(records[0].status)
+    serialized.append(json.dumps(records[0].model_dump(mode="json")))
     await coordinator.aclose()
 
     assert set(outcomes) == {
@@ -2107,6 +2735,14 @@ async def test_quality_metric_is_once_only_approved_and_content_free() -> None:
     assert all(secret not in payload for payload in serialized)
     assert all("S1" not in payload for payload in serialized)
     assert all("https://" not in payload and "similarity" not in payload for payload in serialized)
+
+
+def _quality_metrics(metrics: RecordingMetricSink):
+    return [record for record in metrics.records if record.stage == "quality_pass"]
+
+
+def _has_quality_metric(metrics: RecordingMetricSink) -> bool:
+    return bool(_quality_metrics(metrics))
 
 
 async def _wait_until(predicate, attempts: int = 200) -> None:

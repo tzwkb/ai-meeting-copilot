@@ -208,6 +208,53 @@ async def test_whisper_adapter_transcribes_once_at_endpoint() -> None:
         await provider.aclose()
 
 
+@pytest.mark.asyncio
+async def test_whisper_500ms_endpoint_keeps_460ms_pause_and_finalizes_at_500ms() -> None:
+    binding = WhisperBindingFake()
+    provider = WhisperCppProvider(
+        library_path="unused",
+        model_path="unused",
+        revision="full-revision",
+        runtime_variant="metal",
+        endpoint_silence_ms=500,
+        binding=binding,
+        session_id=SESSION,
+    )
+    speech = array("h", [1_000] * 320).tobytes()
+
+    try:
+        for sequence in range(10):
+            assert await provider.push_audio(
+                frame(AudioChannel.REMOTE, sequence, sequence * 20_000_000), speech
+            ) == ()
+        for sequence in range(10, 33):
+            assert await provider.push_audio(
+                frame(AudioChannel.REMOTE, sequence, sequence * 20_000_000), PCM
+            ) == ()
+        assert binding.calls == 0
+
+        for sequence in range(33, 43):
+            assert await provider.push_audio(
+                frame(AudioChannel.REMOTE, sequence, sequence * 20_000_000), speech
+            ) == ()
+
+        for sequence in range(43, 67):
+            assert await provider.push_audio(
+                frame(AudioChannel.REMOTE, sequence, sequence * 20_000_000), PCM
+            ) == ()
+        assert binding.calls == 0
+
+        events = await provider.push_audio(
+            frame(AudioChannel.REMOTE, 67, 67 * 20_000_000), PCM
+        )
+
+        assert binding.calls == 1
+        assert len(events) == 1
+        assert events[0].utterance_id == "remote:0:42"
+    finally:
+        await provider.aclose()
+
+
 class SherpaBindingFake:
     def __init__(self) -> None:
         self.closed = 0

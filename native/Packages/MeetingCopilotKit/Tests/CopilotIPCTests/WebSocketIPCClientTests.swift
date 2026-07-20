@@ -867,6 +867,128 @@ final class WebSocketIPCClientTests: XCTestCase {
         XCTAssertEqual(withFinal.count, 2)
     }
 
+    func testImmediateFinalFlushesQueuedSuggestionDeltaBeforeFinal() async throws {
+        let sessionID = UUID()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: RecordingWebSocketTransport(),
+            eventSink: { event in await sink.record(event) }
+        )
+        await client.activateSession(sessionID)
+        await client.setCurrentRequestID("request-1")
+        let delta = SuggestionEvent.v1(
+            type: "suggestion_delta",
+            sessionID: sessionID,
+            utteranceID: "u1",
+            revision: 1,
+            requestID: "request-1",
+            serviceEmittedMonotonicNanos: 1,
+            text: "usable prefix",
+            evidenceStatus: .noKnowledgeEvidence,
+            endSequence: 3
+        )
+        let final = SuggestionEvent.v1(
+            type: "suggestion_final",
+            sessionID: sessionID,
+            utteranceID: "u1",
+            revision: 1,
+            requestID: "request-1",
+            serviceEmittedMonotonicNanos: 2,
+            text: "usable prefix completed.",
+            evidenceStatus: .noKnowledgeEvidence,
+            endSequence: 3
+        )
+
+        await client.handleIncoming(.text(String(decoding: try JSONEncoder().encode(
+            ServerEvent.suggestionDelta(delta)
+        ), as: UTF8.self)))
+        await client.handleIncoming(.text(String(decoding: try JSONEncoder().encode(
+            ServerEvent.suggestionFinal(final)
+        ), as: UTF8.self)))
+        try await Task.sleep(for: .milliseconds(30))
+
+        let events = await sink.events
+        XCTAssertEqual(events.count, 2)
+        guard case let .suggestionDelta(receivedDelta) = try XCTUnwrap(events.first),
+              case let .suggestionFinal(receivedFinal) = try XCTUnwrap(events.last) else {
+            XCTFail("queued delta must be delivered before its final")
+            return
+        }
+        XCTAssertEqual(receivedDelta.text, "usable prefix")
+        XCTAssertEqual(receivedFinal.text, "usable prefix completed.")
+    }
+
+    func testStreamingPrefixIsNotCoalescedAwayByCompleteDeltaAndImmediateFinal() async throws {
+        let sessionID = UUID()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: RecordingWebSocketTransport(),
+            eventSink: { event in await sink.record(event) }
+        )
+        await client.activateSession(sessionID)
+        await client.setCurrentRequestID("request-1")
+        let prefix = SuggestionEvent.v1(
+            type: "suggestion_delta",
+            sessionID: sessionID,
+            utteranceID: "u1",
+            revision: 1,
+            requestID: "request-1",
+            serviceEmittedMonotonicNanos: 1,
+            text: "usable prefix…",
+            evidenceStatus: .noKnowledgeEvidence,
+            generationOrigin: .cloudStreaming,
+            llmSucceeded: false,
+            endSequence: 3
+        )
+        let complete = SuggestionEvent.v1(
+            type: "suggestion_delta",
+            sessionID: sessionID,
+            utteranceID: "u1",
+            revision: 1,
+            requestID: "request-1",
+            serviceEmittedMonotonicNanos: 2,
+            text: "usable prefix completed.",
+            evidenceStatus: .noKnowledgeEvidence,
+            endSequence: 3
+        )
+        let final = SuggestionEvent.v1(
+            type: "suggestion_final",
+            sessionID: sessionID,
+            utteranceID: "u1",
+            revision: 1,
+            requestID: "request-1",
+            serviceEmittedMonotonicNanos: 3,
+            text: "usable prefix completed.",
+            evidenceStatus: .noKnowledgeEvidence,
+            endSequence: 3
+        )
+
+        for event in [
+            ServerEvent.suggestionDelta(prefix),
+            ServerEvent.suggestionDelta(complete),
+            ServerEvent.suggestionFinal(final),
+        ] {
+            await client.handleIncoming(.text(String(decoding: try JSONEncoder().encode(
+                event
+            ), as: UTF8.self)))
+        }
+        try await Task.sleep(for: .milliseconds(30))
+
+        let events = await sink.events
+        XCTAssertEqual(events.count, 3)
+        guard events.count == 3 else { return }
+        guard case let .suggestionDelta(receivedPrefix) = try XCTUnwrap(events.first),
+              case let .suggestionDelta(receivedComplete) = events[1],
+              case let .suggestionFinal(receivedFinal) = try XCTUnwrap(events.last) else {
+            XCTFail("streaming prefix, complete delta, and final must retain arrival order")
+            return
+        }
+        XCTAssertEqual(receivedPrefix.generationOrigin, .cloudStreaming)
+        XCTAssertEqual(receivedPrefix.text, "usable prefix…")
+        XCTAssertEqual(receivedComplete.text, "usable prefix completed.")
+        XCTAssertEqual(receivedFinal.text, "usable prefix completed.")
+    }
+
     func testRemoteSpeechInvalidatesQueuedSuggestionAndStaleEvidence() async throws {
         let sessionID = UUID()
         let sink = EventRecorder()
@@ -989,6 +1111,319 @@ final class WebSocketIPCClientTests: XCTestCase {
         ).0
         XCTAssertEqual(postWakeHeader.sequence, 6)
         XCTAssertTrue(postWakeHeader.flags & AudioFrameFlag.discontinuity.rawValue != 0)
+        await client.close()
+    }
+
+    func testLiveResetAckDrainKeepsFreshAudioBehindReleasedBatch() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport(
+            binarySendCountBeforeBlocking: 0
+        )
+        let client = WebSocketIPCClient(transport: transport)
+        try await establishConfiguredConnection(client, transport: transport)
+        await client.activateSession(sessionID)
+        try await client.requestAudioReset(
+            reason: .clockDiscontinuity,
+            droppedAfterSequence: 5,
+            resumeFromSequence: 6
+        )
+        try await client.sendAudioFrame(frame(sequence: 6, timestamp: 6_000_000_000))
+        try await client.sendAudioFrame(frame(sequence: 7, timestamp: 6_020_000_000))
+
+        let beforeAck = await transport.sentMessages()
+        let resetText = try XCTUnwrap(beforeAck.compactMap { message -> String? in
+            guard case let .text(value) = message, value.contains("reset_audio_stream") else {
+                return nil
+            }
+            return value
+        }.last)
+        let resetObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(resetText.utf8)) as? [String: Any]
+        )
+        let resetID = try XCTUnwrap(resetObject["reset_id"] as? String)
+        let exactResetAck = resetAck(
+            resetID: resetID,
+            sessionID: sessionID,
+            resumeFromSequence: 6
+        )
+
+        let resetAckHandler = Task {
+            await client.handleIncoming(.text(exactResetAck))
+        }
+        try await transport.waitUntilReplayBlocked()
+        let freshFrame = frame(sequence: 8, timestamp: 6_040_000_000)
+        let freshSend = Task {
+            try await client.sendAudioFrame(freshFrame)
+        }
+        try await waitForBinaryPermitWaiterCount(1, client: client)
+        await transport.releaseReplay()
+        try await freshSend.value
+        await resetAckHandler.value
+
+        let sequences = try await transport.sentMessages().compactMap { message -> UInt64? in
+            guard case let .binary(data) = message else { return nil }
+            return try BinaryAudioCodec.decodeFrame(data).0.sequence
+        }
+        XCTAssertEqual(sequences, [6, 7, 8])
+        await client.close()
+    }
+
+    func testLiveResetAckOwnsOrderingBeforeWindowLeavesQuarantine() async throws {
+        let sessionID = UUID()
+        let transport = EpochControlledWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let preparedBatchGate = SuspensionGate()
+        try await establishConfiguredConnection(client, transport: transport)
+        await client.activateSession(sessionID)
+        await client.installAudioResetBatchPreparedHookForTesting {
+            await preparedBatchGate.wait()
+        }
+        try await client.requestAudioReset(
+            reason: .clockDiscontinuity,
+            droppedAfterSequence: 5,
+            resumeFromSequence: 6
+        )
+        try await client.sendAudioFrame(frame(sequence: 6, timestamp: 6_000_000_000))
+        try await client.sendAudioFrame(frame(sequence: 7, timestamp: 6_020_000_000))
+
+        let beforeAck = await transport.sentMessages()
+        let resetText = try XCTUnwrap(beforeAck.compactMap { message -> String? in
+            guard case let .text(value) = message, value.contains("reset_audio_stream") else {
+                return nil
+            }
+            return value
+        }.last)
+        let resetObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(resetText.utf8)) as? [String: Any]
+        )
+        let resetID = try XCTUnwrap(resetObject["reset_id"] as? String)
+        let exactResetAck = resetAck(
+            resetID: resetID,
+            sessionID: sessionID,
+            resumeFromSequence: 6
+        )
+        let resetAckHandler = Task {
+            await client.handleIncoming(.text(exactResetAck))
+        }
+        try await preparedBatchGate.waitUntilEntered()
+
+        let freshFrame = frame(sequence: 8, timestamp: 6_040_000_000)
+        let freshSend = Task {
+            try await client.sendAudioFrame(freshFrame)
+        }
+        var freshAudioReachedGap = false
+        for _ in 0..<1_000 {
+            let binaryCount = await transport.sentMessages().filter(\.isBinary).count
+            let waiterCount = await client.binarySendPermitWaiterCountForTesting()
+            if binaryCount == 1 || waiterCount == 1 {
+                freshAudioReachedGap = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertTrue(freshAudioReachedGap)
+        await preparedBatchGate.release()
+        await resetAckHandler.value
+        try await freshSend.value
+
+        let sequences = try await transport.sentMessages().compactMap { message -> UInt64? in
+            guard case let .binary(data) = message else { return nil }
+            return try BinaryAudioCodec.decodeFrame(data).0.sequence
+        }
+        XCTAssertEqual(sequences, [6, 7, 8])
+        await client.close()
+    }
+
+    func testCancelledBinaryPermitWaiterCompletesBeforeHolderRelease() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport(
+            binarySendCountBeforeBlocking: 0
+        )
+        let client = WebSocketIPCClient(transport: transport)
+        try await establishConfiguredConnection(client, transport: transport)
+        await client.activateSession(sessionID)
+
+        let holderFrame = frame(sequence: 0, timestamp: 0)
+        let holder = Task {
+            try await client.sendAudioFrame(holderFrame)
+        }
+        try await transport.waitUntilReplayBlocked()
+
+        let canceledCompletion = CompletionRecorder()
+        let canceledFrame = frame(sequence: 1, timestamp: AudioFrame.durationNanos)
+        let canceledWaiter = Task {
+            _ = try? await client.sendAudioFrame(canceledFrame)
+            await canceledCompletion.record()
+        }
+        for _ in 0..<1_000 {
+            if await client.binarySendPermitWaiterCountForTesting() == 1 { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let queuedWaiterCount = await client.binarySendPermitWaiterCountForTesting()
+        XCTAssertEqual(queuedWaiterCount, 1)
+
+        canceledWaiter.cancel()
+        for _ in 0..<50 {
+            if await canceledCompletion.completed { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let canceledBeforeRelease = await canceledCompletion.completed
+        XCTAssertTrue(canceledBeforeRelease)
+        let waiterCountBeforeSuccessor = await client.binarySendPermitWaiterCountForTesting()
+
+        let successorFrame = frame(sequence: 2, timestamp: 2 * AudioFrame.durationNanos)
+        let successor = Task {
+            try await client.sendAudioFrame(successorFrame)
+        }
+        for _ in 0..<1_000 {
+            let count = await client.binarySendPermitWaiterCountForTesting()
+            if count > waiterCountBeforeSuccessor { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let waiterCountWithSuccessor = await client.binarySendPermitWaiterCountForTesting()
+        XCTAssertGreaterThan(waiterCountWithSuccessor, waiterCountBeforeSuccessor)
+        await transport.releaseReplay()
+        try await holder.value
+        await canceledWaiter.value
+        try await successor.value
+
+        let sequences = try await transport.sentMessages().compactMap { message -> UInt64? in
+            guard case let .binary(data) = message else { return nil }
+            return try BinaryAudioCodec.decodeFrame(data).0.sequence
+        }
+        XCTAssertEqual(sequences, [0, 2])
+        let finalWaiterCount = await client.binarySendPermitWaiterCountForTesting()
+        XCTAssertEqual(finalWaiterCount, 0)
+        await client.close()
+    }
+
+    func testBinaryPermitHandsOffToMultipleWaitersInFIFOOrder() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport(
+            binarySendCountBeforeBlocking: 0
+        )
+        let client = WebSocketIPCClient(transport: transport)
+        try await establishConfiguredConnection(client, transport: transport)
+        await client.activateSession(sessionID)
+
+        let holderFrame = frame(sequence: 0, timestamp: 0)
+        let holder = Task {
+            try await client.sendAudioFrame(holderFrame)
+        }
+        try await transport.waitUntilReplayBlocked()
+
+        let firstFrame = frame(sequence: 1, timestamp: AudioFrame.durationNanos)
+        let first = Task { try await client.sendAudioFrame(firstFrame) }
+        try await waitForBinaryPermitWaiterCount(1, client: client)
+
+        let secondFrame = frame(sequence: 2, timestamp: 2 * AudioFrame.durationNanos)
+        let second = Task { try await client.sendAudioFrame(secondFrame) }
+        try await waitForBinaryPermitWaiterCount(2, client: client)
+
+        let thirdFrame = frame(sequence: 3, timestamp: 3 * AudioFrame.durationNanos)
+        let third = Task { try await client.sendAudioFrame(thirdFrame) }
+        try await waitForBinaryPermitWaiterCount(3, client: client)
+
+        await transport.releaseReplay()
+        try await holder.value
+        try await first.value
+        try await second.value
+        try await third.value
+
+        let sequences = try await transport.sentMessages().compactMap { message -> UInt64? in
+            guard case let .binary(data) = message else { return nil }
+            return try BinaryAudioCodec.decodeFrame(data).0.sequence
+        }
+        XCTAssertEqual(sequences, [0, 1, 2, 3])
+        await client.close()
+    }
+
+    func testBinaryPermitHandsOffAfterHolderSendFailure() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport(
+            binarySendCountBeforeBlocking: 0,
+            failFirstBlockedBinaryOnRelease: true
+        )
+        let client = WebSocketIPCClient(transport: transport)
+        try await establishConfiguredConnection(client, transport: transport)
+        await client.activateSession(sessionID)
+
+        let holderFrame = frame(sequence: 0, timestamp: 0)
+        let holder = Task {
+            try await client.sendAudioFrame(holderFrame)
+        }
+        try await transport.waitUntilReplayBlocked()
+        let successorFrame = frame(sequence: 1, timestamp: AudioFrame.durationNanos)
+        let successor = Task {
+            try await client.sendAudioFrame(successorFrame)
+        }
+        try await waitForBinaryPermitWaiterCount(1, client: client)
+
+        await transport.releaseReplay()
+        do {
+            try await holder.value
+            XCTFail("the configured holder send must fail")
+        } catch {
+            XCTAssertEqual(error as? WebSocketTransportError, .closed)
+        }
+        try await successor.value
+
+        let sequences = try await transport.sentMessages().compactMap { message -> UInt64? in
+            guard case let .binary(data) = message else { return nil }
+            return try BinaryAudioCodec.decodeFrame(data).0.sequence
+        }
+        XCTAssertEqual(sequences, [0, 1])
+        await client.close()
+    }
+
+    func testQueuedBinaryPermitWaiterCannotCrossConnectionGeneration() async throws {
+        let sessionID = UUID()
+        let transport = BlockedReplayReconnectTransport(
+            binarySendCountBeforeBlocking: 0
+        )
+        let client = WebSocketIPCClient(transport: transport)
+        try await establishConfiguredConnection(client, transport: transport)
+        await client.activateSession(sessionID)
+
+        let holderFrame = frame(sequence: 0, timestamp: 0)
+        let holder = Task {
+            try await client.sendAudioFrame(holderFrame)
+        }
+        try await transport.waitUntilReplayBlocked()
+        let queuedFrame = frame(sequence: 1, timestamp: AudioFrame.durationNanos)
+        let queued = Task {
+            try await client.sendAudioFrame(queuedFrame)
+        }
+        try await waitForBinaryPermitWaiterCount(1, client: client)
+
+        let reconnect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 2, count: 32)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(5))
+        let connectsWhileBlocked = await transport.connectCountValue()
+        XCTAssertEqual(connectsWhileBlocked, 0)
+
+        await transport.releaseReplay()
+        do {
+            try await holder.value
+            XCTFail("the old-generation holder must be invalidated")
+        } catch is CancellationError {}
+        do {
+            try await queued.value
+            XCTFail("the queued old-generation frame must be invalidated")
+        } catch is CancellationError {}
+        try await reconnect.value
+
+        let sequences = try await transport.sentMessages().compactMap { message -> UInt64? in
+            guard case let .binary(data) = message else { return nil }
+            return try BinaryAudioCodec.decodeFrame(data).0.sequence
+        }
+        let binaryGenerations = await transport.recordedBinaryGenerations()
+        XCTAssertEqual(sequences, [0])
+        XCTAssertEqual(binaryGenerations, [1])
         await client.close()
     }
 
@@ -2005,7 +2440,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let incoming = Task {
             await client.handleIncoming(.text(restored))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         let reconnect = Task {
             try await client.connect(
@@ -2070,7 +2505,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let resetAckHandling = Task {
             await client.handleIncoming(.text(resetAckMessage))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         let reconnect = Task {
             try await client.connect(
@@ -2135,7 +2570,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let ack = Task {
             await client.handleIncoming(.text(resetAckMessage))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
         let completion = CompletionRecorder()
         let wait = Task {
             try await client.waitForCheckpointRestore(
@@ -2191,7 +2626,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let incoming = Task {
             await client.handleIncoming(.text(restoredMessage))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         let clock = ContinuousClock()
         let start = clock.now
@@ -2237,7 +2672,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let ack = Task {
             await client.handleIncoming(.text(ackMessage))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         let reconnect = Task {
             try await client.connect(
@@ -2270,7 +2705,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let send = Task {
             try await client.sendAudioFrame(audioFrame)
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         do {
             try await client.connect(
@@ -2326,7 +2761,7 @@ final class WebSocketIPCClientTests: XCTestCase {
         let send = Task {
             try await client.send(heartbeat)
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         do {
             try await client.connect(
@@ -2456,7 +2891,7 @@ final class WebSocketIPCClientTests: XCTestCase {
                 clientMonotonicNanos: 1
             ))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         do {
             try await client.connect(
@@ -2493,7 +2928,7 @@ final class WebSocketIPCClientTests: XCTestCase {
                 clientMonotonicNanos: 1
             ))
         }
-        await transport.waitUntilReplayBlocked()
+        try await transport.waitUntilReplayBlocked()
 
         let reconnect = Task {
             try await client.connect(
@@ -3083,6 +3518,19 @@ final class WebSocketIPCClientTests: XCTestCase {
             flags: 0,
             pcmS16LE: Data(repeating: 0, count: 640)
         )
+    }
+
+    private func waitForBinaryPermitWaiterCount(
+        _ expected: Int,
+        client: WebSocketIPCClient
+    ) async throws {
+        for _ in 0..<1_000 {
+            if await client.binarySendPermitWaiterCountForTesting() == expected {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
     }
 
     private func runtimeConfigurationCommand() throws -> ClientCommand {
@@ -3685,6 +4133,7 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
     private var generation = 0
     private var connectCount = 0
     private let binarySendCountBeforeBlocking: Int
+    private let failFirstBlockedBinaryOnRelease: Bool
     private var binarySendCount = 0
     private let textSendCountBeforeBlocking: Int?
     private var textSendCount = 0
@@ -3701,10 +4150,12 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
 
     init(
         binarySendCountBeforeBlocking: Int = 0,
-        textSendCountBeforeBlocking: Int? = nil
+        textSendCountBeforeBlocking: Int? = nil,
+        failFirstBlockedBinaryOnRelease: Bool = false
     ) {
         self.binarySendCountBeforeBlocking = binarySendCountBeforeBlocking
         self.textSendCountBeforeBlocking = textSendCountBeforeBlocking
+        self.failFirstBlockedBinaryOnRelease = failFirstBlockedBinaryOnRelease
     }
 
     func connect(endpoint _: URL, sessionToken _: Data) async throws {
@@ -3734,7 +4185,8 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
                 textSendCount > $0
             } ?? false
         }
-        if shouldBlock, !replayBlocked {
+        let isFirstBlockedSend = shouldBlock && !replayBlocked
+        if isFirstBlockedSend {
             replayBlocked = true
             if !replayReleased {
                 await withCheckedContinuation { replayContinuation = $0 }
@@ -3742,6 +4194,10 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
         }
         if case .binary = message {
             binaryGenerations.append(generation)
+        }
+        if isFirstBlockedSend, failFirstBlockedBinaryOnRelease,
+           case .binary = message {
+            throw WebSocketTransportError.closed
         }
     }
 
@@ -3765,8 +4221,12 @@ private actor BlockedReplayReconnectTransport: WebSocketTransporting {
         pending.forEach { $0.resume(throwing: WebSocketTransportError.closed) }
     }
 
-    func waitUntilReplayBlocked() async {
-        while !replayBlocked { await Task.yield() }
+    func waitUntilReplayBlocked() async throws {
+        for _ in 0..<1_000 {
+            if replayBlocked { return }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw WebSocketTransportError.closed
     }
 
     func releaseReplay() {

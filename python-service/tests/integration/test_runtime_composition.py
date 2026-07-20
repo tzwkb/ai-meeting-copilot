@@ -232,9 +232,12 @@ async def test_runtime_wires_audio_suggestion_checkpoint_pause_resume_and_finali
         meeting_id_factory=lambda: "meeting-runtime-test",
     )
     published: list[object] = []
+    suggestion_published = asyncio.Event()
 
     async def publish(event: object) -> bool:
         published.append(event)
+        if isinstance(event, SuggestionEvent):
+            suggestion_published.set()
         return True
 
     manager.attach_publisher(publish)  # type: ignore[arg-type]
@@ -244,7 +247,7 @@ async def test_runtime_wires_audio_suggestion_checkpoint_pause_resume_and_finali
 
     remote = await manager.on_audio(audio_frame(session_id, AudioChannel.REMOTE, 0))
     assert [event.type for event in remote] == ["transcript_final"]
-    await wait_until(lambda: any(isinstance(event, SuggestionEvent) for event in published))
+    await asyncio.wait_for(suggestion_published.wait(), timeout=1.0)
     suggestions_before_mic = sum(isinstance(event, SuggestionEvent) for event in published)
 
     microphone = await manager.on_audio(audio_frame(session_id, AudioChannel.ME, 1))
@@ -689,7 +692,7 @@ class FakeGenerator:
         yield GenerationDelta(
             type="final",
             request_id=request.request_id,
-            text="Ship by region. [S1]" if source_ids else "Confirm the owner.",
+            text="Ship by region [S1]." if source_ids else "Confirm the owner.",
             knowledge_source_ids=source_ids,
             meeting_ref_ids=(),
             degraded=False,

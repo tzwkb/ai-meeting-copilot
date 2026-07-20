@@ -117,9 +117,13 @@ class OpenAICompatibleProvider:
                     data = line[5:].strip()
                     if data == "[DONE]":
                         return
-                    content = _decode_content(data)
+                    content, finish_reason = _decode_event(data)
                     if content:
                         yield content
+                    if finish_reason == "length":
+                        raise ProviderStreamError("output_truncated")
+                    if finish_reason == "stop":
+                        return
         except ProviderStreamError:
             raise
         except httpx.TimeoutException as error:
@@ -135,19 +139,23 @@ class OpenAICompatibleProvider:
             await self._client.aclose()
 
 
-def _decode_content(value: str) -> str:
+def _decode_event(value: str) -> tuple[str, str | None]:
     try:
         payload: Any = json.loads(value)
         choices = payload["choices"]
-        delta = choices[0]["delta"]
+        choice = choices[0]
+        delta = choice["delta"]
         content = delta.get("content", "")
+        finish_reason = choice.get("finish_reason")
     except (json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
         raise ProviderStreamError("invalid_sse") from error
     if content is None:
-        return ""
-    if not isinstance(content, str):
+        content = ""
+    if not isinstance(content, str) or (
+        finish_reason is not None and not isinstance(finish_reason, str)
+    ):
         raise ProviderStreamError("invalid_sse")
-    return content
+    return content, finish_reason
 
 
 def _is_cancelled(value: object) -> bool:

@@ -142,7 +142,7 @@ class FixtureGenerator:
         if cancellation.cancelled:
             return
         source_ids = tuple(source.source_id for source in request.sources[:1])
-        text = "Fixture answer is ready. [S1]" if source_ids else "Fixture answer is ready."
+        text = "Fixture answer is ready [S1]." if source_ids else "Fixture answer is ready."
         yield GenerationDelta(
             type="delta",
             request_id=request.request_id,

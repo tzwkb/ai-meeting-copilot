@@ -54,7 +54,7 @@ final class DependencyContainer {
         case "long-zh":
             state = SuggestionState(
                 lastRemoteFinal: "请说明本季度多语言发布计划、风险和负责人。",
-                suggestion: "本季度将先完成术语冻结与高风险语言验证，再按地区分批发布；我会负责阻塞项跟踪，并在每次发布前同步可回滚状态。",
+                suggestion: "本季度先冻结跨产品共享术语，为每个语言和地区指定唯一负责人，再完成高风险语言的界面截图、语音时长、法务要求、客服流程与回滚路径验证。之后按地区分三批发布，每一批都必须满足明确的进入条件、退出条件和数据观察窗口；我会每日汇总阻塞项、未解决依赖、升级联系人及影响范围，并在最终 go-or-no-go 会议前确认所有负责人已签字、回滚演练已通过、客户沟通模板已审核。若关键依赖没有按时关闭，该地区会自动退出本轮发布，而不会拖累其他已准备完成的地区；中文长答案结束标记。",
                 evidenceStatus: .grounded,
                 externalSources: [ExternalKnowledgeSnippet(
                     id: .s1,
@@ -66,7 +66,7 @@ final class DependencyContainer {
         case "long-en":
             state = SuggestionState(
                 lastRemoteFinal: "Can you summarize the rollout plan, ownership, and the major localization risks?",
-                suggestion: "We will freeze terminology first, validate the highest-risk locales, then roll out by region with explicit owners and a tested rollback path.",
+                suggestion: "We will first freeze the terminology shared across products, assign one accountable owner to every locale and region, and validate screenshots, voice-over timing, legal requirements, support workflows, and rollback readiness for the highest-risk languages. The release will then proceed in three regional waves, each with explicit entry criteria, exit criteria, and an observation window. I will publish a daily record of blockers, unresolved dependencies, escalation contacts, and customer impact before the final go-or-no-go review. Any region that misses a critical gate will leave the current wave without delaying regions that are ready; English long answer end marker.",
                 evidenceStatus: .grounded,
                 externalSources: [ExternalKnowledgeSnippet(
                     id: .s1,

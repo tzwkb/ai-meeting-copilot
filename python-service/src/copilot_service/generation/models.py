@@ -17,6 +17,7 @@ from copilot_service.vector.models import SourceRef
 LanguageMode = Literal["auto", "zh", "en"]
 GenerationOrigin = Literal[
     "local_provisional",
+    "cloud_streaming",
     "cloud_grounded",
     "local_grounding_fallback",
     "local_retrieval_fallback",

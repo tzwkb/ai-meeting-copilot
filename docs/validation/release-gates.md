@@ -114,7 +114,16 @@ Use
 as the short wiring smoke. It is not memory-stability evidence; only the complete
 two-hour command can satisfy the soak gate.
 
-The authoritative total latency origin is Swift native capture: `lastValidRemoteSampleNanos → firstCompleteSpeakableSentenceNanos`. Python clocks are diagnostic only. The first speakable result is the local complete evidence excerpt or explicit no-evidence prompt emitted after retrieval; cloud streaming deltas are not latency-gate candidates and are not rendered. A cloud final or adaptive refinement may replace that result only when it is a complete sentence, its citation metadata and text agree, and each cited sentence is a strict extractive match to the trusted source. Unsafe, degraded, unsupported, or no-source cloud output normalizes to the local result. Real-endpoint distribution is 100 turns with at least 30 Chinese, 30 English, 30 mixed, and exactly 10 no-evidence turns after five warmups.
+The authoritative release-gate latency origin is Swift native capture:
+`lastValidRemoteSampleNanos → firstCompleteSpeakableSentenceNanos`. Python clocks are diagnostic
+only and are never subtracted from Swift capture timestamps. The interactive Debug App also renders
+a bounded, uncited cloud-streaming prefix and records its first-visible latency in the Swift clock
+domain; that early-prefix measurement does not satisfy the stricter complete-answer release gate.
+A complete cloud answer or adaptive refinement may synthesize or paraphrase, but citation metadata
+and text must agree and unknown citation IDs are removed. An answer with no admitted source remains
+explicitly no-evidence rather than borrowing retrieval citations. Real-endpoint distribution is 100
+turns with at least 30 Chinese, 30 English, 30 mixed, and exactly 10 no-evidence turns after five
+warmups.
 
 The five configured hard gates may be stricter but cannot weaken the fixed
 baseline: completion ≥95%, p50 ≤1,000 ms, p95 ≤2,000 ms, fabricated citations

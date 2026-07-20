@@ -234,6 +234,80 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
         XCTAssertNil(overlay.state.normalizedErrorCode)
     }
 
+    func testFirstVisibleSuggestionLatencyIsRecordedOncePerRequest() async throws {
+        let suiteName = "MeetingServiceBridgeStartTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let overlay = SuggestionOverlayModel()
+        let controller = MeetingRuntimeController(
+            overlayModel: overlay,
+            defaults: defaults
+        )
+        let sessionID = UUID()
+        let codec = ControlMessageCodec()
+        let firstCaptureEnd = ContinuousTime.system.nowNanoseconds() - 2_000_000_000
+        controller.handle(try codec.decodeServerEvent(
+            transcriptFinal(
+                sessionID: sessionID,
+                utteranceID: "remote:1:10",
+                endSequence: 10,
+                captureEnd: firstCaptureEnd
+            )
+        ))
+        controller.handle(try codec.decodeServerEvent(retrievalStarted(requestID: "request-1")))
+        controller.handle(.suggestionDelta(suggestion(
+            type: "suggestion_delta",
+            sessionID: sessionID,
+            utteranceID: "remote:1:10",
+            requestID: "request-1",
+            endSequence: 10,
+            text: "usable prefix"
+        )))
+        let firstLatency = try XCTUnwrap(overlay.state.latencyMilliseconds)
+
+        try await Task.sleep(for: .milliseconds(25))
+        controller.handle(.suggestionFinal(suggestion(
+            type: "suggestion_final",
+            sessionID: sessionID,
+            utteranceID: "remote:1:10",
+            requestID: "request-1",
+            endSequence: 10,
+            text: "usable prefix completed."
+        )))
+        controller.handle(.suggestionFinal(suggestion(
+            type: "suggestion_final",
+            sessionID: sessionID,
+            utteranceID: "remote:1:10",
+            requestID: "request-1",
+            endSequence: 10,
+            text: "quality replacement.",
+            generationPass: .quality
+        )))
+        XCTAssertEqual(overlay.state.latencyMilliseconds, firstLatency)
+
+        let secondCaptureEnd = ContinuousTime.system.nowNanoseconds() - 1_000_000
+        controller.handle(try codec.decodeServerEvent(
+            transcriptFinal(
+                sessionID: sessionID,
+                utteranceID: "remote:20:30",
+                endSequence: 30,
+                captureEnd: secondCaptureEnd
+            )
+        ))
+        controller.handle(try codec.decodeServerEvent(retrievalStarted(requestID: "request-2")))
+        controller.handle(.suggestionDelta(suggestion(
+            type: "suggestion_delta",
+            sessionID: sessionID,
+            utteranceID: "remote:20:30",
+            requestID: "request-2",
+            endSequence: 30,
+            text: "next prefix"
+        )))
+        let secondLatency = try XCTUnwrap(overlay.state.latencyMilliseconds)
+        XCTAssertLessThan(secondLatency, firstLatency)
+    }
+
     func testTerminalHandlerAwaitsTrackedRecoveryBeforeDiscardingActiveCapture() async throws {
         let suiteName = "MeetingServiceBridgeStartTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -506,6 +580,42 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
             }
             return object
         }
+    }
+
+    private func transcriptFinal(
+        sessionID: UUID,
+        utteranceID: String,
+        endSequence: UInt64,
+        captureEnd: UInt64
+    ) -> String {
+        #"{"protocol_version":1,"type":"transcript_final","session_id":"\#(sessionID.uuidString.lowercased())","utterance_id":"\#(utteranceID)","revision":1,"request_id":null,"service_emitted_monotonic_ns":\#(captureEnd),"channel":"remote","start_sequence":1,"end_sequence":\#(endSequence),"capture_start_monotonic_ns":\#(captureEnd),"capture_end_monotonic_ns":\#(captureEnd),"text":"question","language":"en","confidence":1.0}"#
+    }
+
+    private func retrievalStarted(requestID: String) -> String {
+        #"{"protocol_version":1,"type":"retrieval_status","request_id":"\#(requestID)","status":"started","knowledge_source_ids":[]}"#
+    }
+
+    private func suggestion(
+        type: String,
+        sessionID: UUID,
+        utteranceID: String,
+        requestID: String,
+        endSequence: UInt64,
+        text: String,
+        generationPass: GenerationPass = .initial
+    ) -> SuggestionEvent {
+        SuggestionEvent.v1(
+            type: type,
+            sessionID: sessionID,
+            utteranceID: utteranceID,
+            revision: 1,
+            requestID: requestID,
+            serviceEmittedMonotonicNanos: ContinuousTime.system.nowNanoseconds(),
+            text: text,
+            evidenceStatus: .noKnowledgeEvidence,
+            generationPass: generationPass,
+            endSequence: endSequence
+        )
     }
 
     private func waitForCaptureEventCount(

@@ -1,7 +1,9 @@
 # AI Meeting Copilot runbook
 
 Immediate-use status: the supplied Debug App is usable on the current development Mac by opening it
-directly from the repository root. This is a source-backed Debug workflow, not a distributable Release. The existing
+directly from the repository root. It launches from a private Debug runtime copy under Application
+Support so macOS does not need broad Desktop-folder access. This is a source-backed Debug workflow,
+not a distributable Release. The existing
 arm64-only minOS 14.2 archive remains ad-hoc signed, Gatekeeper rejects it, and its clean-machine
 smoke stops at `bundled service missing`; no signed/notarized clean-machine release is claimed.
 
@@ -12,6 +14,27 @@ Source launch is an explicit opt-in. Set
 environment; the app does not infer a source checkout from build paths. The service must be launched
 with the checked-in Debug/source profile and must report `provisional_unvalidated`. Settings shows an
 orange development-runtime banner while this profile is active.
+
+The directly opened Debug App does not read executable code or model artifacts from the Desktop
+checkout. `scripts/dev/stage-local-debug-runtime.py` copies the selected Python environment,
+service source, Debug profile, artifact manifests, and only their declared runtime payloads into
+`~/Library/Application Support/AI Meeting Copilot/DebugRuntime`. The App marker points to that copy.
+Re-run the staging and local packaging scripts after changing service code, dependencies, the Debug
+profile, or selected model artifacts. Do not edit the staged copy by hand.
+
+```bash
+backup_root="$(mktemp -d "/Users/spellbook/.Trash/AI-Meeting-Copilot-restage.XXXXXX")"
+python-service/.venv/bin/python -I -B scripts/dev/stage-local-debug-runtime.py \
+  --repository-root /Users/spellbook/Desktop/AI-Meeting-Copilot \
+  --destination "/Users/spellbook/Library/Application Support/AI Meeting Copilot/DebugRuntime" \
+  --backup-root "$backup_root"
+python-service/.venv/bin/python -I -B scripts/dev/package-local-debug-app.py \
+  --source-app /tmp/meeting-copilot-session-readiness/Build/Products/Debug/MeetingCopilot.app \
+  --repository-root /Users/spellbook/Desktop/AI-Meeting-Copilot \
+  --runtime-root "/Users/spellbook/Library/Application Support/AI Meeting Copilot/DebugRuntime" \
+  --delivery-directory /Users/spellbook/Desktop/AI-Meeting-Copilot \
+  --backup-root "$backup_root"
+```
 
 The Debug credential is plaintext at the fixed path
 `~/Library/Application Support/AI-Meeting-Copilot/Credentials/deepseek.key`. The
@@ -35,7 +58,10 @@ login Keychain.
 The checked-in Debug profile selects Whisper.cpp `large-v3-turbo-q5_0` on Metal, the locked
 `intfloat/multilingual-e5-small` ONNX artifact, and `qdrant-client-local`. Whisper buffers 20-ms
 frames in memory and performs transcription once at endpoint or explicit flush; the selected
-endpoint-silence setting is 275 ms. The runtime reports the exact ASR, embedding, vector-store, and
+endpoint-silence setting is 500 ms. This is intended to avoid splitting the measured T10 fixture at
+its roughly 455 ms clause pause; it adds endpoint delay and remains subject to real-audio rerun and
+meeting calibration. The
+runtime reports the exact ASR, embedding, vector-store, and
 LLM provider IDs plus the ASR, embedding, and LLM model IDs. A missing stage or identity drift
 between measured requests fails the real-endpoint report.
 
@@ -51,14 +77,14 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 
 ## Immediate use on the current development Mac
 
-1. In the repository root, double-click `MeetingCopilot-Debug.app`. The App carries the current
-   Mac's debug repository root in its `Info.plist`, so Finder launch can start the local service
-   without a shell launcher.
+1. In the repository root, double-click `MeetingCopilot-Debug.app`. Its `Info.plist` points to the
+   current Mac's private Debug runtime copy in Application Support, so Finder launch can start the
+   local service without a shell launcher or Desktop-folder permission.
 2. In Settings, select a Markdown Knowledge Root. The repository's `我的知识库` directory can be used
    as a starting point.
 3. Select a separate meeting-output directory, such as the repository's `会议纪要`; do not place output
    under the Knowledge Root.
-4. Manually allow microphone and system-audio/screen-recording permissions when macOS asks.
+4. Manually allow microphone and system-audio recording permissions when macOS asks.
 5. Start the meeting from the App. The control may remain `Starting` for up to 60 seconds while the
    mandatory knowledge scan reconciles the selected Markdown. Audio capture remains inactive until
    the service accepts the session; the App does not expose active meeting controls during this
@@ -84,7 +110,7 @@ frames, because capture remains inactive until acceptance.
 ## Future Release first launch
 
 1. Install the notarized app under `/Applications` and let Gatekeeper assess it.
-2. Grant microphone and approved system-audio capture permissions when macOS asks. The app does
+2. Grant microphone and approved system-audio recording permissions when macOS asks. The app does
    not request Accessibility, Automation, broad file access, or disabled library validation.
 3. Select a Knowledge Root containing Markdown files. Select a separate meeting-output directory;
    generated meeting notes are excluded from knowledge indexing.
@@ -101,10 +127,14 @@ frames, because capture remains inactive until acceptance.
 - Use pause/resume when the meeting context should stop or continue.
 - Use the language shortcut to cycle Auto, Chinese, and English output.
 - Use force-generate from the current stable or final transcript. A stable partial is available only with an ASR adapter that actually emits streaming partials; the selected Whisper.cpp profile generates at endpoint/flush.
-- The first visible response is a local complete sentence derived from retrieved evidence, or an
-  explicit no-evidence prompt. Cloud streaming deltas remain hidden. A cloud final or adaptive
-  refinement is published only when it is a complete sentence with consistent citations and every
-  cited sentence strictly matches trusted source text; otherwise the local result remains visible.
+- The first visible response may be a bounded cloud-streaming prefix ending in `…`. It carries no
+  citations and is replaced by the first complete answer. Half numbers, unfinished English words,
+  Markdown markers, and incomplete citation tokens are not shown. If the stream fails after a
+  prefix, the degraded final keeps that same text rather than switching to a contradictory answer.
+- Complete cloud answers may synthesize or paraphrase retrieved knowledge. Only exact permitted
+  citation IDs are retained; cited sources appear only when the answer event actually references
+  them. With insufficient evidence, the model still answers from general knowledge while the UI
+  keeps the no-knowledge warning.
 - End the meeting explicitly. The app writes Markdown checkpoints approximately every five
   seconds and finalizes the note on a normal end.
 - The app only suggests text. The user remains the speaker and sender.
@@ -154,8 +184,8 @@ protocol anomalies were all zero. The report is `passed_provisional_real_endpoin
 `launch_mode=source_debug`, `runtime_validation_status=provisional_unvalidated`, and
 `release_eligible=false`. This approximately seven-minute run is runtime-smoke evidence only.
 
-Fresh regression results on this tree are Python `1160 passed / 7 skipped / 2 warnings`, Ruff clean,
-strict mypy over 110 source files, an unchanged valid uv lock with 127 packages, Swift `216 passed /
+Fresh regression results on this tree are Python `1264 passed / 7 skipped / 2 warnings`, Ruff clean,
+strict mypy over 95 source files, an unchanged valid uv lock with 127 packages, Swift `283 passed /
 0 failed`, passing Xcode Debug `build-for-testing`, passing Xcode Release build, and passing
 `git diff --check`.
 

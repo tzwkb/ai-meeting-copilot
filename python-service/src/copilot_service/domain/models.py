@@ -79,6 +79,7 @@ class GenerationPass(str, Enum):
 
 class GenerationOrigin(str, Enum):
     LOCAL_PROVISIONAL = "local_provisional"
+    CLOUD_STREAMING = "cloud_streaming"
     CLOUD_GROUNDED = "cloud_grounded"
     LOCAL_GROUNDING_FALLBACK = "local_grounding_fallback"
     LOCAL_RETRIEVAL_FALLBACK = "local_retrieval_fallback"
@@ -146,6 +147,15 @@ class SuggestionEvent(StrictModel):
             GenerationOrigin.LOCAL_INPUT_FALLBACK,
         } and (self.llm_attempted or self.llm_succeeded):
             raise ValueError("non-provider generation origin cannot claim LLM activity")
+        if self.generation_origin is GenerationOrigin.CLOUD_STREAMING and not (
+            self.type == "suggestion_delta"
+            and self.llm_attempted
+            and not self.llm_succeeded
+            and not self.knowledge_source_ids
+            and not self.meeting_refs
+            and not self.degraded
+        ):
+            raise ValueError("cloud streaming output must be a content-free provider delta")
         if self.generation_origin is GenerationOrigin.CLOUD_GROUNDED and not (
             self.llm_attempted and self.llm_succeeded
         ):

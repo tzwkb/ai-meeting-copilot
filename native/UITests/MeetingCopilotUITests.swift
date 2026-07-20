@@ -50,9 +50,44 @@ final class MeetingCopilotUITests: XCTestCase {
     func testLongChineseAndEnglishDraftsWrapWithoutHidingDetailsButton() {
         for state in ["long-zh", "long-en"] {
             let app = launch(state: state)
-            XCTAssertTrue(app.buttons["Show suggestion details"].waitForExistence(timeout: 5))
+            let overlay = app.groups["suggestion-overlay"]
+            let answerScroll = app.scrollViews["compact-answer-scroll"]
+            let answer = app.staticTexts["compact-answer-text-0"]
+            let details = app.buttons["Show suggestion details"]
+
+            XCTAssertTrue(overlay.waitForExistence(timeout: 5))
+            XCTAssertTrue(answerScroll.waitForExistence(timeout: 2))
+            XCTAssertTrue(answer.waitForExistence(timeout: 2))
+            XCTAssertGreaterThanOrEqual(answerScroll.frame.height, 54)
+            XCTAssertLessThanOrEqual(answerScroll.frame.height, 82)
+            XCTAssertTrue(details.waitForExistence(timeout: 2))
+            XCTAssertTrue(details.isHittable)
+            XCTAssertTrue(overlay.frame.contains(details.frame))
+
+            let before = answer.frame.minY
+            answerScroll.swipeUp()
+            XCTAssertLessThan(answer.frame.minY, before)
             app.terminate()
         }
+    }
+
+    func testExpandedDetailsShowTheCompleteAnswerAtTheTop() {
+        let app = launch(state: "compact-overflow", expanded: true)
+        defer { app.terminate() }
+        let detailsScroll = app.scrollViews["suggestion-details-scroll"]
+        let answerSection = app.staticTexts["expanded-answer-section"]
+        let answer = app.staticTexts["expanded-answer-text"]
+
+        XCTAssertTrue(detailsScroll.waitForExistence(timeout: 5))
+        XCTAssertTrue(answerSection.waitForExistence(timeout: 2))
+        XCTAssertTrue(answer.waitForExistence(timeout: 2))
+        let renderedAnswer = "\(answer.label)\n\(String(describing: answer.value))"
+        XCTAssertTrue(
+            renderedAnswer.contains("First, freeze the shared terminology"),
+            renderedAnswer
+        )
+        XCTAssertTrue(renderedAnswer.contains("final go-or-no-go checkpoint"), renderedAnswer)
+        XCTAssertLessThan(answer.frame.minY, app.staticTexts["KNOWLEDGE"].frame.minY)
     }
 
     func testCompactOverflowKeepsActiveControlsHittableInsideOverlay() {

@@ -97,6 +97,15 @@ public actor WebSocketIPCClient {
         let generation: UInt64
     }
 
+    private struct BinarySendPermit: Sendable, Equatable {
+        let id: UUID
+    }
+
+    private struct BinarySendPermitWaiter {
+        let permit: BinarySendPermit
+        let continuation: CheckedContinuation<BinarySendPermit, any Error>
+    }
+
     private let transport: any WebSocketTransporting
     private let codec: ControlMessageCodec
     private let eventSink: IPCEventSink
@@ -121,6 +130,8 @@ public actor WebSocketIPCClient {
     private var pendingCheckpointResetReplay: PendingCheckpointResetReplay?
     private var activeTransportSendCount = 0
     private var activeAudioResetCount = 0
+    private var activeBinarySendPermit: BinarySendPermit?
+    private var binarySendPermitWaiters: [BinarySendPermitWaiter] = []
     private var activeTransportConnectOwner: TransportConnectOwner?
     private var activeTransportCloseCount = 0
     private var connectionGeneration: UInt64 = 0
@@ -134,6 +145,7 @@ public actor WebSocketIPCClient {
     private var connectTerminalSuccessHookForTesting: (@Sendable () async -> Void)?
     private var connectPollCompletedHookForTesting: (@Sendable () async -> Void)?
     private var checkpointResetPreparationHookForTesting: (@Sendable () async -> Void)?
+    private var audioResetBatchPreparedHookForTesting: (@Sendable () async -> Void)?
 
     private var isClosing: Bool { !closeOperations.isEmpty }
 
@@ -178,6 +190,16 @@ public actor WebSocketIPCClient {
         _ hook: @escaping @Sendable () async -> Void
     ) {
         checkpointResetPreparationHookForTesting = hook
+    }
+
+    func installAudioResetBatchPreparedHookForTesting(
+        _ hook: @escaping @Sendable () async -> Void
+    ) {
+        audioResetBatchPreparedHookForTesting = hook
+    }
+
+    func binarySendPermitWaiterCountForTesting() -> Int {
+        binarySendPermitWaiters.count
     }
 
     public func connect(endpoint: URL, sessionToken: Data) async throws {
@@ -514,8 +536,17 @@ public actor WebSocketIPCClient {
         guard let sendWindow else { throw WebSocketIPCClientError.sessionNotActive }
         let generation = connectionGeneration
         try ensureExternallySendableGeneration(generation)
+        let permit = try await acquireBinarySendPermit()
+        defer { releaseBinarySendPermit(permit) }
+        try Task.checkCancellation()
+        try ensureExternallySendableGeneration(generation)
+        guard self.sendWindow === sendWindow else { throw CancellationError() }
         let frames = await sendWindow.enqueue(frame)
-        try await sendBinaryFrames(frames, connectionGeneration: generation)
+        try await sendBinaryFrames(
+            frames,
+            permit: permit,
+            connectionGeneration: generation
+        )
     }
 
     public func handleCaptureEvent(_ event: AudioCaptureEvent) async throws {
@@ -646,6 +677,15 @@ public actor WebSocketIPCClient {
         }
         let generation = connectionGeneration
         try ensureExternallySendableGeneration(generation)
+        guard pendingAudioReset == nil else {
+            throw WebSocketIPCClientError.resetAlreadyPending
+        }
+        let permit = try await acquireBinarySendPermit()
+        defer { releaseBinarySendPermit(permit) }
+        try Task.checkCancellation()
+        try ensureExternallySendableGeneration(generation)
+        guard activeSessionID == sessionID,
+              sendWindow === window else { throw CancellationError() }
         guard pendingAudioReset == nil else {
             throw WebSocketIPCClientError.resetAlreadyPending
         }
@@ -860,8 +900,16 @@ public actor WebSocketIPCClient {
         case let .audioAck(value):
             if let sendWindow {
                 let generation = connectionGeneration
+                let permit = try await acquireBinarySendPermit()
+                defer { releaseBinarySendPermit(permit) }
+                try Task.checkCancellation()
+                try ensureConnectionGeneration(generation)
+                guard self.sendWindow === sendWindow else {
+                    throw CancellationError()
+                }
                 try await sendBinaryFrames(
                     await sendWindow.acknowledge(value.acknowledged),
+                    permit: permit,
                     connectionGeneration: generation
                 )
             }
@@ -884,6 +932,15 @@ public actor WebSocketIPCClient {
                 activeAudioResetCount += 1
                 defer { activeAudioResetCount -= 1 }
                 do {
+                    let permit = try await acquireBinarySendPermit()
+                    defer { releaseBinarySendPermit(permit) }
+                    try Task.checkCancellation()
+                    try ensureCheckpointReplay(pending.epoch)
+                    guard isPendingAudioReset(reset),
+                          pendingCheckpointResetReplay?.resetID == pending.resetID,
+                          reset.window === sendWindow else {
+                        throw CancellationError()
+                    }
                     guard let frames = await reset.window.completeReset(
                         resetID: value.resetID,
                         sessionID: value.sessionID,
@@ -893,6 +950,9 @@ public actor WebSocketIPCClient {
                             "audio_reset_state_mismatch"
                         )
                     }
+                    if let audioResetBatchPreparedHookForTesting {
+                        await audioResetBatchPreparedHookForTesting()
+                    }
                     try ensureCheckpointReplay(pending.epoch)
                     guard takePendingAudioReset(matching: reset) != nil else {
                         throw CancellationError()
@@ -900,6 +960,7 @@ public actor WebSocketIPCClient {
                     pendingCheckpointResetReplay = nil
                     try await sendBinaryFrames(
                         frames,
+                        permit: permit,
                         checkpointReplayEpoch: pending.epoch
                     )
                     try await completeCheckpointRestore(
@@ -921,6 +982,16 @@ public actor WebSocketIPCClient {
                   reset.window === sendWindow else { return }
             activeAudioResetCount += 1
             defer { activeAudioResetCount -= 1 }
+            let permit = try await acquireBinarySendPermit()
+            defer { releaseBinarySendPermit(permit) }
+            try Task.checkCancellation()
+            try ensureConnectionGeneration(reset.connectionGeneration)
+            guard reset.connectionGeneration == connectionGeneration,
+                  reset.sessionID == activeSessionID,
+                  reset.window === sendWindow,
+                  isPendingAudioReset(reset) else {
+                throw CancellationError()
+            }
             guard let frames = await reset.window.completeReset(
                 resetID: value.resetID,
                 sessionID: value.sessionID,
@@ -930,12 +1001,16 @@ public actor WebSocketIPCClient {
                     "audio_reset_state_mismatch"
                 )
             }
+            if let audioResetBatchPreparedHookForTesting {
+                await audioResetBatchPreparedHookForTesting()
+            }
             try ensureConnectionGeneration(reset.connectionGeneration)
             guard takePendingAudioReset(matching: reset) != nil else {
                 throw CancellationError()
             }
             try await sendBinaryFrames(
                 frames,
+                permit: permit,
                 connectionGeneration: reset.connectionGeneration
             )
         case let .checkpoint(value):
@@ -1014,12 +1089,23 @@ public actor WebSocketIPCClient {
         case let .suggestionDelta(value):
             guard value.sessionID == activeSessionID,
                   value.requestID == currentRequestID else { return }
-            coalesce(event, key: "suggestion:\(value.requestID)")
+            let key = "suggestion:\(value.requestID)"
+            if value.generationOrigin != .cloudStreaming,
+               case let .suggestionDelta(pending)? = coalescedEvents[key],
+               pending.generationOrigin == .cloudStreaming {
+                coalescedEvents[key] = nil
+                await eventSink(.suggestionDelta(pending))
+            }
+            coalesce(event, key: key)
             return
         case let .suggestionFinal(value):
             guard value.sessionID == activeSessionID,
                   value.requestID == currentRequestID else { return }
-            coalescedEvents["suggestion:\(value.requestID)"] = nil
+            if let pendingDelta = coalescedEvents.removeValue(
+                forKey: "suggestion:\(value.requestID)"
+            ) {
+                await eventSink(pendingDelta)
+            }
         case let .retrievalStatus(value):
             if value.status == .started {
                 if currentRequestID != value.requestID {
@@ -1195,10 +1281,15 @@ public actor WebSocketIPCClient {
 
     private func sendBinaryFrames(
         _ frames: [AudioFrame],
+        permit: BinarySendPermit,
         checkpointReplayEpoch: CheckpointReplayEpoch? = nil,
         connectionGeneration generation: UInt64? = nil
     ) async throws {
+        guard !frames.isEmpty else { return }
+        try ensureBinarySendPermit(permit)
+        try Task.checkCancellation()
         for frame in frames {
+            try ensureBinarySendPermit(permit)
             if let checkpointReplayEpoch {
                 try ensureCheckpointReplay(checkpointReplayEpoch)
             } else if let generation {
@@ -1222,6 +1313,59 @@ public actor WebSocketIPCClient {
                 connectionGeneration: expectedGeneration
             )
         }
+    }
+
+    private func acquireBinarySendPermit() async throws -> BinarySendPermit {
+        try Task.checkCancellation()
+        let permit = BinarySendPermit(id: UUID())
+        guard activeBinarySendPermit != nil else {
+            activeBinarySendPermit = permit
+            return permit
+        }
+        return try await withTaskCancellationHandler {
+            try await waitForBinarySendPermit(permit)
+        } onCancel: {
+            Task { await self.cancelBinarySendPermitWaiter(permit) }
+        }
+    }
+
+    private func waitForBinarySendPermit(
+        _ permit: BinarySendPermit
+    ) async throws -> BinarySendPermit {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            binarySendPermitWaiters.append(BinarySendPermitWaiter(
+                permit: permit,
+                continuation: continuation
+            ))
+        }
+    }
+
+    private func cancelBinarySendPermitWaiter(_ permit: BinarySendPermit) {
+        guard let index = binarySendPermitWaiters.firstIndex(where: {
+            $0.permit == permit
+        }) else { return }
+        let waiter = binarySendPermitWaiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseBinarySendPermit(_ permit: BinarySendPermit) {
+        guard activeBinarySendPermit == permit else { return }
+        guard !binarySendPermitWaiters.isEmpty else {
+            activeBinarySendPermit = nil
+            return
+        }
+        let next = binarySendPermitWaiters.removeFirst()
+        activeBinarySendPermit = next.permit
+        next.continuation.resume(returning: next.permit)
+    }
+
+    private func ensureBinarySendPermit(_ permit: BinarySendPermit) throws {
+        guard activeBinarySendPermit == permit else { throw CancellationError() }
     }
 
     private func sendTransportMessage(
@@ -1268,6 +1412,11 @@ public actor WebSocketIPCClient {
             latestSilence: restored.latestSilence,
             lastSuggestion: restored.lastSuggestion
         )
+        let permit = try await acquireBinarySendPermit()
+        defer { releaseBinarySendPermit(permit) }
+        try Task.checkCancellation()
+        try ensureCheckpointReplay(epoch)
+        guard self.sendWindow === sendWindow else { throw CancellationError() }
         if plan.requiresReset, let resume = plan.resumeFromSequence {
             guard pendingAudioReset == nil else {
                 throw WebSocketIPCClientError.resetAlreadyPending
@@ -1314,6 +1463,7 @@ public actor WebSocketIPCClient {
         for frame in plan.frames {
             try await sendBinaryFrames(
                 await sendWindow.enqueue(frame),
+                permit: permit,
                 checkpointReplayEpoch: epoch
             )
         }

@@ -907,8 +907,13 @@ Expected: focused package and App tests pass; terminal errors leave controls idl
 ### Task 4: Rebuild the Debug App and Validate the Real Local Flow
 
 **Files:**
+- Create: `scripts/dev/stage-local-debug-runtime.py`
+- Create: `python-service/tests/unit/test_stage_local_debug_runtime.py`
+- Modify: `scripts/dev/package-local-debug-app.py`
+- Modify: `python-service/tests/unit/test_package_local_debug_app.py`
 - Modify: `docs/runbook.md`
 - Modify: `docs/limitations.md`
+- Modify: `docs/目录说明与知识库导入.md`
 - Modify: `docs/development-history/specs/2026-07-19-session-start-readiness-design.md`
 - Create: `docs/reports/2026-07-19-session-start-readiness-validation.md`
 - Replace recoverably: `MeetingCopilot-Debug.app`
@@ -950,9 +955,14 @@ Quit only `com.tzwkb.meetingcopilot`, wait for its Python child to exit, and pac
 
 ```bash
 backup_root="$(mktemp -d "/Users/spellbook/.Trash/AI-Meeting-Copilot-session-readiness.XXXXXX")"
+python-service/.venv/bin/python -I -B scripts/dev/stage-local-debug-runtime.py \
+  --repository-root /Users/spellbook/Desktop/AI-Meeting-Copilot \
+  --destination "/Users/spellbook/Library/Application Support/AI Meeting Copilot/DebugRuntime" \
+  --backup-root "$backup_root"
 python-service/.venv/bin/python -I -B scripts/dev/package-local-debug-app.py \
   --source-app /tmp/meeting-copilot-session-readiness/Build/Products/Debug/MeetingCopilot.app \
   --repository-root /Users/spellbook/Desktop/AI-Meeting-Copilot \
+  --runtime-root "/Users/spellbook/Library/Application Support/AI Meeting Copilot/DebugRuntime" \
   --delivery-directory /Users/spellbook/Desktop/AI-Meeting-Copilot \
   --backup-root "$backup_root"
 codesign --verify --deep --strict MeetingCopilot-Debug.app
@@ -1009,8 +1019,13 @@ Create `docs/reports/2026-07-19-session-start-readiness-validation.md` with: exa
 
 ```bash
 git add docs/runbook.md docs/limitations.md \
+  docs/目录说明与知识库导入.md \
   docs/development-history/specs/2026-07-19-session-start-readiness-design.md \
-  docs/reports/2026-07-19-session-start-readiness-validation.md
+  docs/reports/2026-07-19-session-start-readiness-validation.md \
+  scripts/dev/stage-local-debug-runtime.py \
+  scripts/dev/package-local-debug-app.py \
+  python-service/tests/unit/test_stage_local_debug_runtime.py \
+  python-service/tests/unit/test_package_local_debug_app.py
 git commit -m "docs: document reliable meeting startup"
 git status --short --branch
 git log --oneline -6

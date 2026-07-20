@@ -100,9 +100,9 @@ public actor AudioCaptureCoordinator {
         do {
             await router.start()
             try requireCurrent(generation, state: .starting)
-            try await systemCapture.start(scope: scope, ingress: remoteIngress)
-            try requireCurrent(generation, state: .starting)
             try await microphoneCapture.start(ingress: microphoneIngress)
+            try requireCurrent(generation, state: .starting)
+            try await systemCapture.start(scope: scope, ingress: remoteIngress)
             try requireCurrent(generation, state: .starting)
             let monitor = makeDeviceMonitorIfNeeded()
             try monitor.start()
@@ -111,8 +111,8 @@ public actor AudioCaptureCoordinator {
         } catch {
             guard generation == lifecycleGeneration else { throw error }
             deviceMonitor?.stop()
-            await microphoneCapture.stop()
             await systemCapture.stop()
+            await microphoneCapture.stop()
             await router.stop()
             activeScope = nil
             state = .stopped
@@ -125,8 +125,8 @@ public actor AudioCaptureCoordinator {
         lifecycleGeneration &+= 1
         state = .paused
         deviceMonitor?.stop()
-        await microphoneCapture.stop()
         await systemCapture.stop()
+        await microphoneCapture.stop()
         await router.pause()
     }
 
@@ -141,9 +141,9 @@ public actor AudioCaptureCoordinator {
         do {
             await router.resume()
             try requireCurrent(generation, state: .starting)
-            try await systemCapture.start(scope: scope, ingress: remoteIngress)
-            try requireCurrent(generation, state: .starting)
             try await microphoneCapture.start(ingress: microphoneIngress)
+            try requireCurrent(generation, state: .starting)
+            try await systemCapture.start(scope: scope, ingress: remoteIngress)
             try requireCurrent(generation, state: .starting)
             try makeDeviceMonitorIfNeeded().start()
             try requireCurrent(generation, state: .starting)
@@ -151,8 +151,8 @@ public actor AudioCaptureCoordinator {
         } catch {
             guard generation == lifecycleGeneration else { throw error }
             deviceMonitor?.stop()
-            await microphoneCapture.stop()
             await systemCapture.stop()
+            await microphoneCapture.stop()
             await router.pause()
             state = .paused
             throw error
@@ -164,22 +164,22 @@ public actor AudioCaptureCoordinator {
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         state = .recovering
-        await microphoneCapture.stop()
         await systemCapture.stop()
+        await microphoneCapture.stop()
         guard isCurrent(generation, state: .recovering) else { return }
         await router.reset(reason: reason)
         guard isCurrent(generation, state: .recovering) else { return }
         do {
-            try await systemCapture.start(scope: activeScope, ingress: remoteIngress)
-            guard isCurrent(generation, state: .recovering) else { return }
             try await microphoneCapture.start(ingress: microphoneIngress)
+            guard isCurrent(generation, state: .recovering) else { return }
+            try await systemCapture.start(scope: activeScope, ingress: remoteIngress)
             guard isCurrent(generation, state: .recovering) else { return }
             state = .running
         } catch {
             guard isCurrent(generation, state: .recovering) else { return }
             deviceMonitor?.stop()
-            await microphoneCapture.stop()
             await systemCapture.stop()
+            await microphoneCapture.stop()
             await router.pause()
             await router.degraded("audio capture recovery failed: \(error)")
             state = .paused
@@ -191,8 +191,8 @@ public actor AudioCaptureCoordinator {
         lifecycleGeneration &+= 1
         state = .stopped
         deviceMonitor?.stop()
-        await microphoneCapture.stop()
         await systemCapture.stop()
+        await microphoneCapture.stop()
         await router.stop()
         deviceMonitor = nil
         activeScope = nil

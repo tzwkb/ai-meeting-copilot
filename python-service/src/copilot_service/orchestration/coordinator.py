@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import math
-import re
 import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ from copilot_service.domain.meeting_memory import (
 from copilot_service.domain.models import (
     AudioChannel,
     EvidenceStatus,
+    GenerationOrigin,
     MeetingRef,
     SuggestionEvent,
     TranscriptEvent,
@@ -30,6 +30,8 @@ from copilot_service.generation.models import (
     LanguageMode,
     ProviderContextLimits,
 )
+from copilot_service.generation.prompt import sanitize_citations
+from copilot_service.generation.streaming_prefix import sanitize_streaming_prefix
 from copilot_service.metrics.schema import MetricRecord
 from copilot_service.orchestration.meeting_memory import (
     MeetingAppendReservation,
@@ -42,15 +44,6 @@ from copilot_service.retrieval.diagnostics import (
 )
 from copilot_service.speech.pipeline import ProcessedTranscript
 from copilot_service.vector.models import SourceRef
-
-
-_EVIDENCE_CITATION = re.compile(r"\[([SM]\d+)\]")
-_CITATION_LIKE = re.compile(r"\[[SM][^\]\r\n]*\]")
-_ANSWER_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？!?])|(?<=\.)(?=\s|$)")
-_POST_SENTENCE_CITATIONS = re.compile(
-    r"(?P<punct>[。！？!?]|\.(?=\s|$))\s+"
-    r"(?P<cites>(?:\[(?:S|M)\d+\]\s*)+)"
-)
 
 
 def _remote_final_persistence_fingerprint(event: TranscriptEvent) -> tuple[object, ...]:
@@ -75,9 +68,7 @@ class Retriever(Protocol):
 
 @runtime_checkable
 class DiagnosticRetriever(Protocol):
-    async def query_with_diagnostic(
-        self, prepared: EmbeddedQuery
-    ) -> DiagnosticRetrievalResult: ...
+    async def query_with_diagnostic(self, prepared: EmbeddedQuery) -> DiagnosticRetrievalResult: ...
 
 
 class Generator(Protocol):
@@ -118,7 +109,7 @@ class QualityAdmission:
     def permits(
         self,
         load: LoadSnapshot,
-        fast_first_sentence_latency_ms: float | None,
+        service_first_complete_latency_ms: float | None,
     ) -> bool:
         depths = (load.ingress_pending, load.asr_pending)
         if any(
@@ -127,9 +118,9 @@ class QualityAdmission:
         ):
             return False
         return (
-            fast_first_sentence_latency_ms is not None
-            and math.isfinite(fast_first_sentence_latency_ms)
-            and 0 <= fast_first_sentence_latency_ms <= self.fast_latency_budget_ms
+            service_first_complete_latency_ms is not None
+            and math.isfinite(service_first_complete_latency_ms)
+            and 0 <= service_first_complete_latency_ms <= self.fast_latency_budget_ms
         )
 
 
@@ -355,10 +346,7 @@ class RealtimeCoordinator:
             event = value
         remote_final_identity = (
             (event.session_id, event.utterance_id, event.revision)
-            if (
-                event.type == "transcript_final"
-                and event.channel is AudioChannel.REMOTE
-            )
+            if (event.type == "transcript_final" and event.channel is AudioChannel.REMOTE)
             else None
         )
         if remote_final_identity is not None:
@@ -486,9 +474,7 @@ class RealtimeCoordinator:
         self._last_remote_final = event
         self._stable_remote = event
         if event is not None:
-            self._seen_remote_finals[
-                (event.session_id, event.utterance_id, event.revision)
-            ] = event
+            self._seen_remote_finals[(event.session_id, event.utterance_id, event.revision)] = event
         self._stable_since_ns = self._clock.monotonic_ns() if event is not None else 0
 
     async def aclose(self) -> None:
@@ -537,9 +523,7 @@ class RealtimeCoordinator:
                 token,
                 speech_epoch,
                 prepared=prepared,
-                handoff_seconds=(
-                    self._auto_generation_handoff_seconds if allow_handoff else 0.0
-                ),
+                handoff_seconds=(self._auto_generation_handoff_seconds if allow_handoff else 0.0),
             ),
             name=f"generation-{resolved_request_id}",
         )
@@ -611,24 +595,21 @@ class RealtimeCoordinator:
             ledger=ledger,
             memory_snapshot=snapshot,
         )
-        provisional = self._suggestion(
-            event,
-            _local_provisional_delta(
-                request,
-                retrieval_available=context.retrieval_available,
-            ),
-            context.memory,
-            generation_pass="initial",
-        )
-        first_sentence_latency_ms: float | None = _fast_latency_ms(event, provisional)
-        await self._emit(provisional)
+        service_first_complete_latency_ms: float | None = None
         if handoff_seconds:
             await asyncio.sleep(handoff_seconds)
             if not self._is_current(request_id, token):
                 return
         final_event: SuggestionEvent | None = None
+        published_cloud_deltas: list[SuggestionEvent] = []
         generation_task = asyncio.create_task(
-            self._next_initial_final(request, token),
+            self._next_initial_final(
+                request,
+                token,
+                trigger=event,
+                memory=context.memory,
+                published_deltas=published_cloud_deltas,
+            ),
             name=f"generation-stream-{request_id}",
         )
         try:
@@ -653,7 +634,11 @@ class RealtimeCoordinator:
                 except Exception:
                     delta = None
                 if delta is not None and self._is_current(request_id, token):
-                    normalized = _normalize_final_delta(
+                    normalized = _preserve_interrupted_visible_prefix(
+                        delta,
+                        request,
+                        published_cloud_deltas,
+                    ) or _normalize_final_delta(
                         delta,
                         request,
                         retrieval_available=context.retrieval_available,
@@ -664,11 +649,32 @@ class RealtimeCoordinator:
                         context.memory,
                         generation_pass="initial",
                     )
-                    if first_sentence_latency_ms is None:
-                        first_sentence_latency_ms = _fast_latency_ms(event, suggestion)
+                    if (
+                        service_first_complete_latency_ms is None
+                        and suggestion.generation_origin is GenerationOrigin.CLOUD_GROUNDED
+                        and suggestion.llm_succeeded
+                    ):
+                        service_first_complete_latency_ms = _service_latency_ms(
+                            event,
+                            suggestion,
+                        )
                     published = await self._emit(suggestion)
                     if published is not False:
                         final_event = suggestion
+        complete_cloud_delta = next(
+            (
+                suggestion
+                for suggestion in published_cloud_deltas
+                if suggestion.generation_origin is GenerationOrigin.CLOUD_GROUNDED
+                and suggestion.llm_succeeded
+            ),
+            None,
+        )
+        if complete_cloud_delta is not None:
+            service_first_complete_latency_ms = _service_latency_ms(
+                event,
+                complete_cloud_delta,
+            )
         if final_event is None:
             if not self._is_current(request_id, token):
                 return
@@ -709,7 +715,7 @@ class RealtimeCoordinator:
             task = asyncio.create_task(
                 self._run_quality_pass(
                     run,
-                    first_sentence_latency_ms,
+                    service_first_complete_latency_ms,
                 ),
                 name=f"quality-{request_id}",
             )
@@ -723,8 +729,40 @@ class RealtimeCoordinator:
         self,
         request: GenerationRequest,
         token: CancellationToken,
+        *,
+        trigger: TranscriptEvent,
+        memory: MeetingRecallSet,
+        published_deltas: list[SuggestionEvent],
     ) -> GenerationDelta | None:
         async for delta in self._generator.stream(request, token):
+            if delta.type == "delta" and self._is_current(request.request_id, token):
+                normalized = _normalize_healthy_cloud_delta(delta, request)
+                already_complete = any(
+                    suggestion.generation_origin is GenerationOrigin.CLOUD_GROUNDED
+                    for suggestion in published_deltas
+                )
+                should_publish = normalized is not None and (
+                    (
+                        normalized.generation_origin == "cloud_streaming"
+                        and not published_deltas
+                    )
+                    or (
+                        normalized.generation_origin == "cloud_grounded"
+                        and not already_complete
+                    )
+                )
+                if normalized is not None and should_publish:
+                    suggestion = self._suggestion(
+                        trigger,
+                        normalized,
+                        memory,
+                        generation_pass="initial",
+                    )
+                    published = await self._emit(suggestion)
+                    if published is not False:
+                        if not published_deltas:
+                            self._record_service_first_visible_draft(trigger, suggestion)
+                        published_deltas.append(suggestion)
             if delta.type == "final":
                 return delta
         return None
@@ -732,7 +770,7 @@ class RealtimeCoordinator:
     async def _run_quality_pass(
         self,
         run: _QualityRun,
-        fast_first_sentence_latency_ms: float | None,
+        service_first_complete_latency_ms: float | None,
     ) -> None:
         try:
             await asyncio.sleep(0)
@@ -740,7 +778,7 @@ class RealtimeCoordinator:
                 return
             blocked = await self._quality_block_reason(
                 run,
-                fast_first_sentence_latency_ms,
+                service_first_complete_latency_ms,
             )
             if blocked is not None:
                 run.outcome = blocked
@@ -752,7 +790,7 @@ class RealtimeCoordinator:
             ):
                 blocked = await self._quality_block_reason(
                     run,
-                    fast_first_sentence_latency_ms,
+                    service_first_complete_latency_ms,
                 )
                 if blocked is not None:
                     run.outcome = blocked
@@ -778,8 +816,7 @@ class RealtimeCoordinator:
                 return
             same_answer = (
                 _normalize(quality.text) == _normalize(run.selected.text)
-                and set(quality.knowledge_source_ids)
-                == set(run.selected.knowledge_source_ids)
+                and set(quality.knowledge_source_ids) == set(run.selected.knowledge_source_ids)
                 and quality.degraded == run.selected.degraded
             )
             source_set_changed = set(quality.knowledge_source_ids) != set(
@@ -795,7 +832,7 @@ class RealtimeCoordinator:
                 )
             blocked = await self._quality_block_reason(
                 run,
-                fast_first_sentence_latency_ms,
+                service_first_complete_latency_ms,
             )
             if blocked is not None:
                 run.outcome = blocked
@@ -821,7 +858,7 @@ class RealtimeCoordinator:
     async def _quality_block_reason(
         self,
         run: _QualityRun,
-        fast_first_sentence_latency_ms: float | None,
+        service_first_complete_latency_ms: float | None,
     ) -> str | None:
         if not self._quality_is_current(
             run.request_id,
@@ -840,7 +877,7 @@ class RealtimeCoordinator:
             run.speech_epoch,
         ):
             return "skipped_new_speech"
-        if not self._quality_admission.permits(load, fast_first_sentence_latency_ms):
+        if not self._quality_admission.permits(load, service_first_complete_latency_ms):
             return "skipped_load"
         return None
 
@@ -871,9 +908,7 @@ class RealtimeCoordinator:
             task.add_done_callback(self._final_context_finished)
         return await asyncio.shield(task)
 
-    async def _prepare_context(
-        self, text: str, *, confirm_empty: bool = False
-    ) -> _PreparedContext:
+    async def _prepare_context(self, text: str, *, confirm_empty: bool = False) -> _PreparedContext:
         query = await self._embedding_provider.embed_query(text)
         memory_result, retrieval_result = await asyncio.gather(
             self._meeting_memory.recall(query, token_budget=500),
@@ -909,9 +944,7 @@ class RealtimeCoordinator:
             retrieval_diagnostic,
         )
 
-    async def _retrieve_with_diagnostic(
-        self, query: EmbeddedQuery
-    ) -> DiagnosticRetrievalResult:
+    async def _retrieve_with_diagnostic(self, query: EmbeddedQuery) -> DiagnosticRetrievalResult:
         retriever = self._retriever
         if isinstance(retriever, DiagnosticRetriever):
             return await retriever.query_with_diagnostic(query)
@@ -986,9 +1019,7 @@ class RealtimeCoordinator:
         if task is not None and not task.done():
             task.cancel()
 
-    def _final_context_finished(
-        self, task: asyncio.Task[_PreparedContext]
-    ) -> None:
+    def _final_context_finished(self, task: asyncio.Task[_PreparedContext]) -> None:
         self._context_tasks.discard(task)
         failed = task.cancelled() or task.exception() is not None
         if failed and self._final_context_task is task:
@@ -1116,6 +1147,31 @@ class RealtimeCoordinator:
             )
         )
 
+    def _record_service_first_visible_draft(
+        self,
+        trigger: TranscriptEvent,
+        suggestion: SuggestionEvent,
+    ) -> None:
+        metrics = self._metrics
+        started = trigger.service_emitted_monotonic_ns
+        ended = suggestion.service_emitted_monotonic_ns
+        if metrics is None or ended < started:
+            return
+        metrics.record_nowait(
+            MetricRecord(
+                request_id=suggestion.request_id,
+                stage="service_first_visible_draft",
+                started_monotonic_ns=started,
+                ended_monotonic_ns=ended,
+                duration_ms=(ended - started) / 1_000_000,
+                status=(
+                    "cloud_streaming"
+                    if suggestion.generation_origin is GenerationOrigin.CLOUD_STREAMING
+                    else "complete_sentence"
+                ),
+            )
+        )
+
     def _is_current(self, request_id: str, token: CancellationToken) -> bool:
         return (
             not token.cancelled
@@ -1159,12 +1215,12 @@ def _prefetch_matches(partial: TranscriptEvent, final: TranscriptEvent) -> bool:
     return bool(left) and left == right
 
 
-def _fast_latency_ms(event: TranscriptEvent, suggestion: SuggestionEvent) -> float | None:
-    capture_end = event.capture_end_monotonic_ns
+def _service_latency_ms(event: TranscriptEvent, suggestion: SuggestionEvent) -> float | None:
+    transcript_emitted = event.service_emitted_monotonic_ns
     emitted = suggestion.service_emitted_monotonic_ns
-    if capture_end <= 0 or emitted < capture_end:
+    if emitted < transcript_emitted:
         return None
-    return (emitted - capture_end) / 1_000_000
+    return (emitted - transcript_emitted) / 1_000_000
 
 
 def _local_provisional_delta(
@@ -1203,11 +1259,7 @@ def _local_provisional_delta(
         knowledge_source_ids=source_ids,
         meeting_ref_ids=(),
         degraded=degraded,
-        status=(
-            "provisional_local_retrieval_unavailable"
-            if degraded
-            else "provisional_local"
-        ),
+        status=("provisional_local_retrieval_unavailable" if degraded else "provisional_local"),
         generation_origin="local_provisional",
         llm_attempted=False,
         llm_succeeded=False,
@@ -1232,9 +1284,7 @@ def _generation_deadline_delta(
         degraded=fallback.degraded,
         status="coordinator_generation_fallback",
         generation_origin=(
-            "local_grounding_fallback"
-            if retrieval_available
-            else "local_retrieval_fallback"
+            "local_grounding_fallback" if retrieval_available else "local_retrieval_fallback"
         ),
         llm_attempted=True,
         llm_succeeded=False,
@@ -1247,11 +1297,9 @@ def _normalize_final_delta(
     *,
     retrieval_available: bool,
 ) -> GenerationDelta:
-    unsafe = (
-        delta.degraded or not _strictly_extractive_cloud_final(delta, request)
-    )
-    if not unsafe:
-        return delta
+    normalized = _normalize_healthy_cloud_delta(delta, request)
+    if normalized is not None:
+        return normalized
     fallback = _local_provisional_delta(
         request,
         retrieval_available=retrieval_available,
@@ -1280,76 +1328,118 @@ def _normalize_final_delta(
     )
 
 
-def _strictly_extractive_cloud_final(
+def _preserve_interrupted_visible_prefix(
     delta: GenerationDelta,
     request: GenerationRequest,
-) -> bool:
-    sources_by_id = {source.source_id: source for source in request.sources}
-    metadata_ids = delta.knowledge_source_ids
+    published_cloud_deltas: Sequence[SuggestionEvent],
+) -> GenerationDelta | None:
+    visible_prefixes = tuple(
+        suggestion
+        for suggestion in published_cloud_deltas
+        if suggestion.generation_origin is GenerationOrigin.CLOUD_STREAMING
+    )
+    has_complete_cloud_delta = any(
+        suggestion.generation_origin is GenerationOrigin.CLOUD_GROUNDED
+        for suggestion in published_cloud_deltas
+    )
     if (
-        not sources_by_id
-        or not delta.text.strip()
-        or not metadata_ids
-        or len(metadata_ids) != len(set(metadata_ids))
-        or any(identifier not in sources_by_id for identifier in metadata_ids)
+        len(visible_prefixes) != 1
+        or has_complete_cloud_delta
+        or delta.type != "final"
+        or delta.status != "generation_interrupted"
+        or delta.generation_origin != "local_grounding_fallback"
+        or not delta.degraded
+        or not delta.llm_attempted
+        or delta.llm_succeeded
+        or delta.knowledge_source_ids
         or delta.meeting_ref_ids
+        or delta.text != visible_prefixes[0].text
     ):
-        return False
+        return None
+    return GenerationDelta(
+        type="final",
+        request_id=request.request_id,
+        text=visible_prefixes[0].text,
+        knowledge_source_ids=(),
+        meeting_ref_ids=(),
+        degraded=True,
+        status="generation_interrupted",
+        generation_origin="local_grounding_fallback",
+        llm_attempted=True,
+        llm_succeeded=False,
+    )
 
-    exact_citations = tuple(_EVIDENCE_CITATION.findall(delta.text))
-    text_without_exact_citations = _EVIDENCE_CITATION.sub("", delta.text)
-    if (
-        not exact_citations
-        or any(identifier.startswith("M") for identifier in exact_citations)
-        or _CITATION_LIKE.search(text_without_exact_citations)
-        or set(exact_citations) != set(metadata_ids)
+
+def _normalize_healthy_cloud_delta(
+    delta: GenerationDelta,
+    request: GenerationRequest,
+) -> GenerationDelta | None:
+    allowed_sources = {source.source_id for source in request.sources}
+    allowed_meeting: set[str] = {recall.ref_id for recall in request.meeting_recalls}
+    streaming_prefix = delta.type == "delta" and delta.status == "streaming_prefix"
+    if streaming_prefix:
+        cleaned = sanitize_streaming_prefix(delta.text)
+    else:
+        cleaned = sanitize_citations(
+            delta.text,
+            allowed=allowed_sources,
+            allowed_meeting=allowed_meeting,
+        )
+        cleaned = " ".join(cleaned.split()).strip()
+    if cleaned is None:
+        return None
+    answer_end = cleaned.rstrip("\"'”’）)]")
+    healthy_streaming = (
+        streaming_prefix
+        and not delta.degraded
+        and delta.generation_origin == "cloud_streaming"
+        and delta.llm_attempted
+        and not delta.llm_succeeded
+        and not delta.knowledge_source_ids
+        and not delta.meeting_ref_ids
+    )
+    healthy_complete = (
+        not streaming_prefix
+        and not delta.degraded
+        and delta.generation_origin == "cloud_grounded"
+        and delta.llm_attempted
+        and delta.llm_succeeded
+        and answer_end.endswith(("。", "！", "？", ".", "!", "?"))
+    )
+    if any(character.isalnum() for character in cleaned) and (
+        healthy_streaming or healthy_complete
     ):
-        return False
-
-    normalized_text = _POST_SENTENCE_CITATIONS.sub(
-        lambda match: f" {match.group('cites').strip()}{match.group('punct')} ",
-        delta.text,
-    )
-    sentences = tuple(
-        sentence.strip()
-        for sentence in _ANSWER_SENTENCE_BOUNDARY.split(normalized_text)
-        if sentence.strip()
-    )
-    if not sentences:
-        return False
-    for sentence in sentences:
-        sentence_citations = tuple(_EVIDENCE_CITATION.findall(sentence))
-        body = _extractive_normalize(_EVIDENCE_CITATION.sub("", sentence))
-        if not sentence_citations or not body:
-            return False
-        for identifier in sentence_citations:
-            source = sources_by_id.get(identifier)
-            if source is None or not any(
-                body in _extractive_sentences(candidate)
-                for candidate in (source.title, source.content)
-                if candidate.strip()
-            ):
-                return False
-    return True
-
-
-def _extractive_normalize(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    normalized = normalized.translate(str.maketrans("，。；：！？", ",.;:!?"))
-    normalized = " ".join(normalized.split())
-    normalized = re.sub(r"\s+([,.;:!?，。；：！？])", r"\1", normalized)
-    normalized = normalized.strip()
-    if normalized and normalized[-1] not in ".!?":
-        normalized += "."
-    return normalized
-
-
-def _extractive_sentences(value: str) -> frozenset[str]:
-    return frozenset(
-        normalized
-        for sentence in _ANSWER_SENTENCE_BOUNDARY.split(value)
-        if (normalized := _extractive_normalize(sentence))
-    )
+        knowledge_ids = (
+            ()
+            if streaming_prefix
+            else tuple(
+                identifier
+                for identifier in ("S1", "S2", "S3", "S4", "S5")
+                if f"[{identifier}]" in cleaned
+            )
+        )
+        meeting_ids = (
+            ()
+            if streaming_prefix
+            else tuple(
+                identifier
+                for identifier in ("M1", "M2", "M3", "M4")
+                if f"[{identifier}]" in cleaned
+            )
+        )
+        return GenerationDelta(
+            type=delta.type,
+            request_id=request.request_id,
+            text=cleaned,
+            knowledge_source_ids=knowledge_ids,
+            meeting_ref_ids=meeting_ids,
+            degraded=False,
+            status=delta.status,
+            generation_origin=("cloud_streaming" if streaming_prefix else "cloud_grounded"),
+            llm_attempted=True,
+            llm_succeeded=not streaming_prefix,
+        )
+    return None
 
 
 def _bounded_excerpt(value: str, *, chinese: bool, limit: int = 240) -> str:

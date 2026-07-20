@@ -5,6 +5,34 @@ import XCTest
 @testable import CopilotAudio
 
 final class AudioCaptureCoordinatorTests: XCTestCase {
+    func testDisabledMicrophoneCaptureAllowsMeIngressWithoutOpeningAudioInput() async throws {
+        let capture = DisabledMicrophoneCapture()
+        let microphone = RealtimeIngressHandle.testing(
+            slotCount: 2,
+            bytesPerSlot: 16_384,
+            channel: .me
+        )
+
+        try await capture.start(ingress: microphone)
+        await capture.stop()
+    }
+
+    func testDisabledMicrophoneCaptureRejectsRemoteIngress() async throws {
+        let capture = DisabledMicrophoneCapture()
+        let remote = RealtimeIngressHandle.testing(
+            slotCount: 2,
+            bytesPerSlot: 16_384,
+            channel: .remote
+        )
+
+        do {
+            try await capture.start(ingress: remote)
+            XCTFail("disabled microphone must still enforce channel ownership")
+        } catch {
+            XCTAssertEqual(error as? MicrophoneCaptureError, .invalidIngressChannel)
+        }
+    }
+
     func testMicrophoneTapOnlyPushesBorrowedBufferIntoCRing() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
@@ -73,6 +101,94 @@ final class AudioCaptureCoordinatorTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(20))
         let countAfterPause = await recorder.events.count
         XCTAssertEqual(countAfterPause, 2)
+        await router.stop()
+    }
+
+    func testRouterStopThenStartBeginsNewSessionAtSequenceZero() async throws {
+        let remote = RealtimeIngressHandle.testing(
+            slotCount: 8,
+            bytesPerSlot: 16_384,
+            channel: .remote
+        )
+        let microphone = RealtimeIngressHandle.testing(
+            slotCount: 8,
+            bytesPerSlot: 16_384,
+            channel: .me
+        )
+        let recorder = RouterEventRecorder()
+        let router = AudioFrameRouter(
+            remoteIngress: remote,
+            microphoneIngress: microphone
+        ) { event in
+            await recorder.record(event)
+        }
+
+        await router.start()
+        try pushTwentyMilliseconds(to: remote, timestamp: 1_000_000_000)
+        guard await waitForEventCount(1, recorder: recorder) else {
+            XCTFail("timed out waiting for first-session frame")
+            await router.stop()
+            return
+        }
+        await router.stop()
+
+        await router.start()
+        try pushTwentyMilliseconds(to: remote, timestamp: 2_000_000_000)
+        guard await waitForEventCount(2, recorder: recorder) else {
+            XCTFail("timed out waiting for second-session frame")
+            await router.stop()
+            return
+        }
+
+        let frames = await recorder.events.compactMap { event -> AudioFrame? in
+            guard case let .frame(frame) = event else { return nil }
+            return frame
+        }
+        XCTAssertEqual(frames.map(\.sequence), [0, 0])
+        await router.stop()
+    }
+
+    func testRouterPauseThenResumePreservesSequence() async throws {
+        let remote = RealtimeIngressHandle.testing(
+            slotCount: 8,
+            bytesPerSlot: 16_384,
+            channel: .remote
+        )
+        let microphone = RealtimeIngressHandle.testing(
+            slotCount: 8,
+            bytesPerSlot: 16_384,
+            channel: .me
+        )
+        let recorder = RouterEventRecorder()
+        let router = AudioFrameRouter(
+            remoteIngress: remote,
+            microphoneIngress: microphone
+        ) { event in
+            await recorder.record(event)
+        }
+
+        await router.start()
+        try pushTwentyMilliseconds(to: remote, timestamp: 1_000_000_000)
+        guard await waitForEventCount(1, recorder: recorder) else {
+            XCTFail("timed out waiting for pre-pause frame")
+            await router.stop()
+            return
+        }
+        await router.pause()
+
+        await router.resume()
+        try pushTwentyMilliseconds(to: remote, timestamp: 2_000_000_000)
+        guard await waitForEventCount(2, recorder: recorder) else {
+            XCTFail("timed out waiting for post-resume frame")
+            await router.stop()
+            return
+        }
+
+        let frames = await recorder.events.compactMap { event -> AudioFrame? in
+            guard case let .frame(frame) = event else { return nil }
+            return frame
+        }
+        XCTAssertEqual(frames.map(\.sequence), [0, 1])
         await router.stop()
     }
 
@@ -195,6 +311,37 @@ final class AudioCaptureCoordinatorTests: XCTestCase {
         XCTAssertEqual(systemActions, ["start", "stop", "start"])
         XCTAssertEqual(microphoneActions, ["start", "stop", "start"])
         XCTAssertEqual(routerActions, ["start", "pause", "resume"])
+    }
+
+    func testCoordinatorStartsMicrophoneBeforeCreatingSystemTapAndStopsInReverseOrder() async throws {
+        let actions = CaptureLifecycleRecorder()
+        let coordinator = AudioCaptureCoordinator(
+            systemCapture: OrderedSystemCapture(actions: actions),
+            microphoneCapture: OrderedMicrophoneCapture(actions: actions),
+            router: RecordingAudioRouter(),
+            remoteIngress: RealtimeIngressHandle.testing(
+                slotCount: 8,
+                bytesPerSlot: 16_384,
+                channel: .remote
+            ),
+            microphoneIngress: RealtimeIngressHandle.testing(
+                slotCount: 8,
+                bytesPerSlot: 16_384,
+                channel: .me
+            ),
+            deviceMonitorFactory: { _ in RecordingDeviceMonitor() }
+        )
+
+        try await coordinator.start(scope: .allSystem(excluding: []))
+        await coordinator.stop()
+
+        let recorded = await actions.values
+        XCTAssertEqual(recorded, [
+            "microphone.start",
+            "system.start",
+            "system.stop",
+            "microphone.stop",
+        ])
     }
 
     func testThirtyDeviceTransitionsAreSerializedIntoSingleRebuilds() async throws {
@@ -327,6 +474,29 @@ private actor RecordingMicrophoneCapture: MicrophoneCapturing {
     var startCount: Int { actions.filter { $0 == "start" }.count }
     func start(ingress: RealtimeIngressHandle) async throws { actions.append("start") }
     func stop() async { actions.append("stop") }
+}
+
+private actor CaptureLifecycleRecorder {
+    private(set) var values: [String] = []
+    func append(_ value: String) { values.append(value) }
+}
+
+private actor OrderedSystemCapture: SystemAudioCapturing {
+    let actions: CaptureLifecycleRecorder
+    init(actions: CaptureLifecycleRecorder) { self.actions = actions }
+    func start(scope: CaptureScope, ingress: RealtimeIngressHandle) async throws {
+        await actions.append("system.start")
+    }
+    func stop() async { await actions.append("system.stop") }
+}
+
+private actor OrderedMicrophoneCapture: MicrophoneCapturing {
+    let actions: CaptureLifecycleRecorder
+    init(actions: CaptureLifecycleRecorder) { self.actions = actions }
+    func start(ingress: RealtimeIngressHandle) async throws {
+        await actions.append("microphone.start")
+    }
+    func stop() async { await actions.append("microphone.stop") }
 }
 
 private actor RecordingAudioRouter: AudioFrameRouting {

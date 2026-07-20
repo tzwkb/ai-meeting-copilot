@@ -118,20 +118,28 @@ class HybridRetriever:
                     gate_passed=cached.diagnostic.gate_passed,
                 )
                 return DiagnosticRetrievalResult(cached.refs, diagnostic)
-            candidate_limit = 20 if _reconciliation_complete(self._vector_store) else 50
+            dense_candidate_limit = 50
+            sparse_candidate_limit = (
+                20 if _reconciliation_complete(self._vector_store) else 50
+            )
             dense_hits = await self._vector_store.search_dense(
-                self._index_version, prepared.vector, candidate_limit
+                self._index_version, prepared.vector, dense_candidate_limit
             )
             dense = [hit for hit in dense_hits if _is_active(snapshot, hit)]
+            dense_by_id = _best_hits(dense)
             if self._mode == "dense":
                 selected_dense = [
                     hit for hit in dense if hit.score >= self._evidence_threshold
                 ][:5]
+                expanded = await self._expand_adjacent_children(
+                    [(hit, hit.score) for hit in selected_dense],
+                    dense_by_id,
+                )
                 return self._cache_success(
                     query_key,
                     [
-                        _source_ref(hit, hit.score, rank)
-                        for rank, hit in enumerate(selected_dense, 1)
+                        _source_ref(hit, score, rank)
+                        for rank, (hit, score) in enumerate(expanded, 1)
                     ],
                     query_sha256=query_sha256,
                     snapshot_sha256=snapshot_sha256,
@@ -141,7 +149,7 @@ class HybridRetriever:
             lexical = self._sparse_encoder.encode_query(prepared.text)
             sparse = _coerce_sparse(lexical)
             sparse_hits = await self._vector_store.search_sparse(
-                self._index_version, sparse, candidate_limit
+                self._index_version, sparse, sparse_candidate_limit
             )
             lexical_hits = [hit for hit in sparse_hits if _is_active(snapshot, hit)]
             by_id = _best_hits((*dense, *lexical_hits))
@@ -180,17 +188,66 @@ class HybridRetriever:
                 diagnostic_sparse_score = (
                     rejected.sparse_score if rejected is not None else None
                 )
+            expanded = await self._expand_adjacent_children(
+                [(hit, score) for hit, score, _sparse_score in selected],
+                dense_by_id,
+            )
             return self._cache_success(
                 query_key,
                 [
                     _source_ref(hit, score, rank)
-                    for rank, (hit, score, _sparse_score) in enumerate(selected, 1)
+                    for rank, (hit, score) in enumerate(expanded, 1)
                 ],
                 query_sha256=query_sha256,
                 snapshot_sha256=snapshot_sha256,
                 dense_top_score=diagnostic_dense_score,
                 sparse_top_score=diagnostic_sparse_score,
             )
+
+    async def _expand_adjacent_children(
+        self,
+        selected: Sequence[tuple[VectorHit, float]],
+        dense_by_id: Mapping[str, VectorHit],
+    ) -> list[tuple[VectorHit, float]]:
+        expanded: list[tuple[VectorHit, float]] = []
+        emitted: set[str] = set()
+        revisions: dict[str, object] = {}
+        for hit, score in selected:
+            if hit.chunk_id not in emitted:
+                expanded.append((hit, score))
+                emitted.add(hit.chunk_id)
+            if len(expanded) >= 5:
+                break
+            document_id = str(hit.payload.get("document_id", ""))
+            if not document_id:
+                continue
+            if document_id not in revisions:
+                revisions[document_id] = await self._index_state.active_revision(
+                    self._index_version,
+                    document_id,
+                )
+            revision = revisions[document_id]
+            chunk_ids = tuple(getattr(revision, "chunk_ids", ()))
+            if str(getattr(revision, "revision", "")) != str(
+                hit.payload.get("document_revision", "")
+            ):
+                continue
+            try:
+                position = chunk_ids.index(hit.chunk_id)
+            except ValueError:
+                continue
+            if position + 1 >= len(chunk_ids):
+                continue
+            neighbor = dense_by_id.get(chunk_ids[position + 1])
+            if (
+                neighbor is None
+                or neighbor.chunk_id in emitted
+                or not _is_adjacent_child(hit, neighbor)
+            ):
+                continue
+            expanded.append((neighbor, neighbor.score))
+            emitted.add(neighbor.chunk_id)
+        return expanded[:5]
 
     def _cache_success(
         self,
@@ -326,6 +383,25 @@ def _best_hits(hits: Sequence[VectorHit]) -> dict[str, VectorHit]:
         if current is None or hit.score > current.score:
             result[hit.chunk_id] = hit
     return result
+
+
+def _is_adjacent_child(parent: VectorHit, child: VectorHit) -> bool:
+    if (
+        child.payload.get("document_id") != parent.payload.get("document_id")
+        or child.payload.get("document_revision")
+        != parent.payload.get("document_revision")
+    ):
+        return False
+    parent_path = _heading_path(parent.payload)
+    child_path = _heading_path(child.payload)
+    return len(child_path) > len(parent_path) and child_path[: len(parent_path)] == parent_path
+
+
+def _heading_path(payload: Mapping[str, object]) -> tuple[str, ...]:
+    headings = payload.get("heading_path", ())
+    if not isinstance(headings, Sequence) or isinstance(headings, (str, bytes)):
+        return ()
+    return tuple(str(item) for item in headings)
 
 
 def _active_revisions(snapshot: object) -> Mapping[str, str]:
