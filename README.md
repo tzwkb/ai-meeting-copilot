@@ -1,46 +1,93 @@
 # AI Meeting Copilot
 
-macOS 本地会议问答助手：监听授权的会议音频，从本地 Markdown 知识库检索证据，并在界面中快速显示建议草稿。当前版本不会自动发言或发送消息。
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![macOS](https://img.shields.io/badge/macOS-14.2%2B-silver.svg)](https://www.apple.com/macos/)
+[![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
+[![Swift](https://img.shields.io/badge/Swift-6-orange.svg)](https://swift.org/)
 
-## 立即使用
+English | [中文](README_ZH.md)
 
-1. 双击 `MeetingCopilot-Debug.app`。
-2. 把知识资料放进 `我的知识库`，格式为 `.md`。
-3. 开始会议；纪要会自动保存到 `会议纪要`。
+**macOS-native meeting copilot.** Listens to authorized meeting audio, retrieves evidence from your local Markdown knowledge base, and displays suggestion drafts in an overlay — fast, private, and fully offline-capable. The current version does not auto-speak or send messages.
 
-App、知识库和纪要目录必须保持同级。当前 App 是绑定本机源码和 Python 环境的 Debug 版本，不适合复制到其他 Mac。
+## Why
 
-## 根目录速览
+Every meeting tool uploads your audio to the cloud. AI Meeting Copilot doesn't. ASR runs locally via whisper.cpp. Embeddings run locally via ONNX. Only the LLM call leaves your machine — and you bring your own API key (DeepSeek, OpenAI-compatible). Raw audio never touches disk.
 
-| 项目 | 用途 |
+## Quick Start
+
+1. Double-click `MeetingCopilot-Debug.app`.
+2. Drop your Markdown knowledge files into `我的知识库/`.
+3. Start a meeting — minutes auto-save to `会议纪要/`.
+
+The app, knowledge base, and minutes directories must stay at the same level. The current Debug build is tied to your local source tree and Python environment; it is not portable to other Macs.
+
+## Directory Map
+
+| Directory | Purpose |
 |---|---|
-| `MeetingCopilot-Debug.app` | 当前可直接打开的 macOS App |
-| `我的知识库/` | 用户导入的 Markdown 事实源 |
-| `会议纪要/` | 自动保存的会议 Markdown |
-| `native/` | Swift/macOS 界面、音频采集与 App 测试 |
-| `python-service/` | 转写、检索、Qdrant、LLM 和纪要服务 |
-| `artifacts/` | 本地 ASR 与 embedding 模型，运行必需 |
-| `config/` | 当前 Debug 运行配置和配置 schema |
-| `contracts/` | Swift 与 Python 之间的 IPC 协议 |
-| `scripts/` | 构建、模型、验证和开发脚本 |
-| `benchmarks/` | 测试配置、fixture、schema 与基准工具 |
-| `packaging/` | 打包、模型和运行时锁定信息 |
-| `docs/` | 架构、运行手册、限制、计划和验证证据 |
+| `MeetingCopilot-Debug.app` | Runnable macOS app (Debug build) |
+| `我的知识库/` | User-supplied Markdown knowledge sources |
+| `会议纪要/` | Auto-saved meeting minutes |
+| `native/` | Swift/macOS UI, audio capture, app tests |
+| `python-service/` | ASR, retrieval, Qdrant, LLM, and minutes |
+| `artifacts/` | Local ASR & embedding models (required at runtime) |
+| `config/` | Debug runtime profiles and schema |
+| `contracts/` | Swift ↔ Python IPC protocol spec |
+| `scripts/` | Build, model fetch, validation, and dev tooling |
+| `benchmarks/` | CI benchmark configs, fixtures, schemas |
+| `packaging/` | Release manifests and model lockfiles |
+| `docs/` | Architecture, runbook, limitations, design history, reports |
 
-完整目录说明及知识库导入方法见 [`docs/目录说明与知识库导入.md`](docs/目录说明与知识库导入.md)。
+Full directory guide and knowledge base setup: [`docs/目录说明与知识库导入.md`](docs/目录说明与知识库导入.md).
 
-## 开发入口
+## Architecture
+
+```
+macOS App (SwiftUI)
+├─ Core Audio Tap → system audio
+├─ Microphone capture (context only)
+├─ Global hotkey + overlay window
+└─ Local process manager
+        ↕ 127.0.0.1 WebSocket (random token)
+Python Service
+├─ ASR (whisper.cpp large-v3-turbo, Metal/CoreML)
+├─ Markdown watcher + incremental indexing
+├─ Embedding (multilingual-e5-small, ONNX)
+├─ Qdrant (local, hybrid dense + sparse)
+├─ LLM (DeepSeek / OpenAI-compatible, streaming)
+└─ Auto-save meeting Markdown (5s atomic writes)
+```
+
+p95 suggestion latency target: ≤ 2 seconds from sentence end.
+
+## Dev Quickstart
 
 ```bash
 cd python-service
 uv sync --frozen --group dev
-uv run pytest
+uv run pytest                    # 1428 tests
 ```
 
-Swift Package 测试：
+Swift Package tests:
 
 ```bash
 swift test --package-path native/Packages/MeetingCopilotKit
 ```
 
-详细运行和发布状态见 [`docs/runbook.md`](docs/runbook.md) 与 [`docs/limitations.md`](docs/limitations.md)。
+Full runbook: [`docs/runbook.md`](docs/runbook.md). Known limitations: [`docs/limitations.md`](docs/limitations.md).
+
+## Privacy
+
+- Raw audio: never saved to disk
+- ASR + embeddings: fully local (whisper.cpp, ONNX)
+- LLM: BYOK — your DeepSeek/OpenAI key, your billing
+- Meeting minutes: auto-saved locally, under your control
+- Credentials: macOS Keychain (release mode)
+
+## Status
+
+Debug build. macOS 14.2+ Apple Silicon only. Under active development.
+
+## License
+
+GNU AGPL v3 — see [LICENSE](LICENSE).
