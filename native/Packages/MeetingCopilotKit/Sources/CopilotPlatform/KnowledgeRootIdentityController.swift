@@ -136,8 +136,15 @@ public struct SecurityScopedKnowledgeRootBookmarker: KnowledgeRootBookmarking {
     public init() {}
 
     public func create(for url: URL) throws -> Data {
-        try url.bookmarkData(
+        if let scoped = try? url.bookmarkData(
             options: .withSecurityScope,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            return scoped
+        }
+        return try url.bookmarkData(
+            options: [],
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
@@ -145,9 +152,18 @@ public struct SecurityScopedKnowledgeRootBookmarker: KnowledgeRootBookmarking {
 
     public func resolve(_ data: Data) throws -> (url: URL, stale: Bool) {
         var stale = false
-        let url = try URL(
+        if let url = try? URL(
             resolvingBookmarkData: data,
             options: [.withSecurityScope, .withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ) {
+            return (url, stale)
+        }
+        stale = false
+        let url = try URL(
+            resolvingBookmarkData: data,
+            options: .withoutUI,
             relativeTo: nil,
             bookmarkDataIsStale: &stale
         )

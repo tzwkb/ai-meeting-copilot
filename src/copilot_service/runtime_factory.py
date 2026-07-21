@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -121,12 +122,14 @@ class _KnowledgeRuntime:
         watcher: _StartupWatcher,
         *,
         max_pending_paths: int = 4096,
+        watcher_ready_timeout: float = 5.0,
     ) -> None:
         if max_pending_paths <= 0:
             raise ValueError("startup watcher buffer must be positive")
         self._indexer = indexer
         self._watcher = watcher
         self._max_pending_paths = max_pending_paths
+        self._watcher_ready_timeout = watcher_ready_timeout
         self._stop_event = asyncio.Event()
         self._state_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
@@ -167,6 +170,7 @@ class _KnowledgeRuntime:
             name="knowledge-change-watcher",
         )
         self._watch_task = watch_task
+        completed = False
         try:
             await self._wait_for_watcher_ready(watch_task)
             result = await self._scan_while_watching(watch_task)
@@ -196,19 +200,28 @@ class _KnowledgeRuntime:
             if watch_task.done():
                 await self._raise_stopped_watcher(watch_task)
             self._ready = True
-            await watch_task
-            if not self._closed:
-                raise RuntimeError("knowledge watcher stopped unexpectedly")
+            completed = True
+            # Initial scan finished. Return now and leave `watch_task` running
+            # in the background to provide live reload until aclose() stops it.
+            # Awaiting `watch_task` here would block forever (the watcher loops
+            # until cancelled), which previously deadlocked `copilot listen`.
             return result
         finally:
-            self._stop_event.set()
-            if not watch_task.done():
-                watch_task.cancel()
-            await asyncio.gather(watch_task, return_exceptions=True)
-            if self._watch_task is watch_task:
-                self._watch_task = None
-            if self._lifecycle_task is current:
-                self._lifecycle_task = None
+            self._lifecycle_task = None
+            if completed:
+                # Success: the initial scan returned above. Leave `watch_task`
+                # running for live reload until aclose() stops it. Do NOT cancel
+                # it here, and do NOT return from finally (that would clobber
+                # the IndexScanResult returned by the try block).
+                pass
+            else:
+                # Scan failed or was closed before completion: tear it down.
+                self._stop_event.set()
+                if not watch_task.done():
+                    watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
+                if self._watch_task is watch_task:
+                    self._watch_task = None
 
     async def aclose(self) -> None:
         async with self._close_lock:
@@ -221,6 +234,10 @@ class _KnowledgeRuntime:
             if lifecycle is not None and lifecycle is not asyncio.current_task():
                 lifecycle.cancel()
                 await asyncio.gather(lifecycle, return_exceptions=True)
+            watch = self._watch_task
+            if watch is not None and not watch.done():
+                watch.cancel()
+                await asyncio.gather(watch, return_exceptions=True)
             await self._indexer.aclose()
 
     async def _watch_changes(self) -> None:
@@ -265,11 +282,20 @@ class _KnowledgeRuntime:
         try:
             done, _ = await asyncio.wait(
                 {ready_task, watch_task},
+                timeout=self._watcher_ready_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if watch_task in done:
                 await self._raise_stopped_watcher(watch_task)
-            await ready_task
+            if ready_task in done:
+                return
+            print(
+                f"warning: knowledge watcher not ready after "
+                f"{self._watcher_ready_timeout:0.0f}s; continuing without "
+                f"live reload",
+                file=sys.stderr,
+                flush=True,
+            )
         finally:
             if not ready_task.done():
                 ready_task.cancel()

@@ -1067,7 +1067,7 @@ async def prepare_candidates(lock_path: Path, artifact_root: Path) -> None:
         downloaded = await _download_wheels(wheels, wheel_root)
         for wheel, record in zip(downloaded, wheels, strict=True):
             _extract_wheel(wheel, files_root / record["package"])
-        repository_root = Path(__file__).resolve().parents[4]
+        repository_root = Path(__file__).resolve().parents[3]
         audit = subprocess.run(
             [
                 "bash",

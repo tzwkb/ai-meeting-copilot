@@ -1413,16 +1413,15 @@ final class MeetingRuntimeController {
             beginAccessing(selection.canonicalURL)
             defaults.set(selection.bookmarkData, forKey: DefaultsKey.knowledgeBookmark)
         }
-        if outputURL == nil,
-           let bookmark = try? roots.outputRoot.bookmarkData(
-                options: .withSecurityScope,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-           ) {
+        if outputURL == nil {
             outputURL = roots.outputRoot
             outputRootPath = roots.outputRoot.path
+            if let bookmark = try? roots.outputRoot.bookmarkData(
+                options: [], includingResourceValuesForKeys: nil, relativeTo: nil
+            ) {
+                defaults.set(bookmark, forKey: DefaultsKey.outputBookmark)
+            }
             beginAccessing(roots.outputRoot)
-            defaults.set(bookmark, forKey: DefaultsKey.outputBookmark)
         }
         refreshStartAvailability()
     }
@@ -1583,9 +1582,18 @@ final class MeetingRuntimeController {
 
     private static func resolveBookmark(_ data: Data) -> (url: URL, stale: Bool)? {
         var stale = false
-        guard let url = try? URL(
+        if let url = try? URL(
             resolvingBookmarkData: data,
             options: [.withSecurityScope, .withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ).resolvingSymlinksInPath().standardizedFileURL {
+            return (url, stale)
+        }
+        stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: .withoutUI,
             relativeTo: nil,
             bookmarkDataIsStale: &stale
         ).resolvingSymlinksInPath().standardizedFileURL else { return nil }

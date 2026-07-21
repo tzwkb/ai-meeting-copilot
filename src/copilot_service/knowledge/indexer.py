@@ -647,15 +647,23 @@ class KnowledgeIndexer:
             if (
                 previous is not None
                 and previous.revision == loaded.normalized.revision
+                and previous.chunk_ids
             ):
-                self._phase = "ready"
-                return IndexPathResult(
-                    relative_path=relative.value,
-                    action="unchanged",
-                    document_id=doc_id,
-                    revision=previous.revision,
-                    indexed_chunks=len(previous.chunk_ids),
-                )
+                try:
+                    existing = await self._vector_store.retrieve(
+                        self.index_version, (previous.chunk_ids[0],)
+                    )
+                except Exception:
+                    existing = ()
+                if existing:
+                    self._phase = "ready"
+                    return IndexPathResult(
+                        relative_path=relative.value,
+                        action="unchanged",
+                        document_id=doc_id,
+                        revision=previous.revision,
+                        indexed_chunks=len(previous.chunk_ids),
+                    )
             try:
                 chunks = await asyncio.to_thread(
                     chunk_document, loaded, self._embedding_provider
