@@ -160,9 +160,11 @@ final class AudioCaptureCoordinatorTests: XCTestCase {
             channel: .me
         )
         let recorder = RouterEventRecorder()
+        let replayBuffer = AudioReplayBuffer()
         let router = AudioFrameRouter(
             remoteIngress: remote,
-            microphoneIngress: microphone
+            microphoneIngress: microphone,
+            replayBuffer: replayBuffer
         ) { event in
             await recorder.record(event)
         }
@@ -175,6 +177,12 @@ final class AudioCaptureCoordinatorTests: XCTestCase {
             return
         }
         await router.pause()
+        let replayAfterPause = await replayBuffer.frames(after: nil)
+        XCTAssertEqual(
+            replayAfterPause.map(\.sequence),
+            [0],
+            "pause must preserve unacknowledged audio until checkpoint succeeds"
+        )
 
         await router.resume()
         try pushTwentyMilliseconds(to: remote, timestamp: 2_000_000_000)
@@ -190,6 +198,8 @@ final class AudioCaptureCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(frames.map(\.sequence), [0, 1])
         await router.stop()
+        let replayAfterStop = await replayBuffer.frames(after: nil)
+        XCTAssertTrue(replayAfterStop.isEmpty)
     }
 
     func testRingOverrunEmitsResetBeforeMarkedPostGapFrame() async throws {

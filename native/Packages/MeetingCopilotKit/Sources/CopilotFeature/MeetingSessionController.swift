@@ -115,9 +115,9 @@ public final class MeetingSessionController {
             throw MeetingSessionError.invalidTransition(from: state, operation: "pause")
         }
         await capture.pause()
-        await capture.clearReplay()
         do {
             try await service.pauseInputAndCheckpoint()
+            await capture.clearReplay()
             state = .paused
         } catch {
             state = .storageError(code: normalizedCode(error, fallback: "checkpoint_failed"))
@@ -148,13 +148,11 @@ public final class MeetingSessionController {
         }
         state = .ending
         await capture.pause()
-        await capture.clearReplay()
         do {
             try await finishBeforeDeadline()
             await capture.stop()
             state = .idle
         } catch {
-            await capture.stop()
             state = .storageError(code: normalizedCode(error, fallback: "meeting_finalize_failed"))
             throw error
         }

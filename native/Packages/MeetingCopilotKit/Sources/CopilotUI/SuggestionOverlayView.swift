@@ -1,7 +1,6 @@
 import SwiftUI
 
 public struct SuggestionOverlayView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let model: SuggestionOverlayModel
 
     public init(model: SuggestionOverlayModel) {
@@ -9,18 +8,8 @@ public struct SuggestionOverlayView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            CompactSuggestionCard(model: model)
-            if model.isExpanded {
-                ScrollView(.vertical) {
-                    ExpandedSuggestionDetail(model: model)
-                }
-                .accessibilityIdentifier("suggestion-details-scroll")
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
+        CompactSuggestionCard(model: model)
         .opacity(model.opacity)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.isExpanded)
         .padding(16)
         .frame(minWidth: 420, idealWidth: 520, maxWidth: 720)
         .background(Color.clear)

@@ -22,7 +22,7 @@
           "required": ["provider", "model_id", "revision", "runtime_variant", "first_usable_partial_p95_ms", "endpoint_silence_ms", "minimum_speech_ms", "confidence_threshold", "reset_policy"],
           "properties": {
             "provider": {"const": "whisper-cpp"},
-            "model_id": {"const": "whisper-large-v3-turbo-q5_0"},
+            "model_id": {"const": "whisper-large-v3-turbo"},
             "revision": {"type": "string", "pattern": "^[0-9a-f]{40,64}$"},
             "runtime_variant": {"const": "metal"},
             "first_usable_partial_p95_ms": {"type": "null"},

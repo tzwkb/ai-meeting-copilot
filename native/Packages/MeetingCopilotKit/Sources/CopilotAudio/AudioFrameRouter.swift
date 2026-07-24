@@ -56,7 +56,7 @@ public actor AudioFrameRouter: AudioFrameRouting {
     }
 
     public func pause() async {
-        await stopWorker(clearState: true)
+        await stopWorker(clearState: false)
     }
 
     public func resume() async {

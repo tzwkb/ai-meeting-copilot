@@ -26,6 +26,7 @@ APP_NAME = "MeetingCopilot-Debug.app"
 MARKER_KEY = "AIMeetingCopilotDebugRepositoryRootV1"
 AUDIO_CAPTURE_USAGE = "Capture meeting audio for live suggestions."
 MICROPHONE_USAGE = "Capture your microphone as meeting context."
+MICROPHONE_ENTITLEMENT = "com.apple.security.device.audio-input"
 RENAME_SWAP = 0x00000002
 RUNTIME_PROBE_TIMEOUT_SECONDS = 30.0
 XATTR_TIMEOUT_SECONDS = 30.0
@@ -563,6 +564,14 @@ def update_plist(path: Path, runtime_root: Path) -> None:
         plistlib.dump(info, destination)
 
 
+def validate_audio_input_entitlements(path: Path) -> None:
+    validate_regular_file(path)
+    with path.open("rb") as source:
+        entitlements = plistlib.load(source)
+    if entitlements != {MICROPHONE_ENTITLEMENT: True}:
+        raise PackageError
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -651,13 +660,26 @@ def _prepare_staged_app(
     runtime_root: Path,
     expected_identity: DirectoryIdentity,
 ) -> None:
+    entitlements = repository_root / "native/Config/MeetingCopilot.entitlements"
+    validate_audio_input_entitlements(entitlements)
     run(["/usr/bin/ditto", str(source_app), str(staged_app)])
     if _directory_identity(staged_app) != expected_identity:
         raise PackageError
     update_plist(staged_app / "Contents/Info.plist", runtime_root.resolve())
     _strip_extended_attributes(staged_app)
     _scan_entry_names(staged_app)
-    run(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(staged_app)])
+    run(
+        [
+            "/usr/bin/codesign",
+            "--force",
+            "--deep",
+            "--sign",
+            "-",
+            "--entitlements",
+            str(entitlements),
+            str(staged_app),
+        ]
+    )
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(staged_app)])
     _validate_extended_attributes(staged_app)
     before_scan = _attest_app(staged_app, expected_identity)

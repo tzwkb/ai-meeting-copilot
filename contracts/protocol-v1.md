@@ -5,6 +5,12 @@ Protocol version 1 is the only supported wire version. WebSocket clients use Ori
 <ephemeral-session-token>`. Authentication tokens and provider credentials are never written to
 fixtures, logs, checkpoints, or control messages.
 
+The 2026-07-24 bundled app/service revision adds an atomic question-assembly extension to
+`retrieval_status`, `suggestion_delta`, and `suggestion_final`. The extension is deliberately
+optional at the schema level so existing canonical fixtures remain valid, but older strict
+decoders reject events carrying the new declared fields. Therefore the native app and embedded
+Python service MUST be built and deployed together; mixed old/new binaries are unsupported.
+
 ## Binary audio frame
 
 Each binary WebSocket message is one 32-byte big-endian header followed by exactly 640 payload
@@ -59,8 +65,17 @@ consumed. A later `started` event MUST replace the current request and logically
 previous request immediately; consumers MUST NOT wait for transport or provider cancellation.
 Every retrieval status (`started`, `complete`, or `unavailable`) MUST carry a present, non-empty
 string `request_id`; missing, null, and empty values are invalid.
+Question-aware retrieval and suggestion events MAY additionally carry the complete tuple
+`assembly_id`, `assembly_revision`, and `assembled_question`. Supplying only part of that tuple is
+invalid. `assembly_id` is a non-empty string of at most 128 characters,
+`assembly_revision` is a positive integer, and `assembled_question` is non-empty UTF-8 text of at
+most 4096 characters. When a `started` event carries the tuple, consumers MUST establish both its
+request ID and its assembly ID/revision as current.
 Only `suggestion_delta` and `suggestion_final` events whose `session_id` equals the active capture
 epoch and whose `request_id` exactly equals the current request may reach or update the overlay.
+If assembly provenance is present, the event's assembly ID and revision MUST also equal the
+current assembly established by `retrieval_status`; an older revision is discarded even if its
+request ID is replayed.
 Events with a stale or unknown request ID, or with a different session ID, MUST be discarded before
 any UI mutation even when cancellation of the older transport operation is delayed.
 
@@ -135,10 +150,10 @@ Lifecycle `operation_id` is 1-64 ASCII characters matching
 | `audio_reset_ack` | exact echoed `reset_id`, `session_id`, `resume_from_sequence` |
 | `checkpoint` | `meeting_id`, `ledger_generation`, optional four typed cursors, optional lifecycle `operation_id` |
 | `checkpoint_restored` | effective persisted `meeting_id`, generation, and optional four typed cursors |
-| `transcript_partial` / `transcript_final` | common identity fields, `channel`, start/end sequences, capture start/end ns, `text`, `language`, `confidence` |
-| `retrieval_status` | `request_id`, `status`, `knowledge_source_ids` |
+| `transcript_partial` / `transcript_final` | common identity fields, `channel`, start/end sequences, capture start/end ns, `text`, `language`, `confidence`, optional `interrupts_current_request` (omitted means `true`) |
+| `retrieval_status` | `request_id`, `status`, `knowledge_source_ids`; optional all-or-none `assembly_id`, `assembly_revision`, `assembled_question` |
 | `evidence_detail` | `request_id`, `index_version`, ordered trusted `sources` (`S1`–`S5`) |
-| `suggestion_delta` / `suggestion_final` | common identity fields, `text`, `evidence_status`, `knowledge_source_ids`, `meeting_refs`, `degraded`, `end_sequence` |
+| `suggestion_delta` / `suggestion_final` | common identity fields, `text`, `evidence_status`, `knowledge_source_ids`, `meeting_refs`, `degraded`, `end_sequence`; optional all-or-none `assembly_id`, `assembly_revision`, `assembled_question` |
 | `degraded` | `component`, `reason`, `recoverable` |
 | `error` | `code`, `message`, `retryable` |
 
@@ -146,6 +161,10 @@ Transcript and suggestion common identity fields are `protocol_version`, `type`,
 `utterance_id`, `revision`, `request_id`, and `service_emitted_monotonic_ns`.
 Health `status` is exactly `operational` or `degraded`. Retrieval `status` is exactly `started`,
 `complete`, or `unavailable`; unknown values are rejected in both languages.
+
+The assembly tuple is authoritative for UI question text, revision gating, and durable suggestion
+history. Raw transcript events remain separate audit records and are not rewritten or combined.
+Only the latest sealed assembly revision is eligible for final suggestion persistence.
 
 On recovery, Python emits `checkpoint_restored` before accepting replay. Replay suppression applies
 only when a persisted cursor's `session_id` matches the replay frame epoch. An

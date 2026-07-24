@@ -188,16 +188,25 @@ Authorized source-debug Attempt 27 produced the following content-free gate resu
 | Runtime validation / release eligibility | `provisional_unvalidated` / `false` |
 
 This is source-debug diagnostic evidence, not release evidence. The current Swift package suite
-passes 197 tests with zero failures; Xcode `build-for-testing` and Release build pass. The current
-app-hosted run still does not execute UI test cases: `MeetingCopilotUITests-Runner` starts, then exits
-65 after 65.72 seconds with `Timed out while enabling automation mode`; xcresult records 0 passed and
-one runner initialization failure. The Xcode test result is unresolved, not passed. This snapshot
-does not claim signed/notarized packaging, a clean-machine run, or an authorized platform matrix.
-The corrected strict two-hour deterministic soak passed separately: `7200.233576` sampled seconds,
-`7201.218548` wall-clock seconds, 242/242 samples, 5/5 warmups, 240/240 workload turns, native/service
-RSS slopes `0.003770` / `0.040026 MiB/min`, zero queue growth, zero orphan connections, and attested
-service exit/cleanup. Because that workload is `fake=true`, it is release-soak eligible but never
-release-latency eligible.
+passes 325 tests with zero failures, the Xcode App unit suite passes 57 tests, and the locally signed
+UI automation suite passes 10/10 tests. Xcode `build-for-testing` and Debug build pass. Local
+`Sign to Run Locally` is only sufficient for this machine's automation session; this snapshot does
+not claim Release signing/notarization, a clean-machine run, or an authorized platform matrix.
+
+The corrected strict two-hour deterministic soak passed on an earlier code snapshot:
+`7200.233576` sampled seconds, `7201.218548` wall-clock seconds, 242/242 samples, 5/5 warmups,
+240/240 workload turns, native/service RSS slopes `0.003770` / `0.040026 MiB/min`, zero queue growth,
+zero orphan connections, and attested service exit/cleanup. Because that workload is `fake=true`,
+it is release-soak eligible for that earlier snapshot but never release-latency eligible.
+
+The immediately preceding question-assembly build completed a time-boxed 15-minute persistent smoke:
+`900.171969` sampled seconds, `900.621375` wall-clock seconds, 32/32 samples, 5/5 warmups,
+30/30 workload turns, native/service RSS slopes `0.014951` / `0.061340 MiB/min`, zero queue growth,
+zero orphan connections, and attested service exit/cleanup. It is `passed_smoke` with
+`release_soak_eligible=false`. The later `max_span` change from 12 to 30 seconds passed 1,513 Python
+tests, including the public-human 26-second question, plus a packaged-App launch/quit smoke. The
+earlier 15-minute result is not relabeled as current-version soak evidence, and neither result
+replaces the current-version two-hour gate.
 
 The real gate uses the private, hash-bound audio and knowledge contract in
 `docs/validation/real-endpoint-fixture-contract.md`. Manifest labels alone are

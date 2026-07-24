@@ -1,5 +1,10 @@
 # AI Meeting Copilot runbook
 
+Canonical architecture: the Swift macOS App owns meeting state and supervises exactly one Python
+Service for ASR, RAG, LLM generation, and autosave. The Codex Skill, `bin/copilot`, Finder
+double-click, and `启动会议助手.command` are control-plane entry points to the same App; none is an
+independent meeting runtime or Python `listen`/`serve`/`ask` pipeline.
+
 Immediate-use status: the supplied Debug App is usable on the current development Mac by opening it
 directly from the repository root. It launches from a private Debug runtime copy under Application
 Support so macOS does not need broad Desktop-folder access. This is a source-backed Debug workflow,
@@ -9,11 +14,13 @@ smoke stops at `bundled service missing`; no signed/notarized clean-machine rele
 
 ## Source development (Debug only)
 
-Source launch is an explicit opt-in. Set
-`AI_MEETING_COPILOT_REPOSITORY_ROOT=/absolute/path/to/repository` in the app's Debug launch
-environment; the app does not infer a source checkout from build paths. The service must be launched
-with the checked-in Debug/source profile and must report `provisional_unvalidated`. Settings shows an
-orange development-runtime banner while this profile is active.
+Source launch is an explicit opt-in. A packaged local Debug App uses its signed Info.plist marker as
+the authoritative staged-runtime root, so Finder and Skill launches cannot diverge because of a
+stale launchd environment value. An unmarked Xcode Debug build may instead use
+`AI_MEETING_COPILOT_REPOSITORY_ROOT=/absolute/path/to/repository` in its launch environment; the app
+does not infer a source checkout from build paths. The service must be launched with the checked-in
+Debug/source profile and must report `provisional_unvalidated`. Settings shows an orange
+development-runtime banner while this profile is active.
 
 The directly opened Debug App does not read executable code or model artifacts from the Desktop
 checkout. `scripts/dev/stage-local-debug-runtime.py` copies the selected Python environment,
@@ -55,7 +62,9 @@ App plus Data Protection Keychain before distribution. The project-specific cust
 been deleted; the user default Keychain and search list are login-only. Do not reset or alter the
 login Keychain.
 
-The checked-in Debug profile selects Whisper.cpp `large-v3-turbo-q5_0` on Metal, the locked
+The checked-in Debug profile selects the unquantized Whisper.cpp `large-v3-turbo` on Metal with
+five-way beam search and a bounded terminology prompt derived locally from Markdown filenames,
+headings, and technical identifiers. It also selects the locked
 `intfloat/multilingual-e5-small` ONNX artifact, and `qdrant-client-local`. Whisper buffers 20-ms
 frames in memory and performs transcription once at endpoint or explicit flush; the selected
 endpoint-silence setting is 500 ms. This is intended to avoid splitting the measured T10 fixture at
@@ -77,11 +86,14 @@ they do not establish formal ASR quality, retrieval quality, or a real 1-2 secon
 
 ## Immediate use on the current development Mac
 
-1. In the repository root, double-click `MeetingCopilot-Debug.app`. Its `Info.plist` points to the
-   current Mac's private Debug runtime copy in Application Support, so Finder launch can start the
-   local service without a shell launcher or Desktop-folder permission.
-2. In Settings, select a Markdown Knowledge Root. The repository's `我的知识库` directory can be used
-   as a starting point.
+1. In the repository root, either double-click `MeetingCopilot-Debug.app`, run
+   `bin/copilot start`, run `启动会议助手.command`, or ask Codex to “start the meeting copilot.” Each
+   method opens or focuses that same App. The launchers do not kill a running instance or begin
+   recording. Its `Info.plist` points to the current Mac's private Debug runtime copy in Application
+   Support, so Finder launch can start the local service without Desktop-folder permission.
+2. In Settings, select one Markdown Knowledge Root. The repository's `我的知识库` directory can hold
+   multiple topic/project subdirectories; the single supervised Service watches and incrementally
+   indexes all Markdown below that root into the root's local index.
 3. Select a separate meeting-output directory, such as the repository's `会议纪要`; do not place output
    under the Knowledge Root.
 4. Manually allow microphone and system-audio recording permissions when macOS asks.
@@ -123,10 +135,14 @@ frames, because capture remains inactive until acceptance.
 
 ## Meetings
 
+- “Start the meeting copilot” opens or focuses the App. Recording begins only after the App's
+  **Start** action; pause, resume, and end continue through the App's existing state machine.
 - Start capture manually after confirming the meeting is authorized.
 - Use pause/resume when the meeting context should stop or continue.
 - Use the language shortcut to cycle Auto, Chinese, and English output.
-- Use force-generate from the current stable or final transcript. A stable partial is available only with an ASR adapter that actually emits streaming partials; the selected Whisper.cpp profile generates at endpoint/flush.
+- The meeting overlay has no visible `Regenerate` button. The `⌘↵` shortcut may retry the latest
+  completed remote utterance; the selected Whisper.cpp profile still creates its first answer
+  automatically at endpoint/flush.
 - The first visible response may be a bounded cloud-streaming prefix ending in `…`. It carries no
   citations and is replaced by the first complete answer. Half numbers, unfinished English words,
   Markdown markers, and incomplete citation tokens are not shown. If the stream fails after a
@@ -174,7 +190,11 @@ stored only in the selected Markdown output after autosave.
 | `storage_write_failed` | Check the selected meeting-output directory and available space. |
 | `llm_timeout` | Keep the extractive fallback; verify network/provider availability. |
 
-## Current source-debug evidence
+## Historical source-debug evidence (not current verification)
+
+The figures below were captured before the 2026-07-22 single-entry architecture restoration and
+are retained only as a baseline. They do not certify the current tree; the full verification gates
+must be rerun after implementation changes.
 
 The fresh local-file real-endpoint runtime smoke completed 100/100 measured turns with complete,
 non-degraded suggestions within two seconds, `260.730958 ms` p50, and `841.292667 ms` p95. Initial
@@ -184,10 +204,10 @@ protocol anomalies were all zero. The report is `passed_provisional_real_endpoin
 `launch_mode=source_debug`, `runtime_validation_status=provisional_unvalidated`, and
 `release_eligible=false`. This approximately seven-minute run is runtime-smoke evidence only.
 
-Fresh regression results on this tree are Python `1264 passed / 7 skipped / 2 warnings`, Ruff clean,
-strict mypy over 95 source files, an unchanged valid uv lock with 127 packages, Swift `283 passed /
-0 failed`, passing Xcode Debug `build-for-testing`, passing Xcode Release build, and passing
-`git diff --check`.
+An earlier baseline recorded Python `1264 passed / 7 skipped / 2 warnings`, Ruff clean, strict mypy
+over 95 source files, a valid uv lock with 127 packages, Swift `283 passed / 0 failed`, Xcode Debug
+`build-for-testing`, an Xcode Release build, and `git diff --check`. Those gates were not rerun for
+this documentation update.
 
 No current-tree two-hour soak was run because immediate Debug use was prioritized. The older strict
 two-hour fake-workload soak remains historical evidence only: 7200.234 sampled seconds, 242/242

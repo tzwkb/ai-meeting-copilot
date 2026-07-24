@@ -15,18 +15,22 @@ Every meeting tool uploads your audio to the cloud. AI Meeting Copilot doesn't. 
 
 ## Quick Start
 
-1. Double-click `MeetingCopilot-Debug.app`.
-2. Drop your Markdown knowledge files into `我的知识库/`.
-3. Start a meeting — minutes auto-save to `会议纪要/`.
+1. Double-click `MeetingCopilot-Debug.app`, run `启动会议助手.command`, or ask Codex to “start the meeting copilot.”
+2. Organize your Markdown knowledge files under `我的知识库/`; each subdirectory may represent a separate subject or project library.
+3. Click **Start** in the app — minutes auto-save to `会议纪要/`.
 
 The app, knowledge base, and minutes directories must stay at the same level. The current Debug build is tied to your local source tree and Python environment; it is not portable to other Macs.
+
+All three launch paths open or focus the same `MeetingCopilot-Debug.app`. The Skill and `bin/copilot` are control-plane launch and diagnostic helpers; they do not run a separate `listen`, `serve`, `ask`, Qdrant, or audio pipeline, and they never start recording without the app's **Start** action.
 
 ## Directory Map
 
 | Directory | Purpose |
 |---|---|
 | `MeetingCopilot-Debug.app` | Runnable macOS app (Debug build) |
-| `我的知识库/` | User-supplied Markdown knowledge sources |
+| `bin/copilot` | Safe Skill/terminal launcher and read-only diagnostics |
+| `启动会议助手.command` | Finder launcher that delegates to `bin/copilot start` |
+| `我的知识库/` | User-supplied Markdown knowledge sources, including multiple sublibraries |
 | `会议纪要/` | Auto-saved meeting minutes |
 | `native/` | Swift/macOS UI, audio capture, app tests |
 | `python-service/` | ASR, retrieval, Qdrant, LLM, and minutes |
@@ -43,15 +47,18 @@ Full directory guide and knowledge base setup: [`docs/目录说明与知识库�
 ## Architecture
 
 ```
-macOS App (SwiftUI)
+Codex Skill / double-click / 启动会议助手.command
+└─ Control plane: validate, launch, focus, diagnose
+        ↓ opens the same app
+macOS App (SwiftUI, sole session owner)
 ├─ Core Audio Tap → system audio
-├─ Microphone capture (context only)
+├─ Near-end microphone speech (silence hallucinations and remote bleed filtered; context only)
 ├─ Global hotkey + overlay window
-└─ Local process manager
+└─ Supervises one local Python Service
         ↕ 127.0.0.1 WebSocket (random token)
-Python Service
+Python Service (sole data-plane runtime)
 ├─ ASR (whisper.cpp large-v3-turbo, Metal/CoreML)
-├─ Markdown watcher + incremental indexing
+├─ One Markdown watcher + incremental indexing for all sublibraries
 ├─ Embedding (multilingual-e5-small, ONNX)
 ├─ Qdrant (local, hybrid dense + sparse)
 ├─ LLM (DeepSeek / OpenAI-compatible, streaming)
@@ -65,7 +72,7 @@ p95 suggestion latency target: ≤ 2 seconds from sentence end.
 ```bash
 cd python-service
 uv sync --frozen --group dev
-uv run pytest                    # 1428 tests
+uv run pytest                    # full Python suite
 ```
 
 Swift Package tests:

@@ -19,7 +19,6 @@ public struct SettingsView: View {
                         .monospacedDigit()
                         .frame(width: 44, alignment: .trailing)
                 }
-                Toggle("Show expanded evidence", isOn: expanded)
             }
             Section("Answer language") {
                 Picker("Language", selection: language) {
@@ -30,14 +29,14 @@ public struct SettingsView: View {
                 .pickerStyle(.segmented)
             }
             Section("Shortcuts") {
-                shortcut("Force draft", keys: "⌘↵", id: "forceGenerate")
+                shortcut("Regenerate answer", keys: "⌘↵", id: "forceGenerate")
                 shortcut("Cycle language", keys: "⌘⇧L", id: "cycleLanguage")
                 shortcut("Show or hide", keys: "⌘⇧M", id: "toggleOverlay")
                 shortcut("Pause or resume", keys: "⌘⇧P", id: "pauseResume")
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 420)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding()
     }
 
@@ -46,10 +45,6 @@ public struct SettingsView: View {
             get: { model.opacity },
             set: { model.opacity = min(1, max(0.65, $0)) }
         )
-    }
-
-    private var expanded: Binding<Bool> {
-        Binding(get: { model.isExpanded }, set: { model.isExpanded = $0 })
     }
 
     private var language: Binding<AnswerLanguage> {

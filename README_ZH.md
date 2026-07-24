@@ -15,18 +15,22 @@
 
 ## 立即使用
 
-1. 双击 `MeetingCopilot-Debug.app`。
-2. 把知识资料放进 `我的知识库`，格式为 `.md`。
-3. 开始会议——纪要自动保存到 `会议纪要/`。
+1. 双击 `MeetingCopilot-Debug.app`、运行 `启动会议助手.command`，或对 Codex 说“启动会议助手”。
+2. 把 `.md` 知识资料放进 `我的知识库/`；每个子文件夹可以作为一个主题或项目子库。
+3. 在 App 内点击 **Start**——纪要自动保存到 `会议纪要/`。
 
 App、知识库和纪要目录必须保持同级。当前 App 是绑定本机源码和 Python 环境的 Debug 版本，不适合复制到其他 Mac。
+
+三种启动方式都只会打开或聚焦同一个 `MeetingCopilot-Debug.app`。Skill 和 `bin/copilot` 只是控制面的启动、检查与排障入口；它们不会另起 `listen`、`serve`、`ask`、Qdrant 或音频链路，也不会绕过 App 的 **Start** 操作自行录音。
 
 ## 目录速览
 
 | 目录 | 用途 |
 |---|---|
 | `MeetingCopilot-Debug.app` | 当前可直接打开的 macOS App |
-| `我的知识库/` | 用户导入的 Markdown 事实源 |
+| `bin/copilot` | Skill/终端共用的安全启动与只读诊断入口 |
+| `启动会议助手.command` | Finder 启动入口，只委托给 `bin/copilot start` |
+| `我的知识库/` | 用户导入的 Markdown 事实源，可包含多个子库 |
 | `会议纪要/` | 自动保存的会议 Markdown |
 | `native/` | Swift/macOS 界面、音频采集与 App 测试 |
 | `python-service/` | 转写、检索、Qdrant、LLM 和纪要服务 |
@@ -43,15 +47,18 @@ App、知识库和纪要目录必须保持同级。当前 App 是绑定本机源
 ## 架构
 
 ```
-macOS App (SwiftUI)
+Codex Skill / 双击 App / 启动会议助手.command
+└─ 控制面：校验、启动、聚焦、排障
+        ↓ 打开同一个 App
+macOS App（SwiftUI，会话唯一所有者）
 ├─ Core Audio Tap → 系统音频
-├─ 麦克风采集（仅做上下文，不触发回复）
+├─ 麦克风近端语音（过滤静音幻觉与对方串音，仅做上下文）
 ├─ 全局快捷键 + 悬浮建议窗
-└─ 本地进程管理
+└─ 监督唯一的本地 Python Service
         ↕ 127.0.0.1 WebSocket（随机令牌）
-Python 服务
+Python Service（唯一数据面运行时）
 ├─ ASR（whisper.cpp large-v3-turbo，Metal/CoreML 加速）
-├─ Markdown 文件监控 + 增量索引
+├─ 一个 Markdown 监控器统一增量索引所有子库
 ├─ Embedding（multilingual-e5-small，ONNX）
 ├─ Qdrant（本地持久化，混合稠密 + 稀疏检索）
 ├─ LLM（DeepSeek / OpenAI-compatible，流式输出）
@@ -65,7 +72,7 @@ Python 服务
 ```bash
 cd python-service
 uv sync --frozen --group dev
-uv run pytest                    # 1428 条测试
+uv run pytest                    # Python 全量测试
 ```
 
 Swift Package 测试：

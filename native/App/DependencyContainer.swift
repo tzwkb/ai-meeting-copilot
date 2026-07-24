@@ -108,6 +108,7 @@ final class DependencyContainer {
                 completeSentences: [
                     "First, freeze the shared terminology and assign an accountable owner to every locale, then validate the highest-risk languages against product screenshots, voice-over timing, legal requirements, and customer-support workflows before approving any regional release wave.",
                     "Second, publish a staged rollout calendar with explicit entry and exit criteria, tested rollback instructions, daily risk reviews, named escalation contacts, and a final go-or-no-go checkpoint that records every unresolved dependency for leadership.",
+                    "Third, send a concise owner-by-owner action list so every stakeholder can respond without opening the expanded evidence panel.",
                 ],
                 evidenceStatus: .grounded,
                 externalSources: [ExternalKnowledgeSnippet(
@@ -116,6 +117,40 @@ final class DependencyContainer {
                     heading: "Compact overflow fixture",
                     text: "Launch-only deterministic evidence."
                 )]
+            )
+        case "conversation-history":
+            var transcript: [TranscriptSnippet] = []
+            var history: [QuestionAnswerTurn] = []
+            for index in 1...12 {
+                let remoteOrder = index * 3 - 2
+                let answerOrder = index * 3 - 1
+                let meOrder = index * 3
+                let question = "Question \(index): What changed since the last checkpoint?"
+                transcript.append(TranscriptSnippet(
+                    id: "fixture-remote-\(index)",
+                    timestampLabel: String(format: "10:00:%02d", remoteOrder),
+                    timelineSortKey: UInt64(remoteOrder),
+                    channel: .remote,
+                    text: question
+                ))
+                history.append(QuestionAnswerTurn(
+                    id: "fixture-turn-\(index)",
+                    question: question,
+                    answer: "Answer \(index): Confirm the owner, risk, dependency, and next checkpoint.",
+                    answerTimestampLabel: String(format: "10:00:%02d", answerOrder),
+                    answerTimelineSortKey: UInt64(answerOrder)
+                ))
+                transcript.append(TranscriptSnippet(
+                    id: "fixture-me-\(index)",
+                    timestampLabel: String(format: "10:00:%02d", meOrder),
+                    timelineSortKey: UInt64(meOrder),
+                    channel: .me,
+                    text: "I will confirm the owner and follow up."
+                ))
+            }
+            state = SuggestionState(
+                transcript: transcript,
+                conversationHistory: history
             )
         case "degraded":
             state = SuggestionState(
@@ -148,7 +183,8 @@ final class DependencyContainer {
         }
         let controlStatus: MeetingControlStatus
         switch selectedState {
-        case "compact-overflow": controlStatus = .active
+        case "active-empty", "compact-overflow", "conversation-history", "no-evidence":
+            controlStatus = .active
         case "starting": controlStatus = .starting
         default: controlStatus = .idle
         }

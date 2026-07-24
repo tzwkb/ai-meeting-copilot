@@ -7,7 +7,7 @@
     "protocol_version": 1,
     "asr": {
       "provider": "whisper-cpp",
-      "model_id": "whisper-large-v3-turbo-q5_0",
+      "model_id": "whisper-large-v3-turbo",
       "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
       "runtime_variant": "metal",
       "first_usable_partial_p95_ms": null,
@@ -35,12 +35,12 @@
   },
   "artifacts": {
     "asr_model_manifest": {
-      "path": "artifacts/asr/whisper-cpp/models/q5_0/artifact-manifest.json",
-      "sha256": "1d6f255133f6c2c9ac01fc0e6f8f7f9fdb5ff7ce67f9fcebb9ac8194cdf823ff"
+      "path": "artifacts/asr/whisper-cpp/models/f16/artifact-manifest.json",
+      "sha256": "cf1eb9d4d7e5ebf3711d6db06bbaadc061b133c9253509608c196872586bc098"
     },
     "asr_runtime_manifest": {
       "path": "artifacts/asr/whisper-cpp/runtime/libwhisper/artifact-manifest.json",
-      "sha256": "cb6ffd6d7f55388a50198db115589cefee8c08d0e536806d59fe505558bb2df6",
+      "sha256": "e45b1014f64b022d5e871911628e1294c2fd2317609aa0d2fca143438a9f501d",
       "source_revision": "a8d002cfd879315632a579e73f0148d06959de36"
     },
     "embedding_model_manifest": {

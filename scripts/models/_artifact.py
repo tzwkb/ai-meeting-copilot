@@ -280,6 +280,11 @@ def whisper_runtime_recipe(
         ),
         "WHISPER_BUILD_EXAMPLES": values["WHISPER_BUILD_EXAMPLES"] == "ON",
         "WHISPER_BUILD_TESTS": values["WHISPER_BUILD_TESTS"] == "ON",
+        "bridge_sampling_strategy": "beam_search",
+        "bridge_beam_size": 5,
+        "bridge_no_context": True,
+        "bridge_single_segment": True,
+        "bridge_initial_prompt_schema": "knowledge-terminology-v1",
         "source_revision": source_revision,
     }
 
@@ -294,6 +299,37 @@ def _whisper_runtime_files(runtime_root: Path) -> dict[str, Path]:
     return files
 
 
+def package_whisper_runtime(
+    lock_path: Path,
+    *,
+    runtime_root: Path,
+    cmake_cache: Path,
+    variant: Literal["metal", "coreml"],
+    output: Path,
+    project_root: Path,
+) -> None:
+    source = load_lock(lock_path)["sources"]["whisper_cpp"]
+    recipe = whisper_runtime_recipe(
+        cmake_cache,
+        variant=variant,
+        source_revision=source["revision"],
+    )
+    write_artifact(
+        output,
+        role="runtime_code",
+        artifact_id=(
+            "whisper-cpp-runtime"
+            if variant == "metal"
+            else "whisper-cpp-runtime-coreml"
+        ),
+        source_revision=source["revision"],
+        recipe=recipe,
+        files=_whisper_runtime_files(runtime_root),
+        license_value=source["license"],
+        project_root=project_root,
+    )
+
+
 def package_whisper(
     lock_path: Path,
     metal_runtime_root: Path,
@@ -305,7 +341,6 @@ def package_whisper(
 ) -> None:
     lock = load_lock(lock_path)["sources"]
     source = lock["whisper_cpp"]
-    model = lock["whisper_large_v3_turbo_q5_0"]
     if metal_runtime_root.resolve(strict=True) == coreml_runtime_root.resolve(strict=True):
         raise ValueError("whisper runtime roots must be distinct")
     metal_recipe = whisper_runtime_recipe(
@@ -340,17 +375,61 @@ def package_whisper(
         license_value=source["license"],
         project_root=project_root,
     )
+    package_whisper_model(
+        lock_path,
+        model_key="whisper_large_v3_turbo_q5_0",
+        output=output,
+        project_root=project_root,
+    )
+    package_whisper_model(
+        lock_path,
+        model_key="whisper_large_v3_turbo",
+        output=output,
+        project_root=project_root,
+    )
+
+
+_WHISPER_MODEL_PACKAGES = {
+    "whisper_large_v3_turbo_q5_0": {
+        "directory": "q5_0",
+        "artifact_id": "whisper-large-v3-turbo-q5-0",
+        "quantization": "Q5_0",
+        "runtime_path": "whisper-model/ggml-large-v3-turbo-q5_0.bin",
+    },
+    "whisper_large_v3_turbo": {
+        "directory": "f16",
+        "artifact_id": "whisper-large-v3-turbo-f16",
+        "quantization": "F16",
+        "runtime_path": "whisper-model/ggml-large-v3-turbo.bin",
+    },
+}
+
+
+def package_whisper_model(
+    lock_path: Path,
+    *,
+    model_key: str,
+    output: Path,
+    project_root: Path,
+) -> None:
+    package = _WHISPER_MODEL_PACKAGES.get(model_key)
+    if package is None:
+        raise ValueError("unsupported whisper model package")
+    model = load_lock(lock_path)["sources"][model_key]
     temporary = Path(tempfile.mkdtemp(prefix="meeting-copilot-whisper-model-"))
     try:
         model_path = temporary / model["file"]["path"]
         download_verified(model["file"], model["repository"], model["revision"], model_path)
         write_artifact(
-            output / "models/q5_0",
+            output / "models" / package["directory"],
             role="model_data",
-            artifact_id="whisper-large-v3-turbo-q5-0",
+            artifact_id=package["artifact_id"],
             source_revision=model["revision"],
-            recipe={"quantization": "Q5_0", "source_revision": model["revision"]},
-            files={"whisper-model/ggml-large-v3-turbo-q5_0.bin": model_path},
+            recipe={
+                "quantization": package["quantization"],
+                "source_revision": model["revision"],
+            },
+            files={package["runtime_path"]: model_path},
             license_value=model["license"],
             project_root=project_root,
         )
@@ -369,16 +448,49 @@ def main() -> int:
     whisper.add_argument("--coreml-cmake-cache", type=Path, required=True)
     whisper.add_argument("--output", type=Path, required=True)
     whisper.add_argument("--project-root", type=Path, required=True)
-    args = parser.parse_args()
-    package_whisper(
-        args.lock,
-        args.metal_runtime_root,
-        args.metal_cmake_cache,
-        args.coreml_runtime_root,
-        args.coreml_cmake_cache,
-        args.output,
-        args.project_root,
+    model = subcommands.add_parser("package-whisper-model")
+    model.add_argument("--lock", type=Path, required=True)
+    model.add_argument(
+        "--model-key",
+        choices=sorted(_WHISPER_MODEL_PACKAGES),
+        required=True,
     )
+    model.add_argument("--output", type=Path, required=True)
+    model.add_argument("--project-root", type=Path, required=True)
+    runtime = subcommands.add_parser("package-whisper-runtime")
+    runtime.add_argument("--lock", type=Path, required=True)
+    runtime.add_argument("--runtime-root", type=Path, required=True)
+    runtime.add_argument("--cmake-cache", type=Path, required=True)
+    runtime.add_argument("--variant", choices=("metal", "coreml"), required=True)
+    runtime.add_argument("--output", type=Path, required=True)
+    runtime.add_argument("--project-root", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "package-whisper":
+        package_whisper(
+            args.lock,
+            args.metal_runtime_root,
+            args.metal_cmake_cache,
+            args.coreml_runtime_root,
+            args.coreml_cmake_cache,
+            args.output,
+            args.project_root,
+        )
+    elif args.command == "package-whisper-model":
+        package_whisper_model(
+            args.lock,
+            model_key=args.model_key,
+            output=args.output,
+            project_root=args.project_root,
+        )
+    else:
+        package_whisper_runtime(
+            args.lock,
+            runtime_root=args.runtime_root,
+            cmake_cache=args.cmake_cache,
+            variant=args.variant,
+            output=args.output,
+            project_root=args.project_root,
+        )
     return 0
 
 

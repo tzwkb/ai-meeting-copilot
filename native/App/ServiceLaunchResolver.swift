@@ -13,10 +13,10 @@ enum MeetingServiceLaunchResolver {
         bundled: () throws -> ServiceLaunchSpec = { try .bundled() }
     ) throws -> ServiceLaunchSpec {
 #if DEBUG
-        if let root = nonEmpty(environment[environmentKey]) {
+        if let root = nonEmpty(infoDictionary[infoDictionaryKey] as? String) {
             return try .source(repositoryRoot: sourceRoot(root))
         }
-        if let root = nonEmpty(infoDictionary[infoDictionaryKey] as? String) {
+        if let root = nonEmpty(environment[environmentKey]) {
             return try .source(repositoryRoot: sourceRoot(root))
         }
 #endif

@@ -3,6 +3,47 @@ import CopilotCore
 import XCTest
 
 final class SuggestionReducerTests: XCTestCase {
+    func testIdleStateDoesNotClaimKnowledgeEvidenceIsMissing() {
+        let state = SuggestionState()
+
+        XCTAssertFalse(state.hasVisibleSuggestion)
+        XCTAssertFalse(state.showsNoKnowledgeWarning)
+    }
+
+    func testDraftWithoutExternalSourcesShowsNoKnowledgeWarning() {
+        let state = SuggestionState(suggestion: "Answer from general model knowledge.")
+
+        XCTAssertTrue(state.hasVisibleSuggestion)
+        XCTAssertTrue(state.showsNoKnowledgeWarning)
+    }
+
+    func testGroundedDraftDoesNotShowNoKnowledgeWarning() {
+        let state = SuggestionState(
+            suggestion: "Grounded answer [S1].",
+            evidenceStatus: .grounded,
+            externalSources: [source(.s1)]
+        )
+
+        XCTAssertTrue(state.hasVisibleSuggestion)
+        XCTAssertFalse(state.showsNoKnowledgeWarning)
+    }
+
+    func testProcessingNewUtteranceDoesNotMislabelRetainedDraft() {
+        var state = SuggestionState(
+            currentRequestID: "r1",
+            suggestion: "Previous grounded answer [S1].",
+            evidenceStatus: .grounded,
+            externalSources: [source(.s1)]
+        )
+
+        SuggestionReducer.reduce(&state, .remoteSpeechStarted)
+        SuggestionReducer.reduce(&state, .requestStarted(requestID: "r2"))
+
+        XCTAssertEqual(state.suggestion, "Previous grounded answer [S1].")
+        XCTAssertTrue(state.processingNewUtterance)
+        XCTAssertFalse(state.showsNoKnowledgeWarning)
+    }
+
     func testOnlyCurrentRequestCanMutateSuggestion() {
         var state = SuggestionState(currentRequestID: "r2")
         SuggestionReducer.reduce(&state, .suggestionFinal(event(requestID: "r1", text: "stale")))
@@ -18,7 +59,7 @@ final class SuggestionReducerTests: XCTestCase {
     }
 
     func testMeetingOnlyEvidenceDoesNotCountAsExternalKnowledge() {
-        var state = SuggestionState(currentRequestID: "r1")
+        var state = SuggestionState(currentRequestID: "r1", suggestion: "Meeting-only draft")
         let meeting = MeetingContextSnippet(
             id: .m1,
             timestampLabel: "00:12",
@@ -98,7 +139,7 @@ final class SuggestionReducerTests: XCTestCase {
         XCTAssertEqual(state.completeSentences, ["Ship Friday after review [S1]."])
     }
 
-    func testStreamingPrefixDoesNotExposeUnreferencedRetrievalSources() {
+    func testStreamingPrefixDoesNotExposeSourcesOrPrematureNoEvidenceWarning() {
         let sources = [source(.s1), source(.s2)]
         var state = SuggestionState(currentRequestID: "r1")
         SuggestionReducer.reduce(
@@ -115,7 +156,7 @@ final class SuggestionReducerTests: XCTestCase {
         )))
 
         XCTAssertTrue(state.externalSources.isEmpty)
-        XCTAssertTrue(state.showsNoKnowledgeWarning)
+        XCTAssertFalse(state.showsNoKnowledgeWarning)
     }
 
     func testCompleteDeltaAndFinalRestoreOnlyTheirReferencedRetrievalSources() {
@@ -171,20 +212,266 @@ final class SuggestionReducerTests: XCTestCase {
         XCTAssertEqual(state.transcript, [remote, me])
     }
 
+    func testFinalSuggestionsAppendPersistentQuestionAnswerTurns() {
+        var state = SuggestionState()
+
+        SuggestionReducer.reduce(&state, .transcriptFinal("What is the rollout plan?"))
+        SuggestionReducer.reduce(&state, .requestStarted(requestID: "r1"))
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(requestID: "r1", text: "Ship in two stages."))
+        )
+        SuggestionReducer.reduce(&state, .transcriptFinal("Who owns the second stage?"))
+        SuggestionReducer.reduce(&state, .requestStarted(requestID: "r2"))
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(requestID: "r2", text: "The localization lead."))
+        )
+
+        XCTAssertEqual(state.conversationHistory, [
+            QuestionAnswerTurn(
+                id: "r1:1",
+                question: "What is the rollout plan?",
+                answer: "Ship in two stages."
+            ),
+            QuestionAnswerTurn(
+                id: "r2:1",
+                question: "Who owns the second stage?",
+                answer: "The localization lead."
+            ),
+        ])
+    }
+
+    func testFinalUsesItsTriggerTranscriptWhenLaterNoiseArrives() {
+        let sessionID = UUID()
+        let triggerID = "\(sessionID.uuidString):remote:1:10:1"
+        var state = SuggestionState(currentRequestID: "r1")
+        SuggestionReducer.reduce(
+            &state,
+            .transcriptLine(TranscriptSnippet(
+                id: triggerID,
+                timestampLabel: "10:00:01",
+                channel: .remote,
+                text: "When would you use group rank?"
+            ))
+        )
+        SuggestionReducer.reduce(
+            &state,
+            .transcriptLine(TranscriptSnippet(
+                id: "\(sessionID.uuidString):remote:20:25:1",
+                timestampLabel: "10:00:02",
+                channel: .remote,
+                text: "Shh."
+            ))
+        )
+
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(
+                sessionID: sessionID,
+                utteranceID: "remote:1:10",
+                requestID: "r1",
+                text: "Use it to rank within comparable groups."
+            ))
+        )
+
+        XCTAssertEqual(
+            state.conversationHistory.first?.question,
+            "When would you use group rank?"
+        )
+    }
+
+    func testTimestampedFinalStoresAnswerTimelineMetadata() {
+        var state = SuggestionState()
+        SuggestionReducer.reduce(
+            &state,
+            .transcriptLine(TranscriptSnippet(
+                id: "remote-1",
+                timestampLabel: "10:00:01",
+                timelineSortKey: 5,
+                channel: .remote,
+                text: "What is the rollout plan?"
+            ))
+        )
+        SuggestionReducer.reduce(&state, .requestStarted(requestID: "r1"))
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinalReceived(
+                event(requestID: "r1", text: "Ship in two stages."),
+                timestampLabel: "10:00:02"
+            )
+        )
+
+        XCTAssertEqual(state.conversationHistory.count, 1)
+        XCTAssertEqual(
+            state.conversationHistory[0].answerTimestampLabel,
+            "10:00:02"
+        )
+        XCTAssertEqual(state.conversationHistory[0].answerTimelineSortKey, 10)
+    }
+
+    func testReplayedFinalUpdatesItsTurnWithoutDuplicatingHistory() {
+        var state = SuggestionState()
+        SuggestionReducer.reduce(&state, .transcriptFinal("What changed?"))
+        SuggestionReducer.reduce(&state, .requestStarted(requestID: "r1"))
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(requestID: "r1", text: "First answer."))
+        )
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(requestID: "r1", text: "Corrected answer."))
+        )
+
+        XCTAssertEqual(state.conversationHistory.count, 1)
+        XCTAssertEqual(state.conversationHistory[0].answer, "Corrected answer.")
+    }
+
+    func testNewRevisionOfSameAssemblyRemovesSupersededAnswerAndHistory() {
+        var state = SuggestionState()
+        SuggestionReducer.reduce(
+            &state,
+            .questionAssembled(
+                requestID: "r1",
+                assemblyID: "assembly-1",
+                revision: 1,
+                text: "How do you mine Alpha"
+            )
+        )
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(
+                requestID: "r1",
+                text: "Incomplete answer.",
+                assemblyID: "assembly-1",
+                assemblyRevision: 1,
+                assembledQuestion: "How do you mine Alpha"
+            ))
+        )
+        XCTAssertEqual(state.conversationHistory.count, 1)
+
+        SuggestionReducer.reduce(
+            &state,
+            .questionAssembled(
+                requestID: "r2",
+                assemblyID: "assembly-1",
+                revision: 2,
+                text: "How do you mine Alpha\nfrom data selection through submission"
+            )
+        )
+
+        XCTAssertNil(state.suggestion)
+        XCTAssertTrue(state.conversationHistory.isEmpty)
+        XCTAssertEqual(
+            state.lastRemoteFinal,
+            "How do you mine Alpha\nfrom data selection through submission"
+        )
+
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(
+                requestID: "r2",
+                text: "Complete workflow.",
+                assemblyID: "assembly-1",
+                assemblyRevision: 2,
+                assembledQuestion: "How do you mine Alpha\nfrom data selection through submission"
+            ))
+        )
+
+        XCTAssertEqual(state.conversationHistory.count, 1)
+        XCTAssertEqual(state.conversationHistory[0].id, "assembly-1")
+        XCTAssertEqual(
+            state.conversationHistory[0].question,
+            "How do you mine Alpha\nfrom data selection through submission"
+        )
+        XCTAssertEqual(state.conversationHistory[0].answer, "Complete workflow.")
+    }
+
+    func testStaleAssemblyRevisionCannotMutateCurrentRequest() {
+        var state = SuggestionState()
+        SuggestionReducer.reduce(
+            &state,
+            .questionAssembled(
+                requestID: "r2",
+                assemblyID: "assembly-1",
+                revision: 2,
+                text: "Complete question"
+            )
+        )
+
+        SuggestionReducer.reduce(
+            &state,
+            .suggestionFinal(event(
+                requestID: "r2",
+                text: "Stale answer",
+                assemblyID: "assembly-1",
+                assemblyRevision: 1,
+                assembledQuestion: "Fragment"
+            ))
+        )
+
+        XCTAssertNil(state.suggestion)
+        XCTAssertTrue(state.conversationHistory.isEmpty)
+    }
+
+    func testStaleQuestionAssemblyCannotReplaceCurrentRequestGate() {
+        var state = SuggestionState()
+        SuggestionReducer.reduce(
+            &state,
+            .questionAssembled(
+                requestID: "r2",
+                assemblyID: "assembly-1",
+                revision: 2,
+                text: "Complete question"
+            )
+        )
+
+        SuggestionReducer.reduce(
+            &state,
+            .questionAssembled(
+                requestID: "r1",
+                assemblyID: "assembly-1",
+                revision: 1,
+                text: "Fragment"
+            )
+        )
+
+        XCTAssertEqual(state.currentRequestID, "r2")
+        XCTAssertEqual(state.activeAssemblyRevision, 2)
+        XCTAssertEqual(state.lastRemoteFinal, "Complete question")
+    }
+
+    func testStartingANewMeetingClearsConversationHistory() {
+        var state = SuggestionState(
+            conversationHistory: [
+                QuestionAnswerTurn(id: "r1:1", question: "Old?", answer: "Old."),
+            ]
+        )
+
+        SuggestionReducer.reduce(&state, .cleared)
+
+        XCTAssertTrue(state.conversationHistory.isEmpty)
+    }
+
     private func event(
         type: String = "suggestion_final",
+        sessionID: UUID = UUID(),
+        utteranceID: String = "u1",
         requestID: String,
         text: String,
         degraded: Bool = false,
         evidenceStatus: EvidenceStatus = .noKnowledgeEvidence,
         knowledgeSourceIDs: [KnowledgeSourceID] = [],
         generationOrigin: GenerationOrigin = .cloudGrounded,
-        llmSucceeded: Bool = true
+        llmSucceeded: Bool = true,
+        assemblyID: String? = nil,
+        assemblyRevision: UInt64? = nil,
+        assembledQuestion: String? = nil
     ) -> SuggestionEvent {
         SuggestionEvent.v1(
             type: type,
-            sessionID: UUID(),
-            utteranceID: "u1",
+            sessionID: sessionID,
+            utteranceID: utteranceID,
             revision: 1,
             requestID: requestID,
             serviceEmittedMonotonicNanos: 10,
@@ -194,7 +481,10 @@ final class SuggestionReducerTests: XCTestCase {
             degraded: degraded,
             generationOrigin: generationOrigin,
             llmSucceeded: llmSucceeded,
-            endSequence: 12
+            endSequence: 12,
+            assemblyID: assemblyID,
+            assemblyRevision: assemblyRevision,
+            assembledQuestion: assembledQuestion
         )
     }
 

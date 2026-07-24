@@ -12,6 +12,50 @@ public enum MeetingControlStatus: String, Equatable, Sendable {
     case error
 }
 
+public enum ConversationTimelineSpeaker: String, Equatable, Sendable {
+    case remote
+    case me
+    case ai
+
+    public var label: String {
+        switch self {
+        case .remote: "THEM"
+        case .me: "ME"
+        case .ai: "AI"
+        }
+    }
+
+    fileprivate var tieBreakPriority: Int {
+        switch self {
+        case .remote: 0
+        case .me: 1
+        case .ai: 2
+        }
+    }
+}
+
+public struct ConversationTimelineItem: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let timestampLabel: String
+    public let timelineSortKey: UInt64
+    public let speaker: ConversationTimelineSpeaker
+    public let text: String
+
+    public init(
+        id: String,
+        timestampLabel: String,
+        timelineSortKey: UInt64,
+        speaker: ConversationTimelineSpeaker,
+        text: String
+    ) {
+        self.id = id
+        self.timestampLabel = timestampLabel
+        self.timelineSortKey = timelineSortKey
+        self.speaker = speaker
+        self.text = text
+    }
+}
+
 public struct ExpansionStateActionRegistration: Hashable, Sendable {
     fileprivate let id: UUID
 
@@ -81,6 +125,34 @@ public final class SuggestionOverlayModel {
         return displayedAnswerLines.joined(separator: "\n")
     }
 
+    public var conversationTimeline: [ConversationTimelineItem] {
+        let transcriptItems = state.transcript.map { line in
+            ConversationTimelineItem(
+                id: "transcript:\(line.id)",
+                timestampLabel: line.timestampLabel,
+                timelineSortKey: line.timelineSortKey,
+                speaker: line.channel == .remote ? .remote : .me,
+                text: line.text
+            )
+        }
+        let answerItems = state.conversationHistory.map { turn in
+            ConversationTimelineItem(
+                id: "answer:\(turn.id)",
+                timestampLabel: turn.answerTimestampLabel,
+                timelineSortKey: turn.answerTimelineSortKey,
+                speaker: .ai,
+                text: turn.answer
+            )
+        }
+        return (transcriptItems + answerItems).sorted(by: Self.timelineOrder)
+    }
+
+    public var canRegenerateAnswer: Bool {
+        controlStatus == .active
+            && state.hasVisibleSuggestion
+            && !state.processingNewUtterance
+    }
+
     public func send(_ action: SuggestionAction) {
         SuggestionReducer.reduce(&state, action)
     }
@@ -120,8 +192,9 @@ public final class SuggestionOverlayModel {
     }
 
     public func startMeeting() {
-        guard canStartMeeting else { return }
-        startAction?()
+        guard canStartMeeting, let startAction else { return }
+        send(.cleared)
+        startAction()
     }
     public func pauseOrResumeMeeting() { pauseResumeAction?() }
     public func endMeeting() { endAction?() }
@@ -132,5 +205,26 @@ public final class SuggestionOverlayModel {
         } else {
             send(.languageChanged(language))
         }
+    }
+
+    private static func timelineOrder(
+        _ lhs: ConversationTimelineItem,
+        _ rhs: ConversationTimelineItem
+    ) -> Bool {
+        if lhs.timelineSortKey > 0, rhs.timelineSortKey > 0,
+           lhs.timelineSortKey != rhs.timelineSortKey {
+            return lhs.timelineSortKey < rhs.timelineSortKey
+        }
+        if !lhs.timestampLabel.isEmpty, !rhs.timestampLabel.isEmpty,
+           lhs.timestampLabel != rhs.timestampLabel {
+            return lhs.timestampLabel < rhs.timestampLabel
+        }
+        if (lhs.timelineSortKey > 0) != (rhs.timelineSortKey > 0) {
+            return lhs.timelineSortKey > 0
+        }
+        if lhs.speaker.tieBreakPriority != rhs.speaker.tieBreakPriority {
+            return lhs.speaker.tieBreakPriority < rhs.speaker.tieBreakPriority
+        }
+        return lhs.id < rhs.id
     }
 }

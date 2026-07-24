@@ -10,12 +10,48 @@ import Foundation
 import Observation
 
 private let credentialService = "com.tzwkb.meetingcopilot"
+private let llmCredentialReferenceID = "primary-llm"
+
+enum ProviderConfigurationSaveState: Equatable {
+    case saved
+    case unsaved
+    case saving
+    case invalid
+    case failed
+}
+
+private actor ProviderCredentialPersistence {
+    private let store: CredentialStore
+
+    init(store: CredentialStore) {
+        self.store = store
+    }
+
+    func save(_ value: Data, for reference: CredentialReference) throws {
+        var secret = value
+        defer { secret.resetBytes(in: 0..<secret.count) }
+        try store.save(secret, for: reference)
+    }
+
+    func delete(_ reference: CredentialReference) throws {
+        try store.delete(reference)
+    }
+}
 
 private func defaultMeetingCredentialStore() -> CredentialStore {
 #if DEBUG
-    let reference = CredentialReference(service: credentialService, account: "deepseek")
+    let reference = CredentialReference(
+        service: credentialService,
+        account: llmCredentialReferenceID
+    )
+    let currentURL = LocalCredentialFileBackend.defaultLLMURL()
+    let legacyURL = LocalCredentialFileBackend.defaultDeepSeekURL()
+    let fileURL = FileManager.default.fileExists(atPath: currentURL.path)
+        || !FileManager.default.fileExists(atPath: legacyURL.path)
+        ? currentURL
+        : legacyURL
     return CredentialStore(backend: LocalCredentialFileBackend(
-        fileURL: LocalCredentialFileBackend.defaultDeepSeekURL(),
+        fileURL: fileURL,
         expectedReference: reference
     ))
 #else
@@ -148,22 +184,25 @@ actor MeetingServiceBridge: MeetingSessionServicing {
     func startSession(title: String, language: AnswerLanguage) async throws {
         let client = try requireClient()
         let id = UUID()
-        var activated = false
+        var accepted = false
         do {
             try await client.startSession(
                 sessionID: id,
                 meetingTitle: title,
                 language: language.rawValue
             )
+            accepted = true
             try Task.checkCancellation()
             await client.activateSession(id)
-            activated = true
             try Task.checkCancellation()
             sessionID = id
         } catch {
-            sessionID = nil
-            if activated {
-                await client.deactivateSession()
+            if accepted {
+                sessionID = id
+                let cleanup = Task { await self.abortSession() }
+                await cleanup.value
+            } else {
+                sessionID = nil
             }
             throw error
         }
@@ -368,10 +407,19 @@ private final class MeetingCaptureAdapter: MeetingCaptureControlling {
 @MainActor
 @Observable
 final class MeetingRuntimeController {
+    static let llmConnectTimeoutMilliseconds = 1_500
+
+    static func providerID(forBaseURL baseURL: String) -> String {
+        guard let host = URL(string: baseURL)?.host?.lowercased() else {
+            return "openai-compatible"
+        }
+        return host == "api.deepseek.com" ? "deepseek" : "openai-compatible"
+    }
+
     private enum DefaultsKey {
         static let knowledgeBookmark = "runtime.knowledgeBookmark"
         static let outputBookmark = "runtime.outputBookmark"
-        static let providerID = "runtime.providerID"
+        static let obsoleteProviderID = "runtime.providerID"
         static let baseURL = "runtime.baseURL"
         static let modelID = "runtime.modelID"
         static let contextWindow = "runtime.contextWindow"
@@ -380,16 +428,40 @@ final class MeetingRuntimeController {
 
     let overlayModel: SuggestionOverlayModel
     var meetingTitle = ""
-    var apiKeyDraft = ""
-    var providerID: String
-    var baseURL: String
-    var modelID: String
-    var contextWindowTokens: Int
-    var adaptiveQualityEnabled: Bool
+    var apiKeyDraft = "" {
+        didSet {
+            if !isUpdatingCredentialDraft, apiKeyDraft != oldValue {
+                apiKeyHasUnsavedChanges = true
+                markProviderConfigurationChanged()
+            }
+        }
+    }
+    var baseURL: String {
+        didSet {
+            if baseURL != oldValue { markProviderConfigurationChanged() }
+        }
+    }
+    var modelID: String {
+        didSet {
+            if modelID != oldValue { markProviderConfigurationChanged() }
+        }
+    }
+    var contextWindowTokens: Int {
+        didSet {
+            if contextWindowTokens != oldValue { markProviderConfigurationChanged() }
+        }
+    }
+    var adaptiveQualityEnabled: Bool {
+        didSet {
+            if adaptiveQualityEnabled != oldValue { markProviderConfigurationChanged() }
+        }
+    }
     private(set) var knowledgeRootPath: String?
     private(set) var outputRootPath: String?
     private(set) var statusCode: String?
     private(set) var credentialConfigured = false
+    private(set) var apiKeyHasUnsavedChanges = false
+    private(set) var providerConfigurationSaveState: ProviderConfigurationSaveState = .saved
     private(set) var runtimeValidationStatus: RuntimeValidationStatus?
     private(set) var sessionController: MeetingSessionController?
     private(set) var applicationCandidates: [SelectedApplication] = []
@@ -397,6 +469,7 @@ final class MeetingRuntimeController {
 
     private let defaults: UserDefaults
     private let credentialStore: CredentialStore
+    private let credentialPersistence: ProviderCredentialPersistence
     private let rootController: KnowledgeRootIdentityController
     private let applicationCatalog: any RunningApplicationCataloging
     private let applicationLookup: any RunningApplicationLookingUp
@@ -422,6 +495,9 @@ final class MeetingRuntimeController {
     private var transcriptByIdentity: [String: TranscriptSnippet] = [:]
     private var externalByRequest: [String: [ExternalKnowledgeSnippet]] = [:]
     private var lastRuntimeErrorCode: String?
+    private var isUpdatingCredentialDraft = false
+    private var isUpdatingProviderDraft = false
+    private var providerDraftRevision: UInt64 = 0
 
     init(
         overlayModel: SuggestionOverlayModel,
@@ -434,10 +510,11 @@ final class MeetingRuntimeController {
         self.overlayModel = overlayModel
         self.defaults = defaults
         self.credentialStore = credentialStore
+        credentialPersistence = ProviderCredentialPersistence(store: credentialStore)
         self.applicationCatalog = applicationCatalog
         self.applicationLookup = applicationLookup
         sessionController = initialSessionController
-        providerID = defaults.string(forKey: DefaultsKey.providerID) ?? "deepseek"
+        defaults.removeObject(forKey: DefaultsKey.obsoleteProviderID)
         baseURL = defaults.string(forKey: DefaultsKey.baseURL) ?? "https://api.deepseek.com"
         modelID = defaults.string(forKey: DefaultsKey.modelID) ?? "deepseek-v4-flash"
         let savedWindow = defaults.integer(forKey: DefaultsKey.contextWindow)
@@ -460,7 +537,7 @@ final class MeetingRuntimeController {
         )
         restoreSelections()
         restoreDeliveryDefaultRootsIfNeeded()
-        refreshCredentialState()
+        refreshCredentialState(populateDraft: true)
         refreshApplicationCandidates()
         installOverlayActions()
         refreshStartAvailability()
@@ -470,7 +547,7 @@ final class MeetingRuntimeController {
         guard let state = sessionController?.state else { return "Not started" }
         switch state {
         case .idle: return "Ready"
-        case .starting: return "Starting"
+        case .starting: return "Preparing"
         case .active: return "Listening"
         case .paused: return "Paused"
         case .ending: return "Ending"
@@ -491,7 +568,7 @@ final class MeetingRuntimeController {
         guard sessionActionTask == nil, !serviceRecovery.isInProgress,
               !sessionDesynchronization.isInProgress else { return false }
         guard sessionController == nil || sessionController?.state == .idle else { return false }
-        return recoverableMeetings.isEmpty || recoveredMeetingAwaitingAttach
+        return true
     }
 
     var canPauseOrResumeMeeting: Bool {
@@ -513,6 +590,8 @@ final class MeetingRuntimeController {
         sessionActionTask == nil && !serviceRecovery.isInProgress
             && !sessionDesynchronization.isInProgress
             && sessionController?.state == .active
+            && overlayModel.state.hasVisibleSuggestion
+            && !overlayModel.state.processingNewUtterance
     }
 
     var isConfigurationLocked: Bool {
@@ -609,52 +688,114 @@ final class MeetingRuntimeController {
         }
     }
 
-    func saveProviderConfiguration() {
-        guard !isConfigurationLocked else {
-            statusCode = "end_meeting_before_reconfiguring"
+    func saveProviderConfigurationIfNeeded() async {
+        guard !providerSettingsAreSaved
+                || providerConfigurationSaveState != .saved else {
             return
         }
-        let trimmedProvider = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
+        await saveProviderConfiguration()
+    }
+
+    func saveProviderConfiguration() async {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            providerConfigurationSaveState = .failed
+            return
+        }
         let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmedProvider.range(
-                of: "^[A-Za-z0-9._-]{1,64}$",
-                options: .regularExpression
-              ) != nil,
-              !trimmedModel.isEmpty, trimmedModel.utf8.count <= 256,
+        guard !trimmedModel.isEmpty, trimmedModel.utf8.count <= 256,
               baseURL.utf8.count <= 2_048,
               let endpoint = URL(string: baseURL), endpoint.scheme == "https",
               endpoint.host != nil, endpoint.user == nil, endpoint.password == nil,
               endpoint.query == nil, endpoint.fragment == nil,
               contextWindowTokens >= 2_048,
-              apiKeyDraft.utf8.count <= 12 * 1_024 else {
+              apiKeyDraft.utf8.count <= 12 * 1_024,
+              !(apiKeyHasUnsavedChanges && apiKeyDraft.isEmpty) else {
             statusCode = "llm_configuration_invalid"
+            providerConfigurationSaveState = .invalid
             return
         }
-        providerID = trimmedProvider
-        modelID = trimmedModel
-        baseURL = endpoint.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !apiKeyDraft.isEmpty {
-            var secret = Data(apiKeyDraft.utf8)
-            defer {
-                secret.resetBytes(in: 0..<secret.count)
-                apiKeyDraft = ""
-            }
-            do {
-                try credentialStore.save(
-                    secret,
-                    for: CredentialReference(service: credentialService, account: providerID)
-                )
-            } catch {
-                statusCode = "credential_save_failed"
-                return
+        let normalizedBaseURL = endpoint.absoluteString.trimmingCharacters(
+            in: CharacterSet(charactersIn: "/")
+        )
+        let revision = providerDraftRevision
+        var secret = apiKeyHasUnsavedChanges ? Data(apiKeyDraft.utf8) : nil
+        defer {
+            let byteCount = secret?.count ?? 0
+            if byteCount > 0 {
+                secret?.resetBytes(in: 0..<byteCount)
             }
         }
-        defaults.set(providerID, forKey: DefaultsKey.providerID)
+        providerConfigurationSaveState = .saving
+        if let secret {
+            do {
+                try await credentialPersistence.save(
+                    secret,
+                    for: CredentialReference(
+                        service: credentialService,
+                        account: llmCredentialReferenceID
+                    )
+                )
+            } catch {
+                guard revision == providerDraftRevision else {
+                    providerConfigurationSaveState = .unsaved
+                    return
+                }
+                statusCode = "credential_save_failed"
+                providerConfigurationSaveState = .failed
+                return
+            }
+            credentialConfigured = true
+        }
+        guard revision == providerDraftRevision else {
+            providerConfigurationSaveState = .unsaved
+            return
+        }
+        isUpdatingProviderDraft = true
+        modelID = trimmedModel
+        baseURL = normalizedBaseURL
+        isUpdatingProviderDraft = false
         defaults.set(baseURL, forKey: DefaultsKey.baseURL)
         defaults.set(modelID, forKey: DefaultsKey.modelID)
         defaults.set(contextWindowTokens, forKey: DefaultsKey.contextWindow)
         defaults.set(adaptiveQualityEnabled, forKey: DefaultsKey.adaptiveQuality)
-        refreshCredentialState()
+        apiKeyHasUnsavedChanges = false
+        providerConfigurationSaveState = .saved
+        statusCode = nil
+        invalidateRuntime()
+    }
+
+    func deleteProviderCredential() async {
+        guard !isConfigurationLocked else {
+            statusCode = "end_meeting_before_reconfiguring"
+            return
+        }
+        providerDraftRevision &+= 1
+        let revision = providerDraftRevision
+        providerConfigurationSaveState = .saving
+        do {
+            try await credentialPersistence.delete(
+                CredentialReference(
+                    service: credentialService,
+                    account: llmCredentialReferenceID
+                )
+            )
+        } catch {
+            guard revision == providerDraftRevision else {
+                providerConfigurationSaveState = .unsaved
+                return
+            }
+            statusCode = "credential_delete_failed"
+            providerConfigurationSaveState = .failed
+            return
+        }
+        guard revision == providerDraftRevision else {
+            providerConfigurationSaveState = .unsaved
+            return
+        }
+        replaceAPIKeyDraft("", hasUnsavedChanges: false)
+        credentialConfigured = false
+        providerConfigurationSaveState = .saved
         statusCode = nil
         invalidateRuntime()
     }
@@ -662,9 +803,6 @@ final class MeetingRuntimeController {
     func startMeeting() {
         guard canStartMeeting else {
             refreshStartAvailability()
-            if !recoverableMeetings.isEmpty, !recoveredMeetingAwaitingAttach {
-                statusCode = "recoverable_meeting_action_required"
-            }
             return
         }
         overlayModel.controlStatus = .starting
@@ -898,15 +1036,6 @@ final class MeetingRuntimeController {
             guard let sessionController else {
                 throw MeetingSessionError.service("runtime_not_ready")
             }
-            guard recoverableMeetings.isEmpty || recoveredMeetingAwaitingAttach else {
-                overlayModel.controlStatus = .idle
-                statusCode = "recoverable_meeting_action_required"
-                overlayModel.send(.failed(
-                    requestID: nil,
-                    code: "recoverable_meeting_action_required"
-                ))
-                return
-            }
             overlayModel.send(.cleared)
             captureEndBySequence.removeAll(keepingCapacity: true)
             transcriptByIdentity.removeAll(keepingCapacity: true)
@@ -970,13 +1099,13 @@ final class MeetingRuntimeController {
             .appendingPathComponent("models", isDirectory: true)
             .standardizedFileURL
         let llm = LLMConfiguration.v1(
-            providerID: providerID,
+            providerID: Self.providerID(forBaseURL: baseURL),
             baseURL: baseURL,
             modelID: modelID,
             contextWindowTokens: contextWindowTokens,
-            connectTimeoutMilliseconds: 500,
+            connectTimeoutMilliseconds: Self.llmConnectTimeoutMilliseconds,
             totalTimeoutMilliseconds: 5_000,
-            credentialReferenceID: providerID
+            credentialReferenceID: llmCredentialReferenceID
         )
         let configuration = try ClientCommand.configureRuntime(
             knowledgeRoot: knowledgeSelection.canonicalURL.path,
@@ -989,7 +1118,10 @@ final class MeetingRuntimeController {
         let launchSpec = try Self.serviceLaunchSpec()
         let credentialSource = KeychainCredentialProvider(
             store: credentialStore,
-            reference: CredentialReference(service: credentialService, account: providerID)
+            reference: CredentialReference(
+                service: credentialService,
+                account: llmCredentialReferenceID
+            )
         )
         let supervisor = CopilotServiceSupervisor(
             launchSpec: launchSpec,
@@ -1016,7 +1148,7 @@ final class MeetingRuntimeController {
                     await self?.handleCaptureTransportFailure(runtimeGeneration: generation)
                 }
             },
-            microphoneCapture: DisabledMicrophoneCapture(),
+            microphoneCapture: MicrophoneCapture(),
             replayBuffer: replay
         )
         let capture = MeetingCaptureAdapter(
@@ -1185,15 +1317,18 @@ final class MeetingRuntimeController {
         switch event {
         case let .transcriptPartial(value):
             guard value.channel == .remote else { return }
-            overlayModel.send(.remoteSpeechStarted)
+            if value.shouldInterruptCurrentRequest {
+                overlayModel.send(.remoteSpeechStarted)
+            }
         case let .transcriptFinal(value):
-            if value.channel == .remote {
+            if value.channel == .remote, value.shouldInterruptCurrentRequest {
                 overlayModel.send(.remoteSpeechStarted)
             }
             let label = Self.shortTime.string(from: Date())
             let line = TranscriptSnippet(
                 id: "\(value.sessionID.uuidString):\(value.utteranceID):\(value.revision)",
                 timestampLabel: label,
+                timelineSortKey: value.serviceEmittedMonotonicNanos,
                 channel: value.channel,
                 text: value.text
             )
@@ -1206,7 +1341,18 @@ final class MeetingRuntimeController {
                 if overlayModel.state.currentRequestID != value.requestID {
                     latencyRecordedRequestID = nil
                 }
-                overlayModel.send(.requestStarted(requestID: value.requestID))
+                if let assemblyID = value.assemblyID,
+                   let assemblyRevision = value.assemblyRevision,
+                   let assembledQuestion = value.assembledQuestion {
+                    overlayModel.send(.questionAssembled(
+                        requestID: value.requestID,
+                        assemblyID: assemblyID,
+                        revision: assemblyRevision,
+                        text: assembledQuestion
+                    ))
+                } else {
+                    overlayModel.send(.requestStarted(requestID: value.requestID))
+                }
             }
         case let .evidenceDetail(value):
             let external = value.sources.map {
@@ -1230,7 +1376,10 @@ final class MeetingRuntimeController {
             recordFirstVisibleLatency(value)
         case let .suggestionFinal(value):
             applyMeetingRefs(value)
-            overlayModel.send(.suggestionFinal(value))
+            overlayModel.send(.suggestionFinalReceived(
+                value,
+                timestampLabel: Self.shortTime.string(from: Date())
+            ))
             recordFirstVisibleLatency(value)
         case let .degraded(value):
             let code = "\(value.component)_\(value.reason)"
@@ -1434,10 +1583,42 @@ final class MeetingRuntimeController {
         }
     }
 
-    private func refreshCredentialState() {
-        credentialConfigured = (try? credentialStore.load(
-            CredentialReference(service: credentialService, account: providerID)
-        ))?.isEmpty == false
+    private func refreshCredentialState(populateDraft: Bool = false) {
+        let reference = CredentialReference(
+            service: credentialService,
+            account: llmCredentialReferenceID
+        )
+        var stored = try? credentialStore.load(reference)
+        defer {
+            let storedByteCount = stored?.count ?? 0
+            if storedByteCount > 0 {
+                stored?.resetBytes(in: 0..<storedByteCount)
+            }
+        }
+        credentialConfigured = stored?.isEmpty == false
+        guard populateDraft else { return }
+        let value = stored.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        replaceAPIKeyDraft(value, hasUnsavedChanges: false)
+    }
+
+    private func replaceAPIKeyDraft(
+        _ value: String,
+        hasUnsavedChanges: Bool
+    ) {
+        isUpdatingCredentialDraft = true
+        apiKeyDraft = value
+        isUpdatingCredentialDraft = false
+        apiKeyHasUnsavedChanges = hasUnsavedChanges
+    }
+
+    private func markProviderConfigurationChanged() {
+        guard !isUpdatingProviderDraft, !isUpdatingCredentialDraft else { return }
+        providerDraftRevision &+= 1
+        providerConfigurationSaveState = .unsaved
+        if statusCode == "llm_configuration_invalid"
+            || statusCode == "credential_save_failed" {
+            statusCode = nil
+        }
     }
 
     private func installOverlayActions() {
@@ -1517,18 +1698,16 @@ final class MeetingRuntimeController {
     }
 
     private var providerSettingsAreSaved: Bool {
-        let savedProvider = defaults.string(forKey: DefaultsKey.providerID) ?? "deepseek"
         let savedBaseURL = defaults.string(forKey: DefaultsKey.baseURL) ?? "https://api.deepseek.com"
         let savedModel = defaults.string(forKey: DefaultsKey.modelID) ?? "deepseek-v4-flash"
         let savedWindowValue = defaults.integer(forKey: DefaultsKey.contextWindow)
         let savedWindow = savedWindowValue >= 2_048 ? savedWindowValue : 65_536
         let savedAdaptive = defaults.object(forKey: DefaultsKey.adaptiveQuality) as? Bool ?? true
-        return providerID == savedProvider
-            && baseURL == savedBaseURL
+        return baseURL == savedBaseURL
             && modelID == savedModel
             && contextWindowTokens == savedWindow
             && adaptiveQualityEnabled == savedAdaptive
-            && apiKeyDraft.isEmpty
+            && !apiKeyHasUnsavedChanges
     }
 
     private func canFinishForShutdown(_ state: MeetingLifecycleState) -> Bool {
