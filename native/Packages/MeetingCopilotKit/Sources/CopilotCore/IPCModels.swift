@@ -147,6 +147,8 @@ public struct TranscriptEvent: Codable, Equatable, Sendable {
     public let text: String
     public let language: String
     public let confidence: Double
+    public let interruptsCurrentRequest: Bool?
+    public var shouldInterruptCurrentRequest: Bool { interruptsCurrentRequest ?? true }
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, sessionID = "session_id"
         case utteranceID = "utterance_id", revision, requestID = "request_id"
@@ -154,6 +156,7 @@ public struct TranscriptEvent: Codable, Equatable, Sendable {
         case startSequence = "start_sequence", endSequence = "end_sequence"
         case captureStartMonotonicNanos = "capture_start_monotonic_ns"
         case captureEndMonotonicNanos = "capture_end_monotonic_ns", text, language, confidence
+        case interruptsCurrentRequest = "interrupts_current_request"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -174,6 +177,10 @@ public struct TranscriptEvent: Codable, Equatable, Sendable {
         try container.encode(text, forKey: .text)
         try container.encode(language, forKey: .language)
         try container.encode(confidence, forKey: .confidence)
+        try container.encodeIfPresent(
+            interruptsCurrentRequest,
+            forKey: .interruptsCurrentRequest
+        )
     }
 }
 
@@ -195,6 +202,9 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
     public let llmAttempted: Bool
     public let llmSucceeded: Bool
     public let endSequence: UInt64
+    public let assemblyID: String?
+    public let assemblyRevision: UInt64?
+    public let assembledQuestion: String?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, sessionID = "session_id"
         case utteranceID = "utterance_id", revision, requestID = "request_id"
@@ -204,6 +214,8 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
         case generationPass = "generation_pass", generationOrigin = "generation_origin"
         case llmAttempted = "llm_attempted", llmSucceeded = "llm_succeeded"
         case endSequence = "end_sequence"
+        case assemblyID = "assembly_id", assemblyRevision = "assembly_revision"
+        case assembledQuestion = "assembled_question"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -225,6 +237,9 @@ public struct SuggestionEvent: Codable, Equatable, Sendable {
         try container.encode(llmAttempted, forKey: .llmAttempted)
         try container.encode(llmSucceeded, forKey: .llmSucceeded)
         try container.encode(endSequence, forKey: .endSequence)
+        try container.encodeIfPresent(assemblyID, forKey: .assemblyID)
+        try container.encodeIfPresent(assemblyRevision, forKey: .assemblyRevision)
+        try container.encodeIfPresent(assembledQuestion, forKey: .assembledQuestion)
     }
 }
 
@@ -245,7 +260,10 @@ public extension SuggestionEvent {
         generationOrigin: GenerationOrigin = .cloudGrounded,
         llmAttempted: Bool = true,
         llmSucceeded: Bool = true,
-        endSequence: UInt64
+        endSequence: UInt64,
+        assemblyID: String? = nil,
+        assemblyRevision: UInt64? = nil,
+        assembledQuestion: String? = nil
     ) -> SuggestionEvent {
         SuggestionEvent(
             protocolVersion: 1,
@@ -264,7 +282,10 @@ public extension SuggestionEvent {
             generationOrigin: generationOrigin,
             llmAttempted: llmAttempted,
             llmSucceeded: llmSucceeded,
-            endSequence: endSequence
+            endSequence: endSequence,
+            assemblyID: assemblyID,
+            assemblyRevision: assemblyRevision,
+            assembledQuestion: assembledQuestion
         )
     }
 }
@@ -634,12 +655,17 @@ public struct RetrievalStatusEvent: Codable, Equatable, Sendable {
     public let denseTopScore: Double?
     public let sparseTopScore: Double?
     public let gatePassed: Bool?
+    public let assemblyID: String?
+    public let assemblyRevision: UInt64?
+    public let assembledQuestion: String?
     enum CodingKeys: String, CodingKey {
         case protocolVersion = "protocol_version", type, requestID = "request_id", status
         case knowledgeSourceIDs = "knowledge_source_ids"
         case querySHA256 = "query_sha256", snapshotSHA256 = "snapshot_sha256"
         case denseTopScore = "dense_top_score", sparseTopScore = "sparse_top_score"
         case gatePassed = "gate_passed"
+        case assemblyID = "assembly_id", assemblyRevision = "assembly_revision"
+        case assembledQuestion = "assembled_question"
     }
 }
 
@@ -1147,7 +1173,7 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                 "protocol_version", "type", "session_id", "utterance_id", "revision",
                 "request_id", "service_emitted_monotonic_ns", "channel", "start_sequence",
                 "end_sequence", "capture_start_monotonic_ns", "capture_end_monotonic_ns",
-                "text", "language", "confidence",
+                "text", "language", "confidence", "interrupts_current_request",
             ])
             let keys = try decoder.container(keyedBy: AnyCodingKey.self)
             guard keys.contains(AnyCodingKey("request_id")) else {
@@ -1170,7 +1196,7 @@ public enum ServerEvent: Codable, Equatable, Sendable {
             try decoder.validateAllowedKeys([
                 "protocol_version", "type", "request_id", "status", "knowledge_source_ids",
                 "query_sha256", "snapshot_sha256", "dense_top_score", "sparse_top_score",
-                "gate_passed",
+                "gate_passed", "assembly_id", "assembly_revision", "assembled_question",
             ])
             let value = try RetrievalStatusEvent(from: decoder)
             let diagnosticPresent = value.querySHA256 != nil
@@ -1190,7 +1216,17 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                     && (value.denseTopScore?.isFinite ?? true)
                     && (value.sparseTopScore?.isFinite ?? true)
             )
-            guard !value.requestID.isEmpty, diagnosticValid else {
+            let assemblyPresent = value.assemblyID != nil
+                || value.assemblyRevision != nil
+                || value.assembledQuestion != nil
+            let assemblyValid = !assemblyPresent || (
+                value.assemblyID?.isEmpty == false
+                    && (value.assemblyID?.utf8.count ?? 129) <= 128
+                    && (value.assemblyRevision ?? 0) > 0
+                    && value.assembledQuestion?.isEmpty == false
+                    && (value.assembledQuestion?.utf8.count ?? 4097) <= 4096
+            )
+            guard !value.requestID.isEmpty, diagnosticValid, assemblyValid else {
                 throw DecodingError.dataCorrupted(
                     .init(codingPath: decoder.codingPath,
                           debugDescription: "invalid retrieval status")
@@ -1233,6 +1269,7 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                 "request_id", "service_emitted_monotonic_ns", "text", "evidence_status",
                 "knowledge_source_ids", "meeting_refs", "degraded", "generation_pass",
                 "generation_origin", "llm_attempted", "llm_succeeded", "end_sequence",
+                "assembly_id", "assembly_revision", "assembled_question",
             ])
             try decoder.validateObjectArray("meeting_refs", allowed: [
                 "ref_id", "session_id", "utterance_id", "capture_end_monotonic_ns", "channel",
@@ -1255,8 +1292,18 @@ public enum ServerEvent: Codable, Equatable, Sendable {
                         && value.knowledgeSourceIDs.isEmpty
                         && value.meetingRefs.isEmpty
                         && !value.degraded))
+            let assemblyPresent = value.assemblyID != nil
+                || value.assemblyRevision != nil
+                || value.assembledQuestion != nil
+            let assemblyValid = !assemblyPresent || (
+                value.assemblyID?.isEmpty == false
+                    && (value.assemblyID?.utf8.count ?? 129) <= 128
+                    && (value.assemblyRevision ?? 0) > 0
+                    && value.assembledQuestion?.isEmpty == false
+                    && (value.assembledQuestion?.utf8.count ?? 4097) <= 4096
+            )
             guard !value.requestID.isEmpty, value.evidenceStatus == expected,
-                  validGenerationAttestation else {
+                  validGenerationAttestation, assemblyValid else {
                 throw DecodingError.dataCorrupted(
                     .init(codingPath: decoder.codingPath,
                           debugDescription: "invalid request identity or evidence status")

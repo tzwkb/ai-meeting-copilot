@@ -3,10 +3,10 @@ import Foundation
 import XCTest
 
 final class ServiceLaunchResolverTests: XCTestCase {
-    // Assumptions: an empty environment value is absent; a non-empty environment
-    // value is authoritative; the Info.plist value is used only when the
-    // environment value is absent; invalid authoritative values throw; no source
-    // value invokes the bundled closure.
+    // Assumptions: a packaged Debug App's Info.plist marker is authoritative;
+    // the environment is a source-development fallback only when that marker is
+    // absent; invalid authoritative values throw; no source value invokes the
+    // bundled closure.
     func testInfoDictionaryRootIsUsedWithoutEnvironment() throws {
         let root = try makeRepositoryFixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -23,7 +23,7 @@ final class ServiceLaunchResolverTests: XCTestCase {
         XCTAssertEqual(spec.resourceRoot, root.standardizedFileURL)
     }
 
-    func testEnvironmentRootOverridesInfoDictionaryRoot() throws {
+    func testInfoDictionaryRootOverridesEnvironmentRoot() throws {
         let environmentRoot = try makeRepositoryFixture()
         let plistRoot = try makeRepositoryFixture()
         defer {
@@ -37,23 +37,20 @@ final class ServiceLaunchResolverTests: XCTestCase {
             bundled: { throw ProbeError.bundledCalled }
         )
 
-        XCTAssertEqual(spec.resourceRoot, environmentRoot.standardizedFileURL)
+        XCTAssertEqual(spec.resourceRoot, plistRoot.standardizedFileURL)
     }
 
-    func testRelativeEnvironmentRootIsRejectedWithoutFallback() throws {
+    func testRelativeEnvironmentRootIsIgnoredWhenInfoDictionaryExists() throws {
         let plistRoot = try makeRepositoryFixture()
         defer { try? FileManager.default.removeItem(at: plistRoot) }
-        var bundledCalled = false
 
-        XCTAssertThrowsError(try MeetingServiceLaunchResolver.makeLaunchSpec(
+        let spec = try MeetingServiceLaunchResolver.makeLaunchSpec(
             environment: ["AI_MEETING_COPILOT_REPOSITORY_ROOT": "relative-repository"],
             infoDictionary: [MeetingServiceLaunchResolver.infoDictionaryKey: plistRoot.path],
-            bundled: { bundledCalled = true; throw ProbeError.bundledCalled }
-        )) {
-            XCTAssertEqual($0 as? ServiceLaunchSpecError, .nonAbsolutePath)
-        }
+            bundled: { throw ProbeError.bundledCalled }
+        )
 
-        XCTAssertFalse(bundledCalled)
+        XCTAssertEqual(spec.resourceRoot, plistRoot.standardizedFileURL)
     }
 
     func testRelativeInfoDictionaryRootIsRejectedWithoutBundledFallback() {
@@ -83,20 +80,27 @@ final class ServiceLaunchResolverTests: XCTestCase {
         XCTAssertEqual(spec.resourceRoot, root.standardizedFileURL)
     }
 
-    func testInvalidEnvironmentRootBlocksInfoDictionaryAndBundledFallback() throws {
+    func testMissingEnvironmentRootDoesNotBlockInfoDictionary() throws {
         let plistRoot = try makeRepositoryFixture()
         defer { try? FileManager.default.removeItem(at: plistRoot) }
-        var bundledCalled = false
 
-        XCTAssertThrowsError(try MeetingServiceLaunchResolver.makeLaunchSpec(
+        let spec = try MeetingServiceLaunchResolver.makeLaunchSpec(
             environment: ["AI_MEETING_COPILOT_REPOSITORY_ROOT": "/missing/repository"],
             infoDictionary: [MeetingServiceLaunchResolver.infoDictionaryKey: plistRoot.path],
-            bundled: { bundledCalled = true; throw ProbeError.bundledCalled }
-        )) {
-            XCTAssertEqual($0 as? ServiceLaunchSpecError, .serviceMissing)
-        }
+            bundled: { throw ProbeError.bundledCalled }
+        )
 
-        XCTAssertFalse(bundledCalled)
+        XCTAssertEqual(spec.resourceRoot, plistRoot.standardizedFileURL)
+    }
+
+    func testRelativeEnvironmentRootIsRejectedWhenInfoDictionaryIsAbsent() {
+        XCTAssertThrowsError(try MeetingServiceLaunchResolver.makeLaunchSpec(
+            environment: ["AI_MEETING_COPILOT_REPOSITORY_ROOT": "relative-repository"],
+            infoDictionary: [:],
+            bundled: { throw ProbeError.bundledCalled }
+        )) {
+            XCTAssertEqual($0 as? ServiceLaunchSpecError, .nonAbsolutePath)
+        }
     }
 
     func testMissingInputsUseBundledSpec() throws {

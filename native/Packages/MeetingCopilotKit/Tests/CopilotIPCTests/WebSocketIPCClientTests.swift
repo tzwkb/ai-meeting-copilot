@@ -1037,6 +1037,51 @@ final class WebSocketIPCClientTests: XCTestCase {
         }
     }
 
+    func testFilteredRemoteNoiseKeepsCurrentRequestAndQueuedSuggestion() async throws {
+        let sessionID = UUID()
+        let sink = EventRecorder()
+        let client = WebSocketIPCClient(
+            transport: RecordingWebSocketTransport(),
+            eventSink: { event in await sink.record(event) }
+        )
+        await client.activateSession(sessionID)
+        await client.setCurrentRequestID("request-old")
+        let delta = SuggestionEvent.v1(
+            type: "suggestion_delta",
+            sessionID: sessionID,
+            utteranceID: "remote:0:0",
+            revision: 1,
+            requestID: "request-old",
+            serviceEmittedMonotonicNanos: 1,
+            text: "group rank draft",
+            evidenceStatus: .noKnowledgeEvidence,
+            endSequence: 0
+        )
+        await client.handleIncoming(.text(String(decoding: try JSONEncoder().encode(
+            ServerEvent.suggestionDelta(delta)
+        ), as: UTF8.self)))
+        await client.handleIncoming(.text(transcriptPartial(
+            sessionID: sessionID,
+            interruptsCurrentRequest: false
+        )))
+        await client.flushCoalescedEvents()
+
+        let currentRequestID = await client.currentRequestID
+        XCTAssertEqual(currentRequestID, "request-old")
+        let events = await sink.events
+        XCTAssertEqual(events.count, 2)
+        XCTAssertTrue(events.contains {
+            if case .suggestionDelta = $0 { return true }
+            return false
+        })
+        XCTAssertTrue(events.contains {
+            if case let .transcriptPartial(value) = $0 {
+                return value.interruptsCurrentRequest == false
+            }
+            return false
+        })
+    }
+
     func testClockDiscontinuityBlocksPostWakeFrameUntilExactResetAck() async throws {
         let sessionID = UUID()
         let transport = EpochControlledWebSocketTransport()
@@ -3361,6 +3406,48 @@ final class WebSocketIPCClientTests: XCTestCase {
         } catch is CancellationError {}
     }
 
+    func testCancellingConnectInterruptsHandshakePolling() async throws {
+        let transport = EpochControlledWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        let connect = Task {
+            try await client.connect(
+                endpoint: URL(string: "ws://127.0.0.1:1")!,
+                sessionToken: Data(repeating: 1, count: 32)
+            )
+        }
+        try await transport.waitForReceiver(generation: 1)
+
+        connect.cancel()
+
+        do {
+            try await connect.value
+            XCTFail("cancelled connect must not continue polling to timeout")
+        } catch is CancellationError {}
+        let stateAfterCancelledConnect = await client.state
+        XCTAssertEqual(stateAfterCancelledConnect, .disconnected)
+    }
+
+    func testCancellingConfigureInterruptsConfigurationPolling() async throws {
+        let transport = RecordingWebSocketTransport()
+        let client = WebSocketIPCClient(transport: transport)
+        try await establishAuthenticatedConnection(client, transport: transport)
+        let baseline = await transport.sent.count
+        let configuration = try runtimeConfigurationCommand()
+        let configure = Task {
+            try await client.configure(configuration)
+        }
+        try await transport.waitForSentCount(baseline + 1)
+
+        configure.cancel()
+
+        do {
+            try await configure.value
+            XCTFail("cancelled configure must not continue polling to timeout")
+        } catch is CancellationError {}
+        let stateAfterCancelledConfigure = await client.state
+        XCTAssertEqual(stateAfterCancelledConfigure, .disconnected)
+    }
+
     func testConnectCompletesWhenConfigurationFinishesBeforeHandshakePollResumes() async throws {
         let transport = EpochControlledWebSocketTransport()
         let readyBarrier = EventBarrier()
@@ -3705,8 +3792,14 @@ final class WebSocketIPCClientTests: XCTestCase {
         #"{"protocol_version":1,"type":"checkpoint_restored","meeting_id":"meeting-overflow","ledger_generation":\#(ledgerGeneration),"last_audio_ack":{"session_id":"\#(sessionID.uuidString.lowercased())","sequence":10},"latest_silence":{"session_id":"\#(sessionID.uuidString.lowercased())","sequence":60},"last_context_final":null,"last_suggestion":{"session_id":"\#(sessionID.uuidString.lowercased())","trigger_utterance_id":"u1","trigger_revision":1,"end_sequence":70}}"#
     }
 
-    private func transcriptPartial(sessionID: UUID) -> String {
-        #"{"protocol_version":1,"type":"transcript_partial","session_id":"\#(sessionID.uuidString.lowercased())","utterance_id":"remote:1:1","revision":1,"request_id":null,"service_emitted_monotonic_ns":2,"channel":"remote","start_sequence":1,"end_sequence":1,"capture_start_monotonic_ns":2,"capture_end_monotonic_ns":2,"text":"new speech","language":"en","confidence":1.0}"#
+    private func transcriptPartial(
+        sessionID: UUID,
+        interruptsCurrentRequest: Bool? = nil
+    ) -> String {
+        let interruption = interruptsCurrentRequest.map {
+            #","interrupts_current_request":\#($0)"#
+        } ?? ""
+        return #"{"protocol_version":1,"type":"transcript_partial","session_id":"\#(sessionID.uuidString.lowercased())","utterance_id":"remote:1:1","revision":1,"request_id":null,"service_emitted_monotonic_ns":2,"channel":"remote","start_sequence":1,"end_sequence":1,"capture_start_monotonic_ns":2,"capture_end_monotonic_ns":2,"text":"new speech","language":"en","confidence":1.0\#(interruption)}"#
     }
 
     private func evidenceDetail(requestID: String) -> String {

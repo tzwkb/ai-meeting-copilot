@@ -4,7 +4,7 @@
 **架构方向**: 纯 Python CLI + agent skill（`native/` Swift GUI 已于 2026-07 废弃，仅作 Core Audio/BlackHole 参考，见 `native/DEPRECATED.md`）
 **依据**:
 - `docs/reports/2026-07-20-real-system-audio-rag-validation.md`（最新真实音频验证，status=in progress）
-- `docs/reports/2026-07-21-copilot-skill-e2e.md`（在 grok 下跑的 skill e2e）
+- `docs/archive/skill/2026-07-21-copilot-skill-e2e.md`（在 grok 下跑的历史 Skill e2e）
 - `docs/limitations.md`、`docs/runbook.md`、`native/DEPRECATED.md`
 - `docs/development-history/plans/2026-07-19-session-start-readiness.md`
 
@@ -93,7 +93,7 @@
 **真实音频复跑（用注入式 BlackHole 音频完成，非真人，但覆盖全链路）**：
 
 2026-07-21 19:xx 用 `play.py` 向 BlackHole 2ch(device=3) 注入中文会议音频、`copilot listen --device 3` 采集，
-跑通 ASR→RAG→LLM。期间修复 4 个阻断性 bug + 1 个可用性修复（详见 `docs/reports/2026-07-21-copilot-skill-e2e.md` 真实音频复跑节）：
+跑通 ASR→RAG→LLM。期间修复 4 个阻断性 bug + 1 个可用性修复（详见 `docs/archive/skill/2026-07-21-copilot-skill-e2e.md` 真实音频复跑节）：
 
 - [x] **BlackHole / Core Audio 路由**：注入音频经 device=3 被 ASR 接收 ✅
 - [x] **ASR（whisper large-v3-turbo-q5_0, Metal）**：正确转写中文会议语音，zh p>0.99 ✅

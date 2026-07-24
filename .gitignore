@@ -35,8 +35,8 @@ models/
 qdrant_data/
 /MeetingCopilot-Debug.app/
 /.MeetingCopilot-Debug.app.package.lock
-/我的知识库/*
-!/我的知识库/README.md
-!/我的知识库/常见问题-示例.md
+/我的知识库/
+/docs/knowledge-source-notes/
+/docs/reports/*worldquant-kb*.md
 /会议纪要/*
 !/会议纪要/README.md

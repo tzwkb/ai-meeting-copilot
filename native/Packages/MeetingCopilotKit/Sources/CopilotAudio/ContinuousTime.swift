@@ -17,7 +17,7 @@ public struct ContinuousTime: Sendable {
         precondition(mach_timebase_info(&info) == KERN_SUCCESS)
         return ContinuousTime(
             timebase: Timebase(numerator: info.numer, denominator: info.denom),
-            rawClock: { mach_continuous_time() }
+            rawClock: { mach_absolute_time() }
         )
     }()
 
@@ -26,7 +26,7 @@ public struct ContinuousTime: Sendable {
 
     public init(
         timebase: Timebase,
-        rawClock: @escaping @Sendable () -> UInt64 = { mach_continuous_time() }
+        rawClock: @escaping @Sendable () -> UInt64 = { mach_absolute_time() }
     ) {
         self.timebase = timebase
         self.rawClock = rawClock

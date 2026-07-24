@@ -1,8 +1,18 @@
+import CoreAudio
 import XCTest
 import CopilotCore
 @testable import CopilotAudio
 
 final class ContinuousTimeTests: XCTestCase {
+    func testSystemClockSharesCoreAudioCaptureHostTimeDomain() {
+        let lowerBound = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+        let actual = ContinuousTime.system.nowNanoseconds()
+        let upperBound = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+
+        XCTAssertGreaterThanOrEqual(actual, lowerBound)
+        XCTAssertLessThanOrEqual(actual, upperBound)
+    }
+
     func testFullWidthMultiplyDivideProducesExactNanoseconds() {
         let clock = ContinuousTime(timebase: .init(numerator: 3, denominator: 7))
         XCTAssertEqual(

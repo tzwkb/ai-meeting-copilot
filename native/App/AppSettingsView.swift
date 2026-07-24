@@ -2,27 +2,38 @@ import CopilotPlatform
 import CopilotUI
 import SwiftUI
 
+private enum AISettingsField: Hashable {
+    case model
+    case apiKey
+    case endpoint
+    case contextWindow
+}
+
 struct AppSettingsView: View {
     @Bindable var runtime: MeetingRuntimeController
     let overlayModel: SuggestionOverlayModel
     let modelInstallController: ModelInstallController?
     let modelInstallErrorCode: String?
+    @State private var apiKeyIsVisible = false
+    @State private var confirmsCredentialDeletion = false
+    @State private var providerAutoSaveTask: Task<Void, Never>?
+    @FocusState private var focusedAIField: AISettingsField?
 
     var body: some View {
         TabView {
-            runtimeSettings
-                .tabItem { Label("Meeting", systemImage: "waveform.and.mic") }
+            generalSettings
+                .tabItem { Label("General", systemImage: "gearshape") }
+            aiSettings
+                .tabItem { Label("AI", systemImage: "brain.head.profile") }
             SettingsView(model: overlayModel)
                 .tabItem { Label("Overlay", systemImage: "rectangle.on.rectangle") }
-            modelSettings
-                .tabItem { Label("Models", systemImage: "shippingbox") }
         }
         .frame(width: 660, height: 620)
     }
 
-    private var runtimeSettings: some View {
+    private var generalSettings: some View {
         Form {
-            Section("Meeting") {
+            Section("Current meeting") {
                 TextField("Optional title", text: $runtime.meetingTitle)
                 LabeledContent("State", value: runtime.lifecycleLabel)
                 if runtime.runtimeValidationStatus == .provisionalUnvalidated {
@@ -31,16 +42,6 @@ struct AppSettingsView: View {
                         systemImage: "exclamationmark.triangle.fill"
                     )
                     .foregroundStyle(.orange)
-                }
-                HStack {
-                    Button("Start") { runtime.startMeeting() }
-                        .disabled(!runtime.canStartMeeting)
-                    Button("Pause / Resume") { runtime.pauseOrResume() }
-                        .disabled(!runtime.canPauseOrResumeMeeting)
-                    Button("End") { runtime.endMeeting() }
-                        .disabled(!runtime.canEndMeeting)
-                    Button("Draft now") { runtime.forceGenerate() }
-                        .disabled(!runtime.canForceGenerate)
                 }
                 if runtime.recoveredMeetingNeedsAttach {
                     Label(
@@ -102,7 +103,7 @@ struct AppSettingsView: View {
                         }
                     }
                 }
-                Text("Selected applications are verified again when capture starts.")
+                Text("Your microphone is filtered for near-end speech, used only as local context, and never triggers a draft. Selected applications are verified again when capture starts.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -120,30 +121,6 @@ struct AppSettingsView: View {
                     action: runtime.selectOutputRoot
                 )
                 Text("The live path queries the local index; it does not rescan all Markdown files per question.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .disabled(runtime.isConfigurationLocked)
-
-            Section("Cloud LLM") {
-                TextField("Provider ID", text: $runtime.providerID)
-                TextField("HTTPS endpoint", text: $runtime.baseURL)
-                    .textContentType(.URL)
-                TextField("Model ID", text: $runtime.modelID)
-                TextField("Context window", value: $runtime.contextWindowTokens, format: .number)
-                SecureField(
-                    runtime.credentialConfigured ? "Replace API key (optional)" : "API key",
-                    text: $runtime.apiKeyDraft
-                )
-                Toggle("Adaptive quality pass", isOn: $runtime.adaptiveQualityEnabled)
-                HStack {
-                    Button("Save provider settings") { runtime.saveProviderConfiguration() }
-                    if runtime.credentialConfigured {
-                        Label("Keychain credential present", systemImage: "checkmark.shield.fill")
-                            .foregroundStyle(.green)
-                    }
-                }
-                Text("Answer generation sends the current utterance, bounded meeting context, and top knowledge excerpts to this provider. Raw audio stays local.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -170,10 +147,23 @@ struct AppSettingsView: View {
             }
 
             if let code = runtime.statusCode {
-                Section("Attention") {
-                    Label(code, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .textSelection(.enabled)
+                if code == "root_identity_path_bound" {
+                    Section("Knowledge root") {
+                        Label(
+                            "This knowledge identity is bound to the selected folder path.",
+                            systemImage: "info.circle.fill"
+                        )
+                        .foregroundStyle(.blue)
+                        Text("This does not block indexing or meeting answers.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Section("Attention") {
+                        Label(code, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }
@@ -181,19 +171,188 @@ struct AppSettingsView: View {
         .padding()
     }
 
+    private var aiSettings: some View {
+        Form {
+            Section("Answer generation (OpenAI-compatible)") {
+                TextField("Model ID", text: $runtime.modelID)
+                    .focused($focusedAIField, equals: .model)
+                    .onSubmit(saveAISettingsIfNeeded)
+                LabeledContent("API key") {
+                    HStack(spacing: 8) {
+                        Group {
+                            if apiKeyIsVisible {
+                                TextField("API key", text: $runtime.apiKeyDraft)
+                                    .labelsHidden()
+                                    .focused($focusedAIField, equals: .apiKey)
+                                    .onSubmit(saveAISettingsIfNeeded)
+                            } else {
+                                SecureField("API key", text: $runtime.apiKeyDraft)
+                                    .labelsHidden()
+                                    .focused($focusedAIField, equals: .apiKey)
+                                    .onSubmit(saveAISettingsIfNeeded)
+                            }
+                        }
+                        .textFieldStyle(.roundedBorder)
+                        .frame(minWidth: 280)
+                        .accessibilityLabel("Cloud LLM API key")
+
+                        Button {
+                            apiKeyIsVisible.toggle()
+                        } label: {
+                            Image(systemName: apiKeyIsVisible ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(apiKeyIsVisible ? "Hide API key" : "Show API key")
+                        .accessibilityLabel(apiKeyIsVisible ? "Hide API key" : "Show API key")
+                    }
+                }
+                Toggle("Adaptive quality pass", isOn: $runtime.adaptiveQualityEnabled)
+                DisclosureGroup("Advanced provider settings") {
+                    TextField("HTTPS endpoint", text: $runtime.baseURL)
+                        .textContentType(.URL)
+                        .focused($focusedAIField, equals: .endpoint)
+                        .onSubmit(saveAISettingsIfNeeded)
+                    TextField(
+                        "Context window",
+                        value: $runtime.contextWindowTokens,
+                        format: .number
+                    )
+                    .focused($focusedAIField, equals: .contextWindow)
+                    .onSubmit(saveAISettingsIfNeeded)
+                }
+                HStack {
+                    providerSaveStatus
+                    if runtime.credentialConfigured {
+                        Button("Delete Key", role: .destructive) {
+                            confirmsCredentialDeletion = true
+                        }
+                    }
+                }
+                Text("Changes save automatically when you press Return, leave a field, toggle an option, or close Settings. Only transcript text, bounded meeting context, and top knowledge excerpts are sent to this provider. Raw audio stays local.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .disabled(runtime.isConfigurationLocked)
+
+            Section("Local processing") {
+                LabeledContent("Speech recognition", value: "Whisper · On this Mac")
+                LabeledContent("Knowledge matching", value: "E5 + Qdrant · On this Mac")
+                Text("Whisper turns meeting audio into text. E5 creates knowledge vectors; Qdrant searches them. These steps run locally.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+#if DEBUG
+                Label(
+                    "Included with this Debug App and verified automatically at Start.",
+                    systemImage: "checkmark.seal.fill"
+                )
+                .foregroundStyle(.green)
+#endif
+            }
+
+            if let modelInstallController {
+                ModelInstallSettingsSections(
+                    controller: modelInstallController,
+                    installationDisabled: runtime.isConfigurationLocked
+                )
+            } else {
+#if !DEBUG
+                Section("Local model installation") {
+                    Label(
+                        modelInstallErrorCode ?? "model_install_resources_unavailable",
+                        systemImage: "shippingbox.and.arrow.backward"
+                    )
+                    .foregroundStyle(.orange)
+                }
+#endif
+            }
+        }
+        .formStyle(.grouped)
+        .padding()
+        .onChange(of: focusedAIField) { _, _ in
+            saveAISettingsIfNeeded()
+        }
+        .onChange(of: runtime.modelID) { _, _ in
+            scheduleAISettingsSave()
+        }
+        .onChange(of: runtime.apiKeyDraft) { _, _ in
+            scheduleAISettingsSave()
+        }
+        .onChange(of: runtime.baseURL) { _, _ in
+            scheduleAISettingsSave()
+        }
+        .onChange(of: runtime.contextWindowTokens) { _, _ in
+            scheduleAISettingsSave()
+        }
+        .onChange(of: runtime.adaptiveQualityEnabled) { _, _ in
+            saveAISettingsIfNeeded()
+        }
+        .onDisappear {
+            providerAutoSaveTask?.cancel()
+            saveAISettingsIfNeeded()
+        }
+        .alert(
+            "Delete the saved API key?",
+            isPresented: $confirmsCredentialDeletion
+        ) {
+            Button("Delete Key", role: .destructive) {
+                apiKeyIsVisible = false
+                providerAutoSaveTask?.cancel()
+                Task { @MainActor in
+                    await runtime.deleteProviderCredential()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Meeting Copilot cannot generate cloud answers until you save another key.")
+        }
+    }
+
     @ViewBuilder
-    private var modelSettings: some View {
-        if let modelInstallController {
-            ModelInstallSettingsView(
-                controller: modelInstallController,
-                installationDisabled: runtime.isConfigurationLocked
-            )
-        } else {
-            ContentUnavailableView(
-                "Model installer unavailable",
-                systemImage: "shippingbox.and.arrow.backward",
-                description: Text(modelInstallErrorCode ?? "model_install_resources_unavailable")
-            )
+    private var providerSaveStatus: some View {
+        switch runtime.providerConfigurationSaveState {
+        case .saved:
+            if runtime.credentialConfigured {
+                Label("Saved automatically", systemImage: "checkmark.shield.fill")
+                    .foregroundStyle(.green)
+            } else {
+                Label("API key required", systemImage: "key.fill")
+                    .foregroundStyle(.orange)
+            }
+        case .unsaved:
+            Label("Unsaved changes", systemImage: "clock")
+                .foregroundStyle(.orange)
+        case .saving:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Saving…")
+            }
+            .foregroundStyle(.secondary)
+        case .invalid:
+            Label("Check the AI settings", systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        case .failed:
+            Label("Save failed", systemImage: "xmark.circle.fill")
+                .foregroundStyle(.red)
+        }
+    }
+
+    private func saveAISettingsIfNeeded() {
+        providerAutoSaveTask?.cancel()
+        providerAutoSaveTask = Task { @MainActor in
+            await runtime.saveProviderConfigurationIfNeeded()
+        }
+    }
+
+    private func scheduleAISettingsSave() {
+        providerAutoSaveTask?.cancel()
+        providerAutoSaveTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(600))
+            } catch {
+                return
+            }
+            await runtime.saveProviderConfigurationIfNeeded()
         }
     }
 
@@ -217,12 +376,12 @@ struct AppSettingsView: View {
     }
 }
 
-private struct ModelInstallSettingsView: View {
+private struct ModelInstallSettingsSections: View {
     @Bindable var controller: ModelInstallController
     let installationDisabled: Bool
 
     var body: some View {
-        Form {
+        Group {
             Section("Required licenses") {
                 ForEach(controller.licenses) { license in
                     Toggle(isOn: acceptedBinding(license.id)) {
@@ -248,8 +407,6 @@ private struct ModelInstallSettingsView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
-        .padding()
     }
 
     private func acceptedBinding(_ id: String) -> Binding<Bool> {

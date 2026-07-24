@@ -151,6 +151,17 @@ final class MeetingServiceBridgeStartTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? WebSocketIPCClientError, .sessionNotActive)
         }
+        let lifecycleObjects = try textObjects(await transport.snapshot())
+        let ends = lifecycleObjects.filter {
+            $0["type"] as? String == "end_session"
+        }
+        XCTAssertEqual(ends.count, 1)
+        let end = try XCTUnwrap(ends.first)
+        XCTAssertEqual(
+            end["session_id"] as? String,
+            objects[0]["session_id"] as? String,
+            "an accepted remote session must be ended when local Start is cancelled"
+        )
     }
 
     func testTerminalSessionErrorClassificationIsExact() {

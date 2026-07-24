@@ -302,51 +302,60 @@ public actor WebSocketIPCClient {
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(connectionGeneration: generation)
         }
-        for _ in 0..<1_000 {
-            guard generation == connectionGeneration else { throw CancellationError() }
-            switch state {
-            case .authenticated, .configured:
-                if let connectTerminalSuccessHookForTesting {
-                    await connectTerminalSuccessHookForTesting()
+        do {
+            for _ in 0..<1_000 {
+                try Task.checkCancellation()
+                guard generation == connectionGeneration else { throw CancellationError() }
+                switch state {
+                case .authenticated, .configured:
+                    if let connectTerminalSuccessHookForTesting {
+                        await connectTerminalSuccessHookForTesting()
+                        guard generation == connectionGeneration else {
+                            throw CancellationError()
+                        }
+                    }
+                    try Task.checkCancellation()
+                    checkpointRestoreState = nil
+                    checkpointRestoreEpochAvailable = true
+                    return
+                case .disconnected, .connecting, .recovering:
+                    break
+                }
+                if let serverRejectionCode {
+                    state = .recovering
+                    transportGeneration = nil
+                    configuredTransportGeneration = nil
+                    externallySendableGeneration = nil
+                    await closeTransport()
+                    guard generation == connectionGeneration else { throw CancellationError() }
+                    transportMayBeOpen = false
+                    pendingSessionStart = nil
+                    throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
+                }
+                if state == .recovering { break }
+                if let connectPollCompletedHookForTesting {
+                    await connectPollCompletedHookForTesting()
                     guard generation == connectionGeneration else {
                         throw CancellationError()
                     }
                 }
-                checkpointRestoreState = nil
-                checkpointRestoreEpochAvailable = true
-                return
-            case .disconnected, .connecting, .recovering:
-                break
+                try await Task.sleep(for: .milliseconds(10))
             }
-            if let serverRejectionCode {
-                state = .recovering
-                transportGeneration = nil
-                configuredTransportGeneration = nil
-                externallySendableGeneration = nil
-                await closeTransport()
-                guard generation == connectionGeneration else { throw CancellationError() }
-                transportMayBeOpen = false
-                pendingSessionStart = nil
-                throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
+            state = .recovering
+            transportGeneration = nil
+            configuredTransportGeneration = nil
+            externallySendableGeneration = nil
+            await closeTransport()
+            guard generation == connectionGeneration else { throw CancellationError() }
+            transportMayBeOpen = false
+            pendingSessionStart = nil
+            throw WebSocketIPCClientError.handshakeTimeout
+        } catch is CancellationError {
+            if generation == connectionGeneration {
+                await close()
             }
-            if state == .recovering { break }
-            if let connectPollCompletedHookForTesting {
-                await connectPollCompletedHookForTesting()
-                guard generation == connectionGeneration else {
-                    throw CancellationError()
-                }
-            }
-            try? await Task.sleep(for: .milliseconds(10))
+            throw CancellationError()
         }
-        state = .recovering
-        transportGeneration = nil
-        configuredTransportGeneration = nil
-        externallySendableGeneration = nil
-        await closeTransport()
-        guard generation == connectionGeneration else { throw CancellationError() }
-        transportMayBeOpen = false
-        pendingSessionStart = nil
-        throw WebSocketIPCClientError.handshakeTimeout
     }
 
     public func configure(_ command: ClientCommand) async throws {
@@ -356,40 +365,49 @@ public actor WebSocketIPCClient {
         let generation = connectionGeneration
         try ensureAuthenticatedTransportGeneration(generation)
         serverRejectionCode = nil
-        try await sendTransportMessage(
-            .text(codec.encode(command)),
-            connectionGeneration: generation
-        )
-        for _ in 0..<1_000 {
-            guard generation == connectionGeneration else { throw CancellationError() }
-            if case .configured = state {
-                configuredTransportGeneration = generation
-                if activeSessionID == nil {
-                    externallySendableGeneration = generation
-                }
-                return
-            }
-            if let serverRejectionCode {
-                state = .recovering
-                transportGeneration = nil
-                configuredTransportGeneration = nil
-                externallySendableGeneration = nil
-                await closeTransport()
+        do {
+            try await sendTransportMessage(
+                .text(codec.encode(command)),
+                connectionGeneration: generation
+            )
+            for _ in 0..<1_000 {
+                try Task.checkCancellation()
                 guard generation == connectionGeneration else { throw CancellationError() }
-                transportMayBeOpen = false
-                throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
+                if case .configured = state {
+                    try Task.checkCancellation()
+                    configuredTransportGeneration = generation
+                    if activeSessionID == nil {
+                        externallySendableGeneration = generation
+                    }
+                    return
+                }
+                if let serverRejectionCode {
+                    state = .recovering
+                    transportGeneration = nil
+                    configuredTransportGeneration = nil
+                    externallySendableGeneration = nil
+                    await closeTransport()
+                    guard generation == connectionGeneration else { throw CancellationError() }
+                    transportMayBeOpen = false
+                    throw WebSocketIPCClientError.serverRejected(serverRejectionCode)
+                }
+                if state == .recovering { break }
+                try await Task.sleep(for: .milliseconds(10))
             }
-            if state == .recovering { break }
-            try? await Task.sleep(for: .milliseconds(10))
+            state = .recovering
+            transportGeneration = nil
+            configuredTransportGeneration = nil
+            externallySendableGeneration = nil
+            await closeTransport()
+            guard generation == connectionGeneration else { throw CancellationError() }
+            transportMayBeOpen = false
+            throw WebSocketIPCClientError.configurationTimeout
+        } catch is CancellationError {
+            if generation == connectionGeneration {
+                await close()
+            }
+            throw CancellationError()
         }
-        state = .recovering
-        transportGeneration = nil
-        configuredTransportGeneration = nil
-        externallySendableGeneration = nil
-        await closeTransport()
-        guard generation == connectionGeneration else { throw CancellationError() }
-        transportMayBeOpen = false
-        throw WebSocketIPCClientError.configurationTimeout
     }
 
     public func activateSession(_ sessionID: UUID) {
@@ -467,69 +485,84 @@ public actor WebSocketIPCClient {
                 pendingSessionStart = nil
             }
         }
-        while clock.now < deadline {
-            try Task.checkCancellation()
-            guard pendingSessionStart?.operationID == operationID else {
-                throw WebSocketIPCClientError.serverRejected(
-                    "knowledge_index_start_timeout"
-                )
-            }
-            let heartbeatID = UUID().uuidString.lowercased()
-            pendingSessionStart = PendingSessionStart(
-                operationID: operationID,
-                sessionID: sessionID,
-                heartbeatID: heartbeatID
-            )
-            do {
-                try await send(.startSession(
-                    sessionID: sessionID,
-                    meetingTitle: meetingTitle,
-                    language: language
-                ))
-                try await send(.heartbeat(
-                    heartbeatID: heartbeatID,
-                    clientMonotonicNanos: DispatchTime.now().uptimeNanoseconds
-                ))
-            } catch let error as CancellationError {
-                throw error
-            } catch {
-                await requestRecovery(.transportClosed)
-                throw WebSocketIPCClientError.serverRejected(
-                    "session_start_transport_lost"
-                )
-            }
-            var retryAfterReadinessRejection = false
+        do {
             while clock.now < deadline {
                 try Task.checkCancellation()
-                guard let pending = pendingSessionStart,
-                      pending.operationID == operationID else {
+                guard pendingSessionStart?.operationID == operationID else {
                     throw WebSocketIPCClientError.serverRejected(
                         "knowledge_index_start_timeout"
                     )
                 }
-                if pending.transportLost {
+                let heartbeatID = UUID().uuidString.lowercased()
+                pendingSessionStart = PendingSessionStart(
+                    operationID: operationID,
+                    sessionID: sessionID,
+                    heartbeatID: heartbeatID
+                )
+                do {
+                    try await send(.startSession(
+                        sessionID: sessionID,
+                        meetingTitle: meetingTitle,
+                        language: language
+                    ))
+                    try await send(.heartbeat(
+                        heartbeatID: heartbeatID,
+                        clientMonotonicNanos: DispatchTime.now().uptimeNanoseconds
+                    ))
+                } catch let error as CancellationError {
+                    throw error
+                } catch {
+                    await requestRecovery(.transportClosed)
                     throw WebSocketIPCClientError.serverRejected(
                         "session_start_transport_lost"
                     )
                 }
-                if let fatal = pending.errorCodes.first(where: {
-                    $0 != "knowledge_index_not_ready"
-                }) {
-                    throw WebSocketIPCClientError.serverRejected(fatal)
+                var retryAfterReadinessRejection = false
+                while clock.now < deadline {
+                    try Task.checkCancellation()
+                    guard let pending = pendingSessionStart,
+                          pending.operationID == operationID else {
+                        throw WebSocketIPCClientError.serverRejected(
+                            "knowledge_index_start_timeout"
+                        )
+                    }
+                    if pending.transportLost {
+                        throw WebSocketIPCClientError.serverRejected(
+                            "session_start_transport_lost"
+                        )
+                    }
+                    if let fatal = pending.errorCodes.first(where: {
+                        $0 != "knowledge_index_not_ready"
+                    }) {
+                        throw WebSocketIPCClientError.serverRejected(fatal)
+                    }
+                    if pending.acknowledged {
+                        if pending.errorCodes.isEmpty { return }
+                        retryAfterReadinessRejection = true
+                        break
+                    }
+                    try await Task.sleep(for: sessionStartPollInterval)
                 }
-                if pending.acknowledged {
-                    if pending.errorCodes.isEmpty { return }
-                    retryAfterReadinessRejection = true
-                    break
-                }
-                try await Task.sleep(for: sessionStartPollInterval)
+                guard retryAfterReadinessRejection else { break }
+                let remaining = clock.now.duration(to: deadline)
+                guard remaining > .zero else { break }
+                try await Task.sleep(for: min(sessionStartRetryInterval, remaining))
             }
-            guard retryAfterReadinessRejection else { break }
-            let remaining = clock.now.duration(to: deadline)
-            guard remaining > .zero else { break }
-            try await Task.sleep(for: min(sessionStartRetryInterval, remaining))
+            throw WebSocketIPCClientError.serverRejected("knowledge_index_start_timeout")
+        } catch is CancellationError {
+            if let pending = pendingSessionStart,
+               pending.operationID == operationID,
+               pending.acknowledged,
+               pending.errorCodes.isEmpty,
+               let command = try? ClientCommand.endSession(
+                   sessionID: sessionID,
+                   operationID: "cancel-start-\(UUID().uuidString.lowercased())"
+               ) {
+                let cleanup = Task { try? await self.send(command) }
+                await cleanup.value
+            }
+            throw CancellationError()
         }
-        throw WebSocketIPCClientError.serverRejected("knowledge_index_start_timeout")
     }
 
     public func sendAudioFrame(_ frame: AudioFrame) async throws {
@@ -1074,7 +1107,9 @@ public actor WebSocketIPCClient {
             serverRejectionCode = value.code
         case let .transcriptPartial(value):
             guard value.sessionID == activeSessionID else { return }
-            if value.channel == .remote { invalidateCurrentRequest() }
+            if value.channel == .remote, value.shouldInterruptCurrentRequest {
+                invalidateCurrentRequest()
+            }
             coalesce(
                 event,
                 key: "transcript:\(value.sessionID.uuidString):\(value.utteranceID)"

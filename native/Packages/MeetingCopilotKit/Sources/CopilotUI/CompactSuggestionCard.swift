@@ -14,7 +14,6 @@ public struct CompactSuggestionCard: View {
                 .frame(width: 5)
             VStack(alignment: .leading, spacing: 12) {
                 header
-                transcript
                 suggestions
                 footer
             }
@@ -34,11 +33,7 @@ public struct CompactSuggestionCard: View {
 
     private var statusRail: some View {
         Rectangle()
-            .fill(
-                model.state.degraded
-                    ? Palette.warning
-                    : model.state.showsNoKnowledgeWarning ? Palette.cyan : Palette.evidence
-            )
+            .fill(statusRailColor)
             .accessibilityHidden(true)
     }
 
@@ -48,73 +43,98 @@ public struct CompactSuggestionCard: View {
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
             Text(model.captureScope.label)
-                .font(.system(.caption, design: .rounded, weight: .semibold))
+                .font(.system(.callout, design: .rounded, weight: .semibold))
                 .lineLimit(1)
             Spacer(minLength: 8)
-            Text(model.state.language.label)
-                .font(.system(.caption2, design: .monospaced, weight: .bold))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Palette.control)
-                .clipShape(Capsule())
+            languageMenu
             if let latency = model.state.latencyMilliseconds {
-                Text("\(latency) ms")
-                    .font(.system(.caption2, design: .monospaced, weight: .medium))
+                Text("\(Double(latency) / 1_000, specifier: "%.2f") s")
+                    .font(.system(.caption, design: .monospaced, weight: .medium))
                     .foregroundStyle(Palette.secondaryText)
             }
         }
         .foregroundStyle(Palette.primaryText)
     }
 
-    @ViewBuilder
-    private var transcript: some View {
-        if let transcript = model.state.lastRemoteFinal {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("HEARD")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .tracking(1.2)
-                    .foregroundStyle(Palette.secondaryText)
-                Text(transcript)
-                    .font(.system(.subheadline, design: .rounded))
-                    .foregroundStyle(Palette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .textSelection(.enabled)
+    private var languageMenu: some View {
+        Menu {
+            languageOption("Auto · follow question", language: .auto)
+            languageOption("中文 · forced", language: .zh)
+            languageOption("English · forced", language: .en)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "globe")
+                Text(model.state.language.label)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+            }
+            .font(.system(.caption, design: .monospaced, weight: .bold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(Palette.control)
+            .clipShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(
+            model.controlStatus == .starting
+                || model.controlStatus == .ending
+        )
+        .help("Choose Chinese or English to force every AI answer into that language")
+        .accessibilityLabel("Answer language: \(model.state.language.label)")
+        .accessibilityIdentifier("answer-language-menu")
+    }
+
+    private func languageOption(
+        _ title: String,
+        language: AnswerLanguage
+    ) -> some View {
+        Button {
+            model.selectLanguage(language)
+        } label: {
+            if model.state.language == language {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
             }
         }
     }
 
     private var suggestions: some View {
         Group {
-            if model.state.processingNewUtterance || !model.displayedAnswerLines.isEmpty {
+            if hasConversationContent {
                 ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(
+                            Array(model.conversationTimeline.enumerated()),
+                            id: \.element.id
+                        ) { index, item in
+                            timelineRow(item, index: index)
+                        }
                         if model.state.processingNewUtterance {
                             Label("Processing new utterance", systemImage: "waveform")
-                                .font(.system(.caption, design: .rounded, weight: .medium))
+                                .font(.system(
+                                    .callout,
+                                    design: .rounded,
+                                    weight: .medium
+                                ))
                                 .foregroundStyle(Palette.cyan)
                         }
-                        ForEach(
-                            Array(model.displayedAnswerLines.prefix(2).enumerated()),
-                            id: \.offset
-                        ) { index, line in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(Palette.cyan)
-                                    .frame(width: 4, height: 4)
-                                Text(line)
-                                    .font(.system(.body, design: .rounded, weight: .semibold))
-                                    .foregroundStyle(Palette.primaryText)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                                    .accessibilityIdentifier("compact-answer-text-\(index)")
+                        if shouldShowLiveDraft {
+                            ForEach(
+                                Array(liveDraftLines.enumerated()),
+                                id: \.offset
+                            ) { index, line in
+                                answerLine(
+                                    line,
+                                    identifier: "compact-live-answer-\(index)"
+                                )
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(height: 68)
+                .frame(height: 112)
                 .accessibilityIdentifier("compact-answer-scroll")
             } else {
                 Text("Start a meeting to receive answer drafts.")
@@ -125,34 +145,102 @@ public struct CompactSuggestionCard: View {
         .layoutPriority(0)
     }
 
+    private var hasConversationContent: Bool {
+        !model.conversationTimeline.isEmpty
+            || model.state.processingNewUtterance
+            || !model.displayedAnswerLines.isEmpty
+    }
+
+    private var liveDraftLines: [String] {
+        if !model.state.conversationHistory.isEmpty {
+            return model.state.completeSentences
+        }
+        return model.displayedAnswerLines
+    }
+
+    private var shouldShowLiveDraft: Bool {
+        !liveDraftLines.isEmpty
+    }
+
+    private func timelineRow(
+        _ item: ConversationTimelineItem,
+        index: Int
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(item.timestampLabel.isEmpty ? "--:--:--" : item.timestampLabel)
+                .foregroundStyle(Palette.secondaryText)
+            Text(item.speaker.label)
+                .foregroundStyle(timelineSpeakerColor(item.speaker))
+            Text(item.text)
+                .font(.system(
+                    item.speaker == .ai ? .title3 : .body,
+                    design: .rounded,
+                    weight: item.speaker == .ai ? .semibold : .medium
+                ))
+                .foregroundStyle(
+                    item.speaker == .remote
+                        ? Palette.secondaryText
+                        : Palette.primaryText
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("compact-timeline-text-\(index)")
+        }
+        .font(.system(.caption, design: .monospaced, weight: .medium))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("compact-timeline-\(index)-\(item.speaker.rawValue)")
+    }
+
+    private func answerLine(_ line: String, identifier: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("LIVE")
+                .font(.system(.caption, design: .monospaced, weight: .medium))
+                .foregroundStyle(Palette.secondaryText)
+            Text("AI")
+                .font(.system(.caption, design: .monospaced, weight: .medium))
+                .foregroundStyle(Palette.cyan)
+            Text(line)
+                .font(.system(.title3, design: .rounded, weight: .semibold))
+                .foregroundStyle(Palette.primaryText)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(line)
+                .accessibilityIdentifier(identifier)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func timelineSpeakerColor(
+        _ speaker: ConversationTimelineSpeaker
+    ) -> Color {
+        switch speaker {
+        case .remote:
+            Palette.secondaryText
+        case .me:
+            Palette.evidence
+        case .ai:
+            Palette.cyan
+        }
+    }
+
     private var footer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if model.state.showsNoKnowledgeWarning {
-                    Label("No knowledge evidence", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Palette.warning)
-                        .accessibilityIdentifier("no-knowledge-warning")
-                } else {
-                    Label("\(model.state.externalSourceCount) sources", systemImage: "books.vertical.fill")
+            if model.state.externalSourceCount > 0 || model.state.degraded {
+                HStack(spacing: 10) {
+                    if model.state.externalSourceCount > 0 {
+                        Label(
+                            "\(model.state.externalSourceCount) sources",
+                            systemImage: "books.vertical.fill"
+                        )
                         .foregroundStyle(Palette.evidence)
+                    }
+                    if model.state.degraded {
+                        Text("DEGRADED")
+                            .foregroundStyle(Palette.warning)
+                    }
+                    Spacer()
                 }
-                if model.state.degraded {
-                    Text("DEGRADED")
-                        .foregroundStyle(Palette.warning)
-                }
-                Spacer()
-                Button(
-                    model.isExpanded ? "Collapse" : "Details",
-                    systemImage: model.isExpanded ? "chevron.up" : "chevron.down"
-                ) {
-                    model.toggleExpanded()
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Palette.primaryText)
-                .accessibilityLabel(
-                    model.isExpanded ? "Hide suggestion details" : "Show suggestion details"
-                )
-                .accessibilityIdentifier("suggestion-details-toggle")
             }
             HStack(spacing: 8) {
                 switch model.controlStatus {
@@ -166,11 +254,10 @@ public struct CompactSuggestionCard: View {
                     .tint(Palette.cyan)
                     .foregroundStyle(Palette.primaryText)
                 case .starting:
-                    controlButton("Starting", icon: "hourglass", action: {})
+                    controlButton("Preparing", icon: "hourglass", action: {})
                         .disabled(true)
                 case .active:
                     controlButton("Pause", icon: "pause.fill", action: model.pauseOrResumeMeeting)
-                    controlButton("Draft now", icon: "sparkles", action: model.forceGenerate)
                     controlButton("End", icon: "stop.fill", action: model.endMeeting)
                 case .paused:
                     controlButton("Resume", icon: "play.fill", action: model.pauseOrResumeMeeting)
@@ -191,7 +278,7 @@ public struct CompactSuggestionCard: View {
                     .accessibilityIdentifier("start-disabled-reason")
             }
         }
-        .font(.system(.caption2, design: .monospaced, weight: .semibold))
+        .font(.system(.caption, design: .monospaced, weight: .semibold))
         .layoutPriority(2)
     }
 
@@ -213,6 +300,13 @@ public struct CompactSuggestionCard: View {
         case .permissionRequired: Palette.danger
         case .idle, .paused: Palette.secondaryText
         }
+    }
+
+    private var statusRailColor: Color {
+        if model.state.degraded { return Palette.warning }
+        if model.state.externalSourceCount > 0 { return Palette.evidence }
+        if model.state.showsNoKnowledgeWarning { return Palette.cyan }
+        return Palette.secondaryText
     }
 }
 

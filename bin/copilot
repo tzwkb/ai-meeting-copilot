@@ -1,4 +1,226 @@
 #!/usr/bin/env bash
 set -euo pipefail
-DIR="$(cd "$(dirname "$0")/.." && pwd)"
-exec "$DIR/.venv/bin/python" -m copilot_service.cli "$@"
+
+REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+APP_PATH="${AI_MEETING_COPILOT_APP_PATH:-$REPOSITORY_ROOT/MeetingCopilot-Debug.app}"
+APP_EXECUTABLE="$APP_PATH/Contents/MacOS/MeetingCopilot"
+PYTHON_PATH="$REPOSITORY_ROOT/python-service/.venv/bin/python"
+KNOWLEDGE_ROOT="$REPOSITORY_ROOT/我的知识库"
+OUTPUT_ROOT="$REPOSITORY_ROOT/会议纪要"
+
+usage() {
+    cat <<'EOF'
+Usage: bin/copilot <command> [--json]
+
+Commands:
+  start          Launch or focus the native Meeting Copilot app
+  status         Report app process presence and canonical paths
+  doctor         Validate the local runtime and data directories
+  paths          Print canonical project paths
+
+Only status, doctor, and paths accept --json.
+EOF
+}
+
+json_escape() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    printf '%s' "$value"
+}
+
+json_string() {
+    printf '"%s"' "$(json_escape "$1")"
+}
+
+json_bool() {
+    if [[ $1 == true ]]; then
+        printf 'true'
+    else
+        printf 'false'
+    fi
+}
+
+app_is_installed() {
+    [[ -d "$APP_PATH" && -x "$APP_EXECUTABLE" ]]
+}
+
+app_is_running() {
+    pgrep -x MeetingCopilot >/dev/null 2>&1
+}
+
+require_app() {
+    if app_is_installed; then
+        return 0
+    fi
+
+    printf 'Meeting Copilot app is unavailable: %s\n' "$APP_PATH" >&2
+    printf 'Expected an executable at: %s\n' "$APP_EXECUTABLE" >&2
+    printf 'Build or copy MeetingCopilot-Debug.app into the repository, or set AI_MEETING_COPILOT_APP_PATH.\n' >&2
+    return 1
+}
+
+parse_optional_json() {
+    OUTPUT_JSON=false
+    case $# in
+        0) ;;
+        1)
+            if [[ $1 == --json ]]; then
+                OUTPUT_JSON=true
+            else
+                printf 'Unknown option: %s\n' "$1" >&2
+                usage >&2
+                return 2
+            fi
+            ;;
+        *)
+            printf 'Too many arguments.\n' >&2
+            usage >&2
+            return 2
+            ;;
+    esac
+}
+
+print_paths_json() {
+    printf '{'
+    printf '"repository_root":%s,' "$(json_string "$REPOSITORY_ROOT")"
+    printf '"app_path":%s,' "$(json_string "$APP_PATH")"
+    printf '"python_path":%s,' "$(json_string "$PYTHON_PATH")"
+    printf '"knowledge_root":%s,' "$(json_string "$KNOWLEDGE_ROOT")"
+    printf '"output_root":%s' "$(json_string "$OUTPUT_ROOT")"
+    printf '}\n'
+}
+
+command_start() {
+    if (( $# != 0 )); then
+        printf 'start does not accept options.\n' >&2
+        usage >&2
+        return 2
+    fi
+
+    require_app
+    open "$APP_PATH"
+    printf 'Meeting Copilot opened: %s\n' "$APP_PATH"
+}
+
+command_status() {
+    parse_optional_json "$@"
+
+    local installed=false
+    local running=false
+    app_is_installed && installed=true
+    app_is_running && running=true
+
+    if [[ $OUTPUT_JSON == true ]]; then
+        printf '{'
+        printf '"repository_root":%s,' "$(json_string "$REPOSITORY_ROOT")"
+        printf '"app_path":%s,' "$(json_string "$APP_PATH")"
+        printf '"app_installed":%s,' "$(json_bool "$installed")"
+        printf '"app_running":%s,' "$(json_bool "$running")"
+        printf '"knowledge_root":%s,' "$(json_string "$KNOWLEDGE_ROOT")"
+        printf '"output_root":%s' "$(json_string "$OUTPUT_ROOT")"
+        printf '}\n'
+        return 0
+    fi
+
+    printf 'App installed: %s\n' "$installed"
+    printf 'App process present: %s\n' "$running"
+    printf 'App path: %s\n' "$APP_PATH"
+    printf 'Knowledge root: %s\n' "$KNOWLEDGE_ROOT"
+    printf 'Output root: %s\n' "$OUTPUT_ROOT"
+}
+
+command_paths() {
+    parse_optional_json "$@"
+    if [[ $OUTPUT_JSON == true ]]; then
+        print_paths_json
+        return 0
+    fi
+
+    printf 'Repository root: %s\n' "$REPOSITORY_ROOT"
+    printf 'App path: %s\n' "$APP_PATH"
+    printf 'Python runtime: %s\n' "$PYTHON_PATH"
+    printf 'Knowledge root: %s\n' "$KNOWLEDGE_ROOT"
+    printf 'Output root: %s\n' "$OUTPUT_ROOT"
+}
+
+command_doctor() {
+    parse_optional_json "$@"
+
+    local app_ok=false
+    local python_ok=false
+    local knowledge_ok=false
+    local output_ok=false
+    local ok=false
+
+    app_is_installed && app_ok=true
+    [[ -x "$PYTHON_PATH" ]] && python_ok=true
+    [[ -d "$KNOWLEDGE_ROOT" ]] && knowledge_ok=true
+    [[ -d "$OUTPUT_ROOT" ]] && output_ok=true
+    if [[ $app_ok == true && $python_ok == true && $knowledge_ok == true && $output_ok == true ]]; then
+        ok=true
+    fi
+
+    if [[ $OUTPUT_JSON == true ]]; then
+        printf '{'
+        printf '"ok":%s,' "$(json_bool "$ok")"
+        printf '"app_installed":%s,' "$(json_bool "$app_ok")"
+        printf '"python_runtime_available":%s,' "$(json_bool "$python_ok")"
+        printf '"knowledge_root_available":%s,' "$(json_bool "$knowledge_ok")"
+        printf '"output_root_available":%s,' "$(json_bool "$output_ok")"
+        printf '"repository_root":%s,' "$(json_string "$REPOSITORY_ROOT")"
+        printf '"app_path":%s,' "$(json_string "$APP_PATH")"
+        printf '"python_path":%s,' "$(json_string "$PYTHON_PATH")"
+        printf '"knowledge_root":%s,' "$(json_string "$KNOWLEDGE_ROOT")"
+        printf '"output_root":%s' "$(json_string "$OUTPUT_ROOT")"
+        printf '}\n'
+    else
+        [[ $app_ok == true ]] \
+            && printf '[ok] Native app: %s\n' "$APP_PATH" \
+            || printf '[missing] Native app executable: %s\n' "$APP_EXECUTABLE"
+        [[ $python_ok == true ]] \
+            && printf '[ok] Python runtime: %s\n' "$PYTHON_PATH" \
+            || printf '[missing] Python runtime: run "cd %s/python-service && uv sync --frozen --group dev"\n' "$REPOSITORY_ROOT"
+        [[ $knowledge_ok == true ]] \
+            && printf '[ok] Knowledge root: %s\n' "$KNOWLEDGE_ROOT" \
+            || printf '[missing] Knowledge root: create "%s" and add supported knowledge files\n' "$KNOWLEDGE_ROOT"
+        [[ $output_ok == true ]] \
+            && printf '[ok] Output root: %s\n' "$OUTPUT_ROOT" \
+            || printf '[missing] Output root: create "%s" for automatic meeting notes\n' "$OUTPUT_ROOT"
+    fi
+
+    [[ $ok == true ]]
+}
+
+main() {
+    if (( $# == 0 )); then
+        usage >&2
+        return 2
+    fi
+
+    local command=$1
+    shift
+    case $command in
+        start) command_start "$@" ;;
+        status) command_status "$@" ;;
+        doctor) command_doctor "$@" ;;
+        paths) command_paths "$@" ;;
+        -h|--help|help)
+            if (( $# != 0 )); then
+                printf 'Help does not accept additional arguments.\n' >&2
+                return 2
+            fi
+            usage
+            ;;
+        *)
+            printf 'Unknown command: %s\n' "$command" >&2
+            usage >&2
+            return 2
+            ;;
+    esac
+}
+
+main "$@"

@@ -29,6 +29,20 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
     public static func defaultDeepSeekURL(
         fileManager: FileManager = .default
     ) -> URL {
+        credentialDirectory(fileManager: fileManager)
+            .appendingPathComponent("deepseek.key", isDirectory: false)
+    }
+
+    public static func defaultLLMURL(
+        fileManager: FileManager = .default
+    ) -> URL {
+        credentialDirectory(fileManager: fileManager)
+            .appendingPathComponent("llm.key", isDirectory: false)
+    }
+
+    private static func credentialDirectory(
+        fileManager: FileManager
+    ) -> URL {
         let support = fileManager.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -37,7 +51,6 @@ public struct LocalCredentialFileBackend: CredentialStoreBackend {
         return support
             .appendingPathComponent("AI-Meeting-Copilot", isDirectory: true)
             .appendingPathComponent("Credentials", isDirectory: true)
-            .appendingPathComponent("deepseek.key", isDirectory: false)
     }
 
     public func load(_ reference: CredentialReference) throws -> Data? {

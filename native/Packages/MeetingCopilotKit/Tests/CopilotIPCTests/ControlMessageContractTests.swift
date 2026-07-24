@@ -415,6 +415,44 @@ final class ControlMessageContractTests: XCTestCase {
         ))
     }
 
+    func testAssemblyProvenanceIsAllOrNothingForRetrievalAndSuggestions() throws {
+        for fixtureName in ["retrieval-status", "suggestion-final"] {
+            let data = try fixture(named: fixtureName)
+            var object = try XCTUnwrap(
+                try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            )
+            object["assembly_id"] = "assembly-1"
+            object["assembly_revision"] = 2
+            object["assembled_question"] = "First fragment\nsecond fragment"
+
+            let decoded = try JSONDecoder().decode(
+                ServerEvent.self,
+                from: JSONSerialization.data(withJSONObject: object)
+            )
+            switch decoded {
+            case let .retrievalStatus(event):
+                XCTAssertEqual(event.assemblyID, "assembly-1")
+                XCTAssertEqual(event.assemblyRevision, 2)
+                XCTAssertEqual(event.assembledQuestion, "First fragment\nsecond fragment")
+            case let .suggestionFinal(event):
+                XCTAssertEqual(event.assemblyID, "assembly-1")
+                XCTAssertEqual(event.assemblyRevision, 2)
+                XCTAssertEqual(event.assembledQuestion, "First fragment\nsecond fragment")
+            default:
+                XCTFail("unexpected event type")
+            }
+
+            for field in ["assembly_id", "assembly_revision", "assembled_question"] {
+                var incomplete = object
+                incomplete.removeValue(forKey: field)
+                XCTAssertThrowsError(try JSONDecoder().decode(
+                    ServerEvent.self,
+                    from: JSONSerialization.data(withJSONObject: incomplete)
+                ))
+            }
+        }
+    }
+
     private func fixture(named name: String) throws -> Data {
         let url = try XCTUnwrap(Bundle.module.url(forResource: name, withExtension: "json"))
         return try Data(contentsOf: url)

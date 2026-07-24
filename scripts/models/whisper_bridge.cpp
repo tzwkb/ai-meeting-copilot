@@ -8,6 +8,7 @@
 
 extern "C" void *amc_whisper_create(const char *model_path, int) {
     whisper_context_params context_params = whisper_context_default_params();
+    context_params.flash_attn = true;
     return whisper_init_from_file_with_params(model_path, context_params);
 }
 
@@ -15,6 +16,7 @@ extern "C" int amc_whisper_transcribe_pcm_s16le(
     void *opaque,
     const int16_t *samples,
     size_t sample_count,
+    const char *initial_prompt,
     char *text,
     size_t text_capacity,
     float *confidence
@@ -25,8 +27,11 @@ extern "C" int amc_whisper_transcribe_pcm_s16le(
     std::transform(samples, samples + sample_count, pcm.begin(), [](int16_t value) {
         return static_cast<float>(value) / 32768.0f;
     });
-    whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
+    params.beam_search.beam_size = 5;
     params.language = "auto";
+    params.initial_prompt =
+        initial_prompt && initial_prompt[0] ? initial_prompt : nullptr;
     params.translate = false;
     params.no_context = true;
     params.no_timestamps = true;
